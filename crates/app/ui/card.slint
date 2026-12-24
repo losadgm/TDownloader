@@ -1,0 +1,138 @@
+// Ficha de una serie: ocupa el panel derecho mientras se consulta.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Icons } from "theme.slint";
+import { Button, ButtonKind, StatusPage, KeyScroll, ScrollArea, ScrollZone } from "widgets.slint";
+
+export struct Card {
+    title: string,
+    // De quién es, y el año y la editorial si constan.
+    origin: string,
+    summary: string,
+    // Autores, géneros y otros títulos; vacío lo que no conste.
+    authors: string,
+    genres: string,
+    names: string,
+    // Nombre del sitio de donde sale; vacío si no hay ficha.
+    source: string,
+    // Por qué no la hay.
+    missing: string,
+}
+
+component Fact inherits VerticalLayout {
+    in property <string> name;
+    in property <string> value;
+    spacing: 2px;
+    Text {
+        text: root.name;
+        color: Theme.dim-fg;
+        font-size: Theme.small-size;
+    }
+    Text {
+        text: root.value;
+        color: Theme.window-fg;
+        font-size: Theme.font-size;
+        wrap: word-wrap;
+    }
+}
+
+export component CardPanel inherits Rectangle {
+    in property <Card> card;
+    callback close();
+    callback visit();
+    callback reject();
+
+    background: Theme.window-bg;
+
+    ScrollZone {
+        area: ScrollArea.downloads;
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+            HorizontalLayout {
+                height: 34px;
+                spacing: 8px;
+                Text {
+                    text: "Ficha";
+                    color: Theme.window-fg;
+                    font-size: Theme.title-size;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Button {
+                    kind: ButtonKind.flat;
+                    circular: true;
+                    show-icon: true;
+                    icon: Icons.close;
+                    tooltip: "Volver a las descargas";
+                    clicked => { root.close(); }
+                }
+            }
+            if root.card.source == "": StatusPage {
+                vertical-stretch: 1;
+                icon: Icons.comic;
+                icon-size: 56px;
+                title: root.card.title;
+                text: root.card.missing;
+            }
+            if root.card.source != "": Rectangle {
+                vertical-stretch: 1;
+                KeyScroll {
+                    area: ScrollArea.downloads;
+                    content-y <=> list.content-y;
+                    content-height: list.content-height;
+                    visible-height: list.visible-height;
+                }
+                list := ListView {
+                    // Un solo elemento, para que se desplace como las demás listas.
+                    for c in [root.card]: VerticalLayout {
+                        spacing: 12px;
+                        padding-right: 8px;
+                        VerticalLayout {
+                            spacing: 3px;
+                            Text {
+                                text: c.title;
+                                color: Theme.window-fg;
+                                font-size: Theme.title-size;
+                                font-weight: 700;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: c.origin;
+                                color: Theme.dim-fg;
+                                font-size: Theme.small-size;
+                                wrap: word-wrap;
+                            }
+                        }
+                        if c.summary != "": Text {
+                            text: c.summary;
+                            color: Theme.window-fg;
+                            font-size: Theme.font-size;
+                            wrap: word-wrap;
+                        }
+                        if c.authors != "": Fact { name: "Autores"; value: c.authors; }
+                        if c.genres != "": Fact { name: "Géneros"; value: c.genres; }
+                        if c.names != "": Fact { name: "También se llama"; value: c.names; }
+                    }
+                }
+            }
+            if root.card.source != "": HorizontalLayout {
+                spacing: 8px;
+                Button {
+                    text: "Ver en " + root.card.source;
+                    show-icon: true;
+                    icon: Icons.link;
+                    clicked => { root.visit(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    text: "No es este";
+                    kind: ButtonKind.flat;
+                    tooltip: "Descartar esta ficha";
+                    clicked => { root.reject(); }
+                }
+            }
+        }
+    }
+}

@@ -152,7 +152,7 @@ impl Cards {
         Ok(Self { conn })
     }
 
-    /// Series por las que no se ha preguntado a `source`, primero las que más
+    /// Series sin ficha por las que no se ha preguntado a `source`, primero las que más
     /// archivos tienen.
     ///
     /// Solo salen las de chats donde se comparten cómics: el nombre de un PDF
@@ -165,6 +165,7 @@ impl Cards {
              SELECT title_key, min(name) FROM items
              WHERE title_key <> '' AND chat_id IN comics
                AND title_key NOT IN (SELECT title_key FROM lookups WHERE source = ?1)
+               AND title_key NOT IN (SELECT title_key FROM cards)
              GROUP BY title_key ORDER BY count(*) DESC, title_key LIMIT ?2",
         )?;
         let series = all.query_map(params![source, limit as i64], |r| {
@@ -174,14 +175,6 @@ impl Cards {
             })
         })?;
         Ok(series.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Tiene alguna ficha, aunque se haya descartado.
-    pub fn has(&self, series: &str) -> Result<bool> {
-        Ok(self
-            .conn
-            .prepare_cached("SELECT 1 FROM cards WHERE title_key = ?1")?
-            .exists([series])?)
     }
 
     /// Apunta que ya se ha preguntado a `source`, y lo que haya respondido.
@@ -217,7 +210,11 @@ impl Cards {
                 "INSERT INTO card_texts(rowid, text) VALUES(?1, ?2)",
                 params![id, text_tokens(&text(c)).join(" ")],
             )?;
-            for alias in std::iter::once(&c.title).chain(&c.aliases) {
+            // «Superman: Red Son» también se busca como «Red Son».
+            let names = std::iter::once(&c.title).chain(&c.aliases);
+            let ends = names.clone().filter_map(|n| n.split_once(": "));
+            let ends = ends.map(|(_, end)| end).filter(|e| e.contains(' '));
+            for alias in names.map(String::as_str).chain(ends) {
                 let alias = key(alias);
                 if alias.chars().count() >= 2 && alias != series {
                     tx.execute(

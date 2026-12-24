@@ -28,6 +28,7 @@ component ResultRow inherits VerticalLayout {
     in property <bool> tight;
     callback get();
     callback toggle();
+    callback show-card();
 
     property <string> verb: root.item.fetch == Fetch.active ? "Descargando"
         : root.item.fetch == Fetch.done ? "Descargado"
@@ -44,9 +45,15 @@ component ResultRow inherits VerticalLayout {
     padding-left: root.item.head ? 0px : 28px;
     Rectangle {
         border-radius: Theme.radius-large;
-        background: Theme.card-bg;
+        background: touch.has-hover ? Theme.flat-hover : Theme.card-bg;
         border-width: 1px;
         border-color: Theme.card-border;
+        touch := TouchArea {
+            mouse-cursor: pointer;
+            accessible-role: button;
+            accessible-label: "Ver la ficha de " + root.item.title;
+            clicked => { root.show-card(); }
+        }
         HorizontalLayout {
             padding: root.item.head ? 12px : 6px;
             padding-left: 14px;
@@ -150,6 +157,7 @@ export component SearchView inherits VerticalLayout {
     callback load-more();
     callback get(Row);
     callback toggle(int);
+    callback show-card(int);
     callback show-all();
     callback pick-none();
 
@@ -231,6 +239,7 @@ export component SearchView inherits VerticalLayout {
                 tight: root.width < 420px;
                 get => { root.get(r); }
                 toggle => { root.toggle(r.result); }
+                show-card => { root.show-card(r.result); }
             }
         }
     }

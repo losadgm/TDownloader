@@ -7,7 +7,7 @@
 
 use std::time::Instant;
 
-use tdl_core::{FileInfo, Filter, Message, Searcher, Store};
+use tdl_core::{Card, Cards, FileInfo, Filter, Message, Searcher, Store};
 
 struct Rng(u64);
 
@@ -229,6 +229,34 @@ fn main() -> tdl_core::Result<()> {
         println!("Compactar: {:.1} s", t.elapsed().as_secs_f64());
     }
     drop(store);
+
+    let mut cards = Cards::open(&path)?;
+    let t = Instant::now();
+    let pending = cards.pending("banco", 4000)?;
+    println!(
+        "Ver qué series no tienen ficha: {:.0} ms",
+        t.elapsed().as_secs_f64() * 1e3
+    );
+    let t = Instant::now();
+    for s in &pending {
+        let summary: Vec<&str> = (0..120).map(|_| r.pick(PROSE)).collect();
+        let card = Card {
+            source: "Banco".into(),
+            title: s.title.clone(),
+            aliases: (0..6)
+                .map(|_| format!("{} {}", word(&mut r), word(&mut r)))
+                .collect(),
+            summary: summary.join(" "),
+            ..Card::default()
+        };
+        cards.save(&s.key, "banco", &[card])?;
+    }
+    println!(
+        "Guardar {} fichas: {:.1} s",
+        pending.len(),
+        t.elapsed().as_secs_f64()
+    );
+    drop(cards);
     let mb = std::fs::metadata(&path).map_or(0.0, |m| m.len() as f64 / 1e6);
     println!("Base de datos: {mb:.0} MB");
 

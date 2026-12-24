@@ -636,7 +636,9 @@ impl Searcher {
             }
         }
         for (series, card) in known {
-            let snippet = snippet(q, &card.summary);
+            // Al revés, porque aquí a igualdad interesa la primera línea.
+            let lines: Vec<&str> = card.summary.lines().rev().collect();
+            let snippet = snippet(q, &lines.join("\n"));
             let near = Nearby {
                 words: &text_tokens(&cards::text(&card)),
                 // Algo menos que el texto que puso quien compartió el archivo.

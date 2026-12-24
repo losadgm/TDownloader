@@ -11,6 +11,7 @@ gpu = ["slint/renderer-femtovg"]
 
 [dependencies]
 tdl-core = { path = "../core" }
+tdl-metadata = { path = "../metadata" }
 tdl-telegram = { path = "../telegram" }
 directories = "6"
 opener = "0.9"
@@ -32,5 +33,6 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 slint-build = "1.19"
 
 [dev-dependencies]
+serde_json = "1"
 png = "0.18"
 tempfile = "3"

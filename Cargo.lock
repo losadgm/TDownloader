@@ -4606,6 +4606,7 @@ dependencies = [
  "slint",
  "slint-build",
  "tdl-core",
+ "tdl-metadata",
  "tdl-telegram",
  "tempfile",
  "tokio",

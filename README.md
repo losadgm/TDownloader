@@ -40,6 +40,20 @@ escucha en las demás redes del equipo, siempre pidiendo la clave.
 La elección y las claves quedan en `modelo.json`, en la carpeta de datos. No van
 cifradas, pero solo las puede leer tu usuario.
 
+## Fichas
+
+Cada serie se completa con su sinopsis, autores y otros títulos, y todo ello sirve
+para buscar: «red son» encuentra «Superman - Hijo Rojo». Se pregunta a Wikipedia,
+MangaDex, MangaUpdates, Open Library y Grand Comics Database, sin claves y al ritmo
+que admite cada una. Solo sale el título de la serie, y solo de los chats donde se
+comparten cómics. Se desactiva en el menú, en «Fichas de internet».
+
+Para ver qué se encuentra de unos títulos:
+
+```sh
+cargo run -p tdl-metadata --example ficha -- "Hijo Rojo" Blacksad
+```
+
 ## Partes
 
 - `crates/core`: interpreta nombres de archivo, mantiene el índice y busca. Sin red.

@@ -23,6 +23,8 @@ const GCD_PACE: Duration = Duration::from_secs(130);
 const REST: Duration = Duration::from_secs(60);
 const LONGEST_REST: Duration = Duration::from_secs(3600);
 const BATCH: usize = 100;
+/// Recorrer el índice cuesta: mientras se llena no hay que hacerlo sin parar.
+const SCAN: Duration = Duration::from_secs(5);
 
 pub enum Ask {
     /// Puede haber series nuevas.
@@ -53,6 +55,8 @@ pub fn start(
                 queue: VecDeque::new(),
                 begun: VecDeque::new(),
                 later: HashSet::new(),
+                look: true,
+                scan_at: Instant::now(),
                 gcd_at: Instant::now(),
             };
             if let Err(e) = w.run(&rx) {
@@ -82,6 +86,10 @@ struct Worker {
     begun: VecDeque<Begun>,
     /// Series que se quedaron a medias por un fallo.
     later: HashSet<String>,
+    /// Puede haber series que no se han visto.
+    look: bool,
+    /// Cuándo se puede volver a mirar qué series faltan.
+    scan_at: Instant,
     gcd_at: Instant,
 }
 
@@ -104,7 +112,7 @@ impl Worker {
             };
             for a in first.into_iter().chain(rx.try_iter()) {
                 match a {
-                    Ask::Look => {}
+                    Ask::Look => self.look = true,
                     Ask::Enable(yes) => on = yes,
                     Ask::Reject { series, source } => {
                         self.cards.reject(&series, &source)?;
@@ -130,8 +138,14 @@ impl Worker {
         }
         // Con muchas a medias algo va mal: se espera en vez de seguir probando.
         if self.later.len() < BATCH {
-            if self.queue.is_empty() {
-                let mut new = self.cards.pending(GENERAL, BATCH + self.later.len())?;
+            if self.queue.is_empty() && self.look {
+                if self.scan_at > now {
+                    return Ok(Some(self.scan_at - now));
+                }
+                let limit = BATCH + self.later.len();
+                let mut new = self.cards.pending(GENERAL, limit)?;
+                self.look = new.len() == limit;
+                self.scan_at = now + SCAN;
                 new.retain(|s| !self.later.contains(&s.key));
                 self.queue = new.into();
             }
@@ -142,23 +156,15 @@ impl Worker {
         }
         // Lo que nadie conoce, a la que admite pocas preguntas.
         let mut wait = None;
-        if now >= self.gcd_at {
-            for s in self.cards.pending(GCD, BATCH)? {
-                if self.later.contains(&s.key) {
-                    continue;
-                }
-                if self.cards.has(&s.key)? {
-                    self.cards.save(&s.key, GCD, &[])?;
-                    continue;
-                }
+        let limit = 1 + self.later.len();
+        let unknown = self.cards.pending(GCD, limit)?;
+        if let Some(s) = unknown.iter().find(|s| !self.later.contains(&s.key)) {
+            if now >= self.gcd_at {
                 self.gcd_at = now + GCD_PACE;
                 if let Ok(card) = self.ask(GCD, |net| sources::gcd(net, &s.title)) {
-                    self.save(&s, GCD, card.as_slice())?;
+                    self.save(s, GCD, card.as_slice())?;
                 }
-                break;
             }
-        }
-        if self.gcd_at > now {
             wait = Some(self.gcd_at - now);
         }
         if !self.later.is_empty() {
@@ -166,6 +172,7 @@ impl Worker {
             let left = rested.map_or(Duration::ZERO, |t| t.saturating_duration_since(now));
             if left.is_zero() {
                 self.later.clear();
+                self.look = true;
             }
             wait = Some(wait.map_or(left, |w| w.min(left)));
         }

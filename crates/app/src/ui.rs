@@ -12,6 +12,7 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 use tdl_core::parser::{is_comic_ext, split_extension};
 use tdl_core::text::{fold, is_vague, words};
 use tdl_core::{Filter, Ideas, Outcome, ResultGroup, Source, Tier};
+use tdl_metadata::Ask as Cards;
 use tdl_telegram::state::{MAX_PARALLEL, Settings};
 use tdl_telegram::{
     ChatKind, ChatRow, DownloadState, DownloadView, Engine, Event, Login, NewDownload, Sim,
@@ -111,6 +112,13 @@ pub(crate) struct Ui {
     hint: Option<Hint>,
     /// Se cerró una a mano: hasta la próxima vez no sale otra.
     hushed: bool,
+
+    /// Quien completa las fichas, cuando ya está en marcha.
+    cards: Option<Sender<Cards>>,
+    cards_on: bool,
+    /// La serie cuya ficha se está viendo, y cómo se llama en los archivos.
+    series: Option<(String, String)>,
+    card: Option<tdl_core::Card>,
 }
 
 impl Ui {
@@ -159,12 +167,17 @@ impl Ui {
             hints: prefs.hints.clone(),
             hint: None,
             hushed: false,
+            cards: None,
+            cards_on: prefs.cards,
+            series: None,
+            card: None,
         };
         app.set_rows(ModelRc::from(ui.rows.clone()));
         app.set_downloads(ModelRc::from(ui.download_rows.clone()));
         app.set_chats(ModelRc::from(ui.chat_rows.clone()));
         app.set_picks(ModelRc::from(ui.picks.clone()));
         app.set_model_list(ModelRc::from(ui.model_rows.clone()));
+        app.set_cards_on(prefs.cards);
         app.set_max_parallel(MAX_PARALLEL as i32);
         UI.set(Some(ui));
         with(|ui| {
@@ -221,6 +234,36 @@ impl Ui {
                 ui.hints.turn(on);
                 ui.hushed = false;
                 ui.show_hints();
+            });
+        });
+        app.on_set_cards(|on| {
+            with(|ui| {
+                ui.cards_on = on;
+                ui.app(|a| a.set_cards_on(on));
+                ui.tell_cards(Cards::Enable(on));
+                ui.show_card();
+            });
+        });
+        app.on_show_card(|i| with(|ui| ui.open_card(i as usize)));
+        app.on_close_card(|| {
+            with(|ui| {
+                ui.series = None;
+                ui.app(|a| a.set_card_open(false));
+            });
+        });
+        app.on_visit_card(|| {
+            with(|ui| {
+                if let Some(c) = &ui.card {
+                    ui.browse(&c.url);
+                }
+            });
+        });
+        app.on_reject_card(|| {
+            with(|ui| {
+                if let (Some((series, _)), Some(card)) = (&ui.series, &ui.card) {
+                    let (series, source) = (series.clone(), card.source.clone());
+                    ui.tell_cards(Cards::Reject { series, source });
+                }
             });
         });
         app.on_get(|r| with(|ui| ui.get(&r)));
@@ -344,6 +387,7 @@ impl Ui {
             Event::Sync(s) => self.sync(&s),
             Event::Changed => {
                 let _ = self.finder.send(Ask::Changed);
+                self.tell_cards(Cards::Look);
             }
             Event::Downloads(v) => {
                 let before: Vec<_> = self
@@ -435,11 +479,22 @@ impl Ui {
                 return self.app(|a| a.invoke_show_toast(format!("Falló la búsqueda: {e}").into()));
             }
         };
+        let found = match found {
+            Found::Card(series, card) => {
+                if self.series.as_ref().is_some_and(|(s, _)| *s == series) {
+                    self.card = card;
+                    self.show_card();
+                }
+                return;
+            }
+            f => f,
+        };
         // Una respuesta a lo que ya no está escrito solo haría parpadear.
         if text != self.query {
             return;
         }
         let (outcome, total) = match found {
+            Found::Card(..) => return,
             Found::Results(o) => (o, None),
             Found::Catalogue {
                 page,
@@ -751,6 +806,7 @@ impl Ui {
         let candidates = [
             (Hint::Model, !self.has_model() && self.offers_model()),
             (Hint::Describe, blank && any),
+            (Hint::Card, any && self.cards_on),
             (Hint::Filter, any && self.picks.row_count() > 1),
             (
                 Hint::Copies,
@@ -927,12 +983,7 @@ impl Ui {
             return;
         };
         if let Some(url) = s.parts.iter().find_map(|p| p.url.as_ref()) {
-            if let Err(err) = opener::open_browser(url) {
-                self.app(|a| {
-                    a.invoke_show_toast(format!("No se pudo abrir el navegador: {err}").into())
-                });
-            }
-            return;
+            return self.browse(url);
         }
         e.download(
             s.parts
@@ -945,6 +996,87 @@ impl Ui {
                 })
                 .collect(),
         );
+    }
+
+    fn browse(&self, url: &str) {
+        if let Err(e) = opener::open_browser(url) {
+            let text = format!("No se pudo abrir el navegador: {e}");
+            self.app(|a| a.invoke_show_toast(text.into()));
+        }
+    }
+
+    // ---- Fichas.
+
+    pub(crate) fn cards_ready(&mut self, cards: Sender<Cards>) {
+        self.cards = Some(cards);
+        self.tell_cards(Cards::Enable(self.cards_on));
+    }
+
+    fn tell_cards(&self, a: Cards) {
+        if let Some(cards) = &self.cards {
+            let _ = cards.send(a);
+        }
+    }
+
+    /// Hay ficha nueva de una serie, o se ha descartado la que tenía.
+    pub(crate) fn card_changed(&mut self, series: &str) {
+        if self.series.as_ref().is_some_and(|(s, _)| s == series) {
+            let _ = self.finder.send(Ask::Card(series.to_owned()));
+        }
+        // El catálogo no depende de las fichas; lo que se busca, sí.
+        if !self.query.trim().is_empty() {
+            let _ = self.finder.send(Ask::Changed);
+        }
+    }
+
+    fn open_card(&mut self, result: usize) {
+        let Some(r) = self.outcome.results.get(result) else {
+            return;
+        };
+        let key = r.info.title_key();
+        self.series = Some((key.clone(), r.info.title.clone()));
+        self.card = None;
+        let _ = self.finder.send(Ask::Card(key));
+        self.learn(Hint::Card);
+    }
+
+    fn show_card(&self) {
+        let Some((_, name)) = &self.series else {
+            return;
+        };
+        let card = match &self.card {
+            Some(c) => {
+                let year = c.year.map(|y| y.to_string()).unwrap_or_default();
+                let mut origin = vec![c.source.as_str(), &year, &c.publisher];
+                origin.retain(|s| !s.is_empty());
+                let names = c.aliases.iter().take(12).map(String::as_str);
+                Card {
+                    title: c.title.as_str().into(),
+                    origin: origin.join(" · ").into(),
+                    summary: c.summary.as_str().into(),
+                    authors: c.authors.join(", ").into(),
+                    genres: c.genres.join(", ").into(),
+                    names: names.collect::<Vec<_>>().join(" · ").into(),
+                    source: c.source.as_str().into(),
+                    missing: SharedString::new(),
+                }
+            }
+            None => Card {
+                title: name.as_str().into(),
+                missing: if self.cards_on {
+                    "Todavía no tiene ficha. Se van buscando poco a poco, y algunas no se encuentran."
+                } else {
+                    "Las fichas de internet están desactivadas. Se activan en el menú."
+                }
+                .into(),
+                ..Card::default()
+            },
+        };
+        self.app(|a| {
+            a.set_card(card);
+            a.set_card_open(true);
+            a.set_panel_open(true);
+        });
     }
 
     // ---- Descargas.
@@ -1230,6 +1362,7 @@ impl Ui {
             panel_open: app.get_panel_open(),
             panel_width: app.get_panel_width(),
             hints: self.hints.clone(),
+            cards: self.cards_on,
         }
     }
 

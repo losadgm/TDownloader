@@ -18,6 +18,8 @@ pub struct Prefs {
     pub panel_open: bool,
     pub panel_width: f32,
     pub hints: Hints,
+    /// Completar las fichas preguntando a internet.
+    pub cards: bool,
 }
 
 impl Default for Prefs {
@@ -31,6 +33,7 @@ impl Default for Prefs {
             panel_open: true,
             panel_width: 390.0,
             hints: Hints::default(),
+            cards: true,
         }
     }
 }
@@ -58,6 +61,7 @@ impl Prefs {
                 "panel_ancho" => number(&mut p.panel_width, 300.0, 16_000.0),
                 "barra_abierta" => p.sidebar_open = value != "no",
                 "panel_abierto" => p.panel_open = value != "no",
+                "fichas" => p.cards = value != "no",
                 "pistas" => p.hints.on = value != "no",
                 "pistas_vistas" => p.hints.set_learned(value),
                 _ => {}
@@ -75,7 +79,7 @@ impl Prefs {
     fn text(&self) -> String {
         let yes = |b| if b { "sí" } else { "no" };
         format!(
-            "ancho = {}\nalto = {}\nzoom = {}\nbarra_abierta = {}\nbarra_ancho = {}\npanel_abierto = {}\npanel_ancho = {}\npistas = {}\npistas_vistas = {}\n",
+            "ancho = {}\nalto = {}\nzoom = {}\nbarra_abierta = {}\nbarra_ancho = {}\npanel_abierto = {}\npanel_ancho = {}\nfichas = {}\npistas = {}\npistas_vistas = {}\n",
             self.width.round(),
             self.height.round(),
             self.zoom,
@@ -83,6 +87,7 @@ impl Prefs {
             self.side_width.round(),
             yes(self.panel_open),
             self.panel_width.round(),
+            yes(self.cards),
             yes(self.hints.on),
             self.hints.learned(),
         )
@@ -100,6 +105,7 @@ mod tests {
         hints.on = false;
         let p = Prefs {
             hints,
+            cards: false,
             width: 900.0,
             zoom: 1.25,
             sidebar_open: false,

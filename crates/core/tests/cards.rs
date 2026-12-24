@@ -44,7 +44,7 @@ fn red_son() -> Card {
     Card {
         source: "Wikipedia".into(),
         title: "Superman: Hijo Rojo".into(),
-        aliases: vec!["Superman: Red Son".into(), "Red Son".into()],
+        aliases: vec!["Superman: Red Son".into()],
         summary: "La nave de Kal-El aterriza en una granja colectiva de Ucrania.".into(),
         authors: vec!["Mark Millar".into(), "Dave Johnson".into()],
         year: Some(2003),
@@ -71,7 +71,8 @@ fn solo_se_pregunta_por_comics_y_una_vez() {
     cards.save(SERIES, "a", &[red_son()]).unwrap();
     cards.save("arrugas", "a", &[]).unwrap();
     assert_eq!(titles(&cards, "a"), ["Blacksad", "Superman"]);
-    assert_eq!(titles(&cards, "b").len(), 4);
+    // A otra fuente, solo por las que siguen sin ficha.
+    assert_eq!(titles(&cards, "b"), ["Blacksad", "Arrugas", "Superman"]);
 }
 
 #[test]

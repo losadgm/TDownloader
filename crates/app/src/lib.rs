@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use slint::ComponentHandle;
+use tdl_metadata::{Net, Web};
 use tdl_telegram::engine::index_path;
 use tdl_telegram::sim::SimOptions;
 use tdl_telegram::{Engine, Sim};
@@ -31,6 +32,8 @@ pub struct Options {
     pub data: PathBuf,
     /// Carpeta de descargas mientras no se elija otra.
     pub downloads: PathBuf,
+    /// De dónde salen las fichas.
+    pub net: Arc<dyn Net>,
 }
 
 impl Options {
@@ -62,6 +65,7 @@ impl Options {
         };
         Ok(Self {
             downloads: data.join("descargas"),
+            net: Arc::new(Web::default()),
             data,
         })
     }
@@ -148,7 +152,16 @@ pub fn open(options: Options) -> Result<Running, Failure> {
         let events = |e| on_ui(move |ui| ui.event(e));
         match Engine::start(sim, &options.data, &options.downloads, events) {
             Ok(engine) => {
-                let _ = finder.send(finder::Ask::Open(index_path(&options.data)));
+                let index = index_path(&options.data);
+                let _ = finder.send(finder::Ask::Open(index.clone()));
+                let changed = |series: &str| {
+                    let series = series.to_owned();
+                    on_ui(move |ui| ui.card_changed(&series));
+                };
+                match tdl_metadata::start(&index, options.net, changed) {
+                    Ok(cards) => on_ui(move |ui| ui.cards_ready(cards)),
+                    Err(e) => eprintln!("TDownloader: no habrá fichas nuevas: {e}"),
+                }
                 let settings = engine.settings();
                 let _ = slot.set(engine);
                 on_ui(move |ui| ui.settings(&settings));

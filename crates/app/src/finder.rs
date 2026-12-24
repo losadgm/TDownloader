@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-use tdl_core::{Cursor, Filter, Ideas, Outcome, Page, Searcher};
+use tdl_core::{Card, Cursor, Filter, Ideas, Outcome, Page, Searcher};
 
 pub enum Ask {
     /// El índice ya existe y se puede abrir.
@@ -13,6 +13,8 @@ pub enum Ask {
     Query(Request),
     /// El siguiente tramo del catálogo.
     More,
+    /// La ficha de una serie.
+    Card(String),
     /// Hay contenido nuevo: conviene repetir la última consulta.
     Changed,
 }
@@ -28,6 +30,7 @@ pub struct Request {
 
 pub enum Found {
     Results(Outcome),
+    Card(String, Option<Card>),
     Catalogue {
         page: Page,
         /// Va a continuación de lo ya enviado; si no, lo sustituye.
@@ -97,6 +100,12 @@ fn run(rx: &Receiver<Ask>, answer: &dyn Fn(String, Result<Found, String>)) {
                     asked = true;
                 }
                 Ask::More => more = true,
+                Ask::Card(series) => {
+                    if let Some(s) = &searcher {
+                        let card = s.card(&series).map_err(|e| e.to_string());
+                        answer(String::new(), card.map(|c| Found::Card(series, c)));
+                    }
+                }
                 Ask::Changed => changed = true,
             }
         }

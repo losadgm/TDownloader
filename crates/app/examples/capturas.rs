@@ -9,8 +9,10 @@ use std::rc::Rc;
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
+use serde_json::{Value, json};
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Model, Timer};
+use tdl_metadata::{Failure, Net};
 use tdownloader::{App, Fetch, Options, Phase, Stage, View};
 
 async fn sleep(ms: u64) {
@@ -245,6 +247,65 @@ async fn catalogue(app: &App, out: &Path) {
     until(app, "catálogo entero otra vez", || app.get_note() == note).await;
 }
 
+/// Wikipedia, pero solo sabe de un cómic.
+#[derive(Debug)]
+struct Encyclopedia;
+
+impl Net for Encyclopedia {
+    fn fetch(&self, url: &str, _: Option<&Value>) -> Result<Value, Failure> {
+        std::thread::sleep(Duration::from_millis(5));
+        if !url.contains("es.wikipedia.org") || !url.contains("Hijo%20Rojo") {
+            return Ok(json!({}));
+        }
+        let names = ["Hijo Rojo", "Superman: Hijo Rojo", "Superman Red Son"];
+        let names: Vec<Value> = names.iter().map(|n| json!({"title": n})).collect();
+        Ok(json!({"query": {"pages": [{
+            "title": "Superman: Red Son",
+            "description": "serie limitada de cómics",
+            "extract": "La nave de Kal-El aterriza en una granja colectiva de Ucrania y no en Kansas. \
+                Criado en la Unión Soviética, Superman se convierte en el símbolo del régimen y en el \
+                sucesor de Stalin, mientras Lex Luthor intenta acabar con él.\nEl guion es de Mark \
+                Millar y el dibujo, de Dave Johnson y Kilian Plunkett.",
+            "langlinks": [{"lang": "fr", "title": "Superman: Fils rouge"}],
+            "redirects": names,
+        }]}}))
+    }
+}
+
+/// La ficha de una serie: se busca por otro título, se abre y se descarta.
+async fn card(app: &App, out: &Path) {
+    clear(app);
+    write(app, "red son");
+    until(app, "por su título original", || {
+        let first = app.get_rows().row_data(0);
+        first.is_some_and(|r| r.title.contains("Hijo Rojo"))
+    })
+    .await;
+    // En el título de la primera fila.
+    click(app, 380.0, 140.0);
+    until(app, "abre la ficha", || {
+        app.get_card_open() && app.get_card().source == "Wikipedia"
+    })
+    .await;
+    sleep(200).await;
+    save(app, out, "6h-ficha");
+    app.invoke_reject_card();
+    until(app, "descarta la ficha", || {
+        app.get_card().source.is_empty()
+    })
+    .await;
+    until(app, "ya no lo encuentra así", || {
+        let first = app.get_rows().row_data(0);
+        first.is_none_or(|r| !r.title.contains("Hijo Rojo"))
+    })
+    .await;
+    save(app, out, "6i-sin-ficha");
+    app.invoke_set_cards(false);
+    assert!(app.get_card().missing.contains("desactivadas"));
+    app.invoke_close_card();
+    assert!(!app.get_card_open());
+}
+
 /// Una descripción que no comparte palabras con la sinopsis, y el modelo.
 async fn model(app: &App, out: &Path) {
     clear(app);
@@ -473,6 +534,7 @@ async fn tour(app: App, out: PathBuf) {
     })
     .await;
     save(&app, &out, "6b-sinopsis");
+    card(&app, &out).await;
     model(&app, &out).await;
     write(&app, "akira");
     until(&app, "en partes", || {
@@ -529,6 +591,7 @@ fn main() {
     let options = Options {
         data: data.path().into(),
         downloads: data.path().join("descargas"),
+        net: std::sync::Arc::new(Encyclopedia),
     };
     fake_service();
     let running = tdownloader::open(options).expect("la aplicación no abre");
@@ -546,7 +609,8 @@ fn main() {
     running.save_layout().unwrap();
     let saved = std::fs::read_to_string(layout).unwrap();
     assert!(
-        saved.contains("ancho = 1180\n") && saved.contains("panel_ancho = 390\npistas = no\n"),
+        saved.contains("ancho = 1180\n")
+            && saved.contains("panel_ancho = 390\nfichas = no\npistas = no\n"),
         "{saved}"
     );
     println!("recorrido completo");
