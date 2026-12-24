@@ -412,18 +412,20 @@ fn catalogo_completo() {
             chats: chats.to_vec(),
             limit: 0,
         };
-        let (mut out, mut next) = (Vec::new(), None);
-        loop {
-            let page = s.browse(&filter, next.as_ref(), rows).unwrap();
-            for g in page.results {
+        let mut out = Vec::new();
+        for part in s.stretches(&filter, rows).unwrap() {
+            let found = s.stretch(&filter, &part).unwrap();
+            assert_eq!(found.len(), part.comics);
+            assert_eq!(
+                found.iter().map(|g| g.sources.len() as u64).sum::<u64>(),
+                part.files
+            );
+            for g in found {
                 let n = g.info.number().map_or(0, |n| n.start);
                 out.push((g.info.title.clone(), n, g.sources.len()));
             }
-            next = page.next;
-            if next.is_none() {
-                return out;
-            }
         }
+        out
     };
     let expected = [
         ("Akira", 2, 2),
@@ -441,12 +443,6 @@ fn catalogo_completo() {
     let two = all(&[1, 3], 2);
     assert_eq!(two.len(), 4);
     assert_eq!(two[0], ("Akira".to_owned(), 2, 1));
-    let filter = Filter {
-        chats: vec![1, 3],
-        limit: 0,
-    };
-    assert_eq!(s.count(&filter).unwrap(), 4);
-    assert_eq!(s.count(&Filter::default()).unwrap(), 6);
 }
 
 /// Qué foto le toca a cada archivo, y si es solo suya.

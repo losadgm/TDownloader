@@ -3,6 +3,7 @@
 
 pub mod cards;
 mod files;
+mod finds;
 mod issues;
 pub mod links;
 pub mod parser;
@@ -13,9 +14,10 @@ mod vocab;
 
 pub use cards::{Card, Cards, Series};
 pub use files::write_private;
+pub use finds::Find;
 pub use issues::{Edition, Issue, Wanted};
 pub use parser::{ParsedName, Range};
-pub use search::{Cursor, Filter, Ideas, Outcome, Page, Part, ResultGroup, Searcher, Source, Tier};
+pub use search::{Filter, Ideas, Outcome, Part, ResultGroup, Searcher, Source, Stretch, Tier};
 pub use store::{FileInfo, Link, Message, Picture, Shot, Store};
 
 #[derive(Debug)]

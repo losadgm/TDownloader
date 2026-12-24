@@ -1,12 +1,14 @@
 //! Hilo de búsqueda. Solo importa la última consulta: si se teclea más rápido
 //! de lo que se busca, las intermedias se saltan.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use tdl_core::{
-    Card, Cursor, Edition, Filter, Ideas, Issue, Outcome, Page, Searcher, Shot, Wanted,
+    Card, Edition, Filter, Find, Ideas, Issue, Outcome, ResultGroup, Searcher, Shot, Stretch,
+    Wanted,
 };
 use tdl_metadata::covers::{self, Pixels};
 
@@ -14,8 +16,9 @@ pub enum Ask {
     /// El índice ya existe y se puede abrir.
     Open(PathBuf),
     Query(Request),
-    /// El siguiente tramo del catálogo.
-    More,
+    /// Los tramos del catálogo que hay cerca de lo que se ve, y cuáles de ellos
+    /// faltan, por orden de prisa. Sustituye a lo pedido antes.
+    Near(Range<usize>, Vec<usize>),
     /// Lo que se sabe de un cómic.
     Card(Subject),
     /// Portadas pequeñas, para la lista.
@@ -61,6 +64,8 @@ pub struct Details {
     pub issue: Option<Issue>,
     /// Lo que dicen otras fuentes de la serie.
     pub card: Option<Card>,
+    /// Lo encontrado en internet, si ya se ha buscado.
+    pub find: Option<Find>,
     pub cover: Cover,
 }
 
@@ -72,8 +77,19 @@ impl Details {
             (Some(i), ..) => Some(format!("{site}/issue/{}/", i.id)),
             (None, Some(e), _) => Some(format!("{site}/series/{}/", e.id)),
             (None, None, Some(c)) => Some(c.url.clone()),
-            (None, None, None) => None,
+            (None, None, None) => self.found().map(|f| f.url.clone()),
         }
+    }
+
+    /// Lo encontrado en internet, si había algo.
+    pub fn found(&self) -> Option<&Find> {
+        self.find.as_ref().filter(|f| !f.is_empty())
+    }
+
+    pub fn has_summary(&self) -> bool {
+        self.issue.as_ref().is_some_and(|i| !i.summary.is_empty())
+            || self.card.as_ref().is_some_and(|c| !c.summary.is_empty())
+            || self.found().is_some_and(|f| !f.summary.is_empty())
     }
 }
 
@@ -81,21 +97,23 @@ pub enum Found {
     Results(Outcome),
     Card(Wanted, Box<Details>),
     Covers(Vec<(Subject, Cover)>),
+    /// El catálogo entero: cuántos cómics tiene cada tramo, y los que se ven.
     Catalogue {
-        page: Page,
-        /// Va a continuación de lo ya enviado; si no, lo sustituye.
-        append: bool,
+        sizes: Vec<usize>,
+        near: Vec<(usize, Vec<ResultGroup>)>,
         /// Archivos que hay en total.
         total: u64,
     },
+    /// Otro de sus tramos.
+    Stretch(usize, Vec<ResultGroup>),
 }
 
 /// Tamaño de las portadas de la lista: el doble de lo que ocupan.
 const THUMB: (u32, u32) = (90, 110);
 /// Pausa mínima entre repeticiones por contenido nuevo.
 const SETTLE: Duration = Duration::from_millis(700);
-/// Archivos en cada tramo del catálogo.
-const PAGE: usize = 300;
+/// Cómics en cada tramo del catálogo: varias pantallas, y se lee en pocos milisegundos.
+const STRETCH: usize = 60;
 
 /// `folder`: donde están las portadas.
 pub fn start(
@@ -110,25 +128,37 @@ pub fn start(
     tx
 }
 
-/// Hasta dónde se ha enseñado el catálogo.
+/// El catálogo que se está enseñando.
 #[derive(Default)]
 struct Shown {
-    rows: usize,
-    next: Option<Cursor>,
+    parts: Vec<Stretch>,
+    near: Range<usize>,
+    /// Los que faltan por leer.
+    missing: Vec<usize>,
+}
+
+impl Shown {
+    fn new() -> Self {
+        Self {
+            near: 0..2,
+            ..Self::default()
+        }
+    }
 }
 
 fn run(rx: &Receiver<Ask>, folder: &Path, answer: &dyn Fn(String, Result<Found, String>)) {
     let mut searcher: Option<Searcher> = None;
     let mut last: Option<Request> = None;
-    let mut shown = Shown::default();
+    let mut shown = Shown::new();
     let mut asked = false;
-    let mut more = false;
     let mut changed = false;
     let mut refreshed = Instant::now();
     let mut pause = SETTLE;
     loop {
         // Sin nada pendiente se espera sin gastar CPU.
-        let first = if changed {
+        let first = if !shown.missing.is_empty() {
+            rx.try_recv().ok()
+        } else if changed {
             match rx.recv_timeout(pause.saturating_sub(refreshed.elapsed())) {
                 Ok(a) => Some(a),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -151,11 +181,14 @@ fn run(rx: &Receiver<Ask>, folder: &Path, answer: &dyn Fn(String, Result<Found, 
                 },
                 Ask::Query(request) => {
                     last = Some(request);
-                    shown = Shown::default();
-                    more = false;
+                    shown = Shown::new();
                     asked = true;
                 }
-                Ask::More => more = true,
+                Ask::Near(near, missing) => {
+                    shown.near = near;
+                    shown.missing = missing;
+                    shown.missing.reverse();
+                }
                 Ask::Card(of) => {
                     if let Some(s) = &searcher {
                         let known = details(s, folder, &of).map_err(|e| e.to_string());
@@ -193,15 +226,19 @@ fn run(rx: &Receiver<Ask>, folder: &Path, answer: &dyn Fn(String, Result<Found, 
             changed = false;
             asked = last.is_some();
         }
-        if let Some(request) = &last
-            && (asked || more)
-        {
-            let found = find(s, request, &mut shown, more && !asked);
-            if let Some(found) = found.transpose() {
+        if let Some(request) = &last {
+            if asked {
+                let found = find(s, request, &mut shown);
                 answer(request.text.clone(), found.map_err(|e| e.to_string()));
+                asked = false;
+            } else if let Some(i) = shown.missing.pop()
+                && let Some(part) = shown.parts.get(i)
+            {
+                // De uno en uno: entre medias se puede haber ido a otra parte.
+                let read = s.stretch(&request.filter, part);
+                let read = read.map(|found| Found::Stretch(i, found));
+                answer(request.text.clone(), read.map_err(|e| e.to_string()));
             }
-            asked = false;
-            more = false;
         }
         if repeat {
             // Con mucho que repetir se espacia: nunca más del 5 % del tiempo.
@@ -246,46 +283,31 @@ fn details(s: &Searcher, folder: &Path, of: &Subject) -> tdl_core::Result<Detail
         edition,
         issue: issue.flatten(),
         card: s.card(&w.series)?,
+        find: s.find(w)?,
         cover: cover(Some(s), folder, of, None),
     })
 }
 
-fn find(
-    s: &Searcher,
-    request: &Request,
-    shown: &mut Shown,
-    append: bool,
-) -> tdl_core::Result<Option<Found>> {
+fn find(s: &Searcher, request: &Request, shown: &mut Shown) -> tdl_core::Result<Found> {
     let Request {
         text,
         filter,
         ideas,
     } = request;
+    shown.missing.clear();
     if !text.trim().is_empty() {
-        if append {
-            return Ok(None);
-        }
-        let outcome = match ideas {
+        shown.parts.clear();
+        return Ok(Found::Results(match ideas {
             Some(ideas) => s.search_with(text, ideas, filter)?,
             None => s.search(text, filter)?,
-        };
-        return Ok(Some(Found::Results(outcome)));
+        }));
     }
-    let page = if append {
-        if shown.next.is_none() {
-            return Ok(None);
-        }
-        shown.rows += PAGE;
-        s.browse(filter, shown.next.as_ref(), PAGE)?
-    } else {
-        // Al repetir se vuelve a dar todo lo que ya se había enseñado.
-        shown.rows = shown.rows.max(PAGE);
-        s.browse(filter, None, shown.rows)?
-    };
-    shown.next.clone_from(&page.next);
-    Ok(Some(Found::Catalogue {
-        page,
-        append,
-        total: s.count(filter)?,
-    }))
+    shown.parts = s.stretches(filter, STRETCH)?;
+    let near = shown.near.clone().filter(|i| *i < shown.parts.len());
+    let near = near.map(|i| Ok((i, s.stretch(filter, &shown.parts[i])?)));
+    Ok(Found::Catalogue {
+        near: near.collect::<tdl_core::Result<_>>()?,
+        sizes: shown.parts.iter().map(|p| p.comics).collect(),
+        total: shown.parts.iter().map(|p| p.files).sum(),
+    })
 }

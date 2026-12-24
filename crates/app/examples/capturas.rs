@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,7 @@ use slint::{ComponentHandle, LogicalPosition, Model, Timer};
 use tdl_metadata::{Failure, Net};
 use tdl_telegram::sim::SimOptions;
 use tdownloader::update::{Hub, Release};
-use tdownloader::{App, Fetch, Options, Phase, Stage, View};
+use tdownloader::{App, Fetch, Offer, Options, Phase, Stage, View};
 
 async fn sleep(ms: u64) {
     #[derive(Default)]
@@ -214,7 +214,10 @@ async fn switches(app: &App, expected: &[bool]) {
     assert_eq!(seen, expected, "lo que se ve");
 }
 
-/// Sin escribir nada sale todo, y se va cargando al bajar.
+/// Lo que ocupa de alto una fila.
+const ROW: f32 = 78.0;
+
+/// Sin escribir nada sale todo, y se va leyendo al bajar.
 async fn catalogue(app: &App, out: &Path) {
     clear(app);
     until(app, "catálogo", || {
@@ -224,25 +227,46 @@ async fn catalogue(app: &App, out: &Path) {
     sleep(200).await;
     assert!(!app.get_hint().is_empty(), "sin pista en el buscador");
     save(app, out, "5b-catalogo");
-    let first = app.get_rows().row_count();
-    let position = LogicalPosition::new(500.0, 400.0);
-    until(app, "carga más al bajar", || {
+    // Desde el principio se sabe lo larga que es, aunque solo se haya leído el principio.
+    let all = app.get_rows();
+    let long = all.row_count();
+    let ready = |i: usize| all.row_data(i).is_some_and(|r| !r.loading);
+    assert!(ready(0) && !ready(long - 1), "lee el catálogo entero");
+    let scroll = |by: f32| {
         app.window().dispatch_event(WindowEvent::PointerScrolled {
-            position,
+            position: LogicalPosition::new(500.0, 400.0),
             delta_x: 0.0,
-            delta_y: -4000.0,
+            delta_y: -by,
         });
-        app.get_rows().row_count() > first
-    })
-    .await;
+    };
+    // A buen paso no se llega nunca a ver una fila sin leer.
+    for step in 1..=200 {
+        scroll(120.0);
+        sleep(16).await;
+        let top = (step as f32 * 120.0 / ROW) as usize;
+        let seen = (top..(top + 9).min(long)).all(&ready);
+        assert!(seen, "se ven huecos en la fila {top}");
+    }
     save(app, out, "5c-catalogo-abajo");
+    // De un salto al final, y vuelta.
+    scroll(1e6);
+    until(app, "el final del catálogo", || ready(long - 1)).await;
+    assert!(!ready(0), "no suelta lo que queda lejos");
+    sleep(100).await;
+    save(app, out, "5d-catalogo-final");
+    scroll(-1e6);
+    until(app, "el principio otra vez", || ready(0)).await;
+    assert!(
+        all.row_count().abs_diff(long) < long / 20,
+        "cambia de tamaño"
+    );
 
     let picks = app.get_picks();
     let note = app.get_note();
     app.invoke_pick(picks.row_data(0).unwrap().key);
     until(app, "catálogo de un chat", || app.get_note() != note).await;
     let title = picks.row_data(0).unwrap().title;
-    let rows: Vec<_> = app.get_rows().iter().collect();
+    let rows: Vec<_> = app.get_rows().iter().filter(|r| !r.loading).collect();
     assert!(!rows.is_empty() && rows.iter().all(|r| r.source.contains(title.as_str())));
     let one = app.get_note();
     app.invoke_pick(picks.row_data(1).unwrap().key);
@@ -299,6 +323,13 @@ impl Net for Encyclopedia {
             .and_then(|mut p| p.write_image_data(&pixels))
             .map_err(|_| Failure::Missing)?;
         Ok(out)
+    }
+
+    fn page(&self, url: &str) -> Result<String, Failure> {
+        if !url.contains("akira") {
+            return Err(Failure::Missing);
+        }
+        Ok(r#"<meta property="og:image" content="/akira.jpg">"#.into())
     }
 
     fn set_token(&self, _: Option<String>) {}
@@ -443,7 +474,7 @@ async fn posted(app: &App, out: &Path) {
     .await;
     sleep(200).await;
     save(app, out, "6k-imagen-de-telegram");
-    app.invoke_close_card();
+    app.set_card_open(false);
     app.invoke_set_cards(true);
 }
 
@@ -491,8 +522,92 @@ async fn card(app: &App, out: &Path) {
     app.set_account_open(false);
     app.invoke_set_cards(false);
     assert!(app.get_card().missing.contains("desactivadas"));
-    app.invoke_close_card();
+    app.set_card_open(false);
     assert!(!app.get_card_open());
+}
+
+/// Lo que el catálogo no sabe se busca en internet al abrirlo, y solo una vez.
+async fn internet(app: &App, out: &Path) {
+    let missing = |what: &str| app.get_card().missing.contains(what);
+    clear(app);
+    write(app, "akira");
+    until(app, "akira", || {
+        let first = app.get_rows().row_data(0);
+        first.is_some_and(|r| r.title.to_lowercase().contains("akira"))
+    })
+    .await;
+    // Sin modelo, se cuenta que podría hacerse.
+    app.invoke_set_cards(true);
+    app.invoke_show_card(0);
+    until(app, "no está en el catálogo", || {
+        missing("Con un modelo de IA") && app.get_card().offer == Offer::Model
+    })
+    .await;
+    assert!(app.get_card_open() && app.get_panel_open());
+    save(app, out, "6l-sin-modelo");
+    let url: slint::SharedString = SERVICE.with_borrow(|s| s.as_str().into());
+    app.invoke_model_save(url, "clave".into(), "modelo-grande".into(), 0);
+    until(app, "modelo puesto", || app.get_model_active()).await;
+    assert_eq!(SEARCHES.load(Ordering::Relaxed), 0, "busca sin abrir nada");
+    app.invoke_show_card(0);
+    until(app, "lo encuentra en internet", || {
+        let c = app.get_card();
+        c.summary.starts_with("Neo-Tokio") && c.has_cover
+    })
+    .await;
+    let c = app.get_card();
+    assert_eq!(
+        (c.title.as_str(), c.source.as_str()),
+        ("Akira", "tienda.ejemplo.com")
+    );
+    assert_eq!(
+        (c.authors.as_str(), c.note.as_str()),
+        ("Katsuhiro Otomo", "")
+    );
+    until(app, "y su portada, en la lista", || {
+        app.get_rows().row_data(0).is_some_and(|r| r.has_cover)
+    })
+    .await;
+    sleep(200).await;
+    save(app, out, "6m-de-internet");
+    // Volver a abrirlo no gasta.
+    app.invoke_show_card(0);
+    sleep(600).await;
+    assert_eq!(SEARCHES.load(Ordering::Relaxed), 1);
+    // Los dos botones: cambiar de lado, y cerrar pulsando el que ya se ve.
+    let x = app.window().size().width as f32 - 25.0;
+    click(app, x - 40.0, 26.0);
+    assert!(
+        app.get_panel_open() && !app.get_card_open(),
+        "las descargas"
+    );
+    sleep(100).await;
+    save(app, out, "6n-descargas");
+    click(app, x - 80.0, 26.0);
+    assert!(app.get_panel_open() && app.get_card_open(), "la ficha");
+    assert_eq!(app.get_card().title, "Akira", "la ficha se olvida");
+    click(app, x - 80.0, 26.0);
+    assert!(!app.get_panel_open(), "no se cierra");
+    click(app, x - 80.0, 26.0);
+    // Si se descarta, no queda nada, y solo se repite si se pide.
+    app.invoke_reject_card();
+    until(app, "no se ha encontrado nada", || {
+        missing("ni en el catálogo ni en internet") && app.get_card().offer == Offer::Retry
+    })
+    .await;
+    assert!(!app.get_rows().row_data(0).unwrap().has_cover);
+    sleep(100).await;
+    save(app, out, "6o-nada");
+    app.invoke_look_again();
+    until(app, "se busca otra vez", || {
+        !app.get_card().source.is_empty()
+    })
+    .await;
+    assert_eq!(SEARCHES.load(Ordering::Relaxed), 2);
+    app.invoke_model_drop();
+    app.invoke_set_cards(false);
+    app.set_card_open(false);
+    clear(app);
 }
 
 /// Una descripción que no comparte palabras con la sinopsis, y el modelo.
@@ -586,12 +701,16 @@ thread_local! {
     static SERVICE: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
+/// Veces que se ha buscado en internet.
+static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+
 /// Un servicio de modelos que contesta siempre lo mismo.
 fn fake_service() {
     use std::io::{Read, Write};
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
     let answer = r#"{"choices":[{"message":{"content":"{\"obras\":[{\"original\":\"Superman: Red Son\",\"es\":\"Superman: Hijo Rojo\"}],\"palabras\":[]}"}}]}"#;
+    let web = r#"{"choices":[{"message":{"content":"{\"title\":\"Akira\",\"publisher\":\"Norma Editorial\",\"year\":2019,\"authors\":[\"Katsuhiro Otomo\"],\"summary\":\"Neo-Tokio, 2019. Una banda de moteros se cruza con un experimento militar que despierta en uno de ellos un poder imposible de contener.\",\"pages\":[\"https://tienda.ejemplo.com/akira\"]}","server_tool_calls":[{"calls":[{"sources":[{"url":"https://tienda.ejemplo.com/akira"}]}]}]}}]}"#;
     let models = r#"{"data":[{"id":"modelo-grande"},{"id":"modelo-mini","reasoning":{"supported_efforts":["low","none"]}}]}"#;
     std::thread::spawn(move || {
         for stream in server.incoming() {
@@ -604,7 +723,15 @@ fn fake_service() {
                 got.extend_from_slice(&buf[..n]);
             }
             let list = got.starts_with(b"GET /v1/models");
-            let body = if list { models } else { answer };
+            let search = b"deepseek_web_search";
+            let body = if list {
+                models
+            } else if got.windows(search.len()).any(|w| w == search) {
+                SEARCHES.fetch_add(1, Ordering::Relaxed);
+                web
+            } else {
+                answer
+            };
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -715,7 +842,7 @@ async fn tour(app: App, out: PathBuf) {
         "la barra lateral no responde"
     );
     until(&app, "empieza a indexar", || {
-        app.get_sync_detail().contains("indexados")
+        app.get_sync_detail().contains("listos")
     })
     .await;
     write(&app, "batm");
@@ -759,6 +886,7 @@ async fn tour(app: App, out: PathBuf) {
     posted(&app, &out).await;
     card(&app, &out).await;
     model(&app, &out).await;
+    internet(&app, &out).await;
     write(&app, "akira");
     until(&app, "en partes", || {
         app.get_rows()
@@ -824,6 +952,11 @@ fn main() {
         hub: hub.clone(),
     };
     fake_service();
+    // Uno que busca en internet, sin usar todavía.
+    let url = SERVICE.with_borrow(String::clone);
+    let model = json!({"active": false, "api": {
+        "url": url, "key": "", "model": "x", "effort": "auto", "engine": "deepseek"}});
+    std::fs::write(data.path().join("modelo.json"), model.to_string()).unwrap();
     HUB.set(Some(hub));
     let running = tdownloader::open(options).expect("la aplicación no abre");
     assert_eq!(running.app.get_panel_width(), 401.0);

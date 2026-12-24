@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
@@ -32,6 +33,8 @@ use crate::format::{bytes, count, duration, tidy};
 use crate::hints::{Hint, Hints};
 use crate::prefs::{MIN_HEIGHT, MIN_WIDTH, Prefs};
 use crate::provider::{Api, Chosen, Effort};
+use crate::research::{Ask as Research, Told as Researched};
+use crate::shelf::Shelf;
 use crate::spend::{self, Meter, Price};
 use crate::update::{Ask as Renew, Hub, Told as Renewed};
 
@@ -84,9 +87,9 @@ pub(crate) struct Ui {
     model_rows: Rc<VecModel<SharedString>>,
 
     query: String,
+    /// Lo encontrado al buscar; vacío si lo que se ve es el catálogo.
     outcome: Outcome,
-    /// Archivos que hay en los chats elegidos, si lo que se ve es el catálogo.
-    catalogue: Option<u64>,
+    catalogue: Option<Catalogue>,
     /// La próxima respuesta es a otra pregunta: se enseña desde el principio.
     fresh: bool,
     advice: Advice,
@@ -96,7 +99,7 @@ pub(crate) struct Ui {
     all: bool,
     expanded: HashSet<usize>,
     picked: HashSet<i64>,
-    rows: Rc<VecModel<Row>>,
+    rows: Rc<Shelf>,
 
     downloads: Vec<DownloadView>,
     download_rows: Rc<VecModel<Download>>,
@@ -137,6 +140,14 @@ pub(crate) struct Ui {
     seen: Option<Subject>,
     details: Details,
     quest: Quest,
+    /// Lecturas de la ficha pedidas y aún sin contestar.
+    reading: u32,
+    /// Quien busca en internet lo que el catálogo no sabe.
+    pub(crate) research: Option<Sender<Research>>,
+    /// En qué está ahora: una cosa cada vez.
+    looking: Option<Wanted>,
+    /// Por qué no se ha podido buscar lo que se ve.
+    failed: Option<Trouble>,
     /// Portadas de la lista que ya se han mirado, las haya o no.
     thumbs: HashMap<Wanted, Thumb>,
     /// Imágenes de Telegram ya pedidas: chat y mensaje. No se repiten.
@@ -150,6 +161,36 @@ pub(crate) struct Ui {
     /// Al teclear, menos aún: lo que se ve cambia con cada letra.
     fetch: Timer,
 }
+
+/// Todo lo que hay en los chats elegidos, repartido en tramos.
+#[derive(Default)]
+struct Catalogue {
+    /// Archivos que hay.
+    total: u64,
+    /// Cuántos cómics se esperan en cada tramo.
+    sizes: Vec<usize>,
+    /// Los que están leídos: solo los de cerca de lo que se ve.
+    read: HashMap<usize, Vec<ResultGroup>>,
+    /// Lo último que se ha pedido.
+    near: Range<usize>,
+}
+
+impl Catalogue {
+    /// Lo leído en los dos es lo mismo.
+    fn agrees(&self, o: &Self) -> bool {
+        let both = self
+            .read
+            .iter()
+            .filter_map(|(i, new)| Some((new, o.read.get(i)?)));
+        both.into_iter().all(|(a, b)| titles(a) == titles(b))
+    }
+}
+
+/// Más de los cómics que puede tener un tramo: así cada fila lleva un número propio,
+/// que no cambia al leer otros.
+const MOST: usize = 10_000;
+/// Filas que se tienen listas por encima y por debajo de lo que se ve.
+const AHEAD: usize = 120;
 
 /// En qué está la versión nueva: decide qué hace la opción del menú.
 #[derive(Default, PartialEq)]
@@ -170,6 +211,17 @@ enum Quest {
     Over,
     /// No se puede preguntar hasta entonces.
     Until(Instant),
+}
+
+/// Lo que le falta a una ficha.
+#[derive(Clone, Copy, PartialEq)]
+enum Lacking {
+    Nothing,
+    Cover,
+    Summary,
+    Both,
+    /// No se sabe ni qué es.
+    All,
 }
 
 /// La portada de una fila.
@@ -194,6 +246,12 @@ fn subject(r: &ResultGroup) -> Subject {
 
 /// Portadas pequeñas que se guardan en memoria: unos 25 kB cada una.
 const THUMBS: usize = 200;
+
+/// El nombre de una web, a partir de una dirección suya.
+fn site(url: &str) -> &str {
+    let host = tdl_metadata::net::host(url);
+    host.strip_prefix("www.").unwrap_or(host)
+}
 
 fn picture(p: &Pixels) -> Image {
     let buffer = SharedPixelBuffer::clone_from_slice(&p.rgb, p.width, p.height);
@@ -257,6 +315,10 @@ impl Ui {
             seen: None,
             details: Details::default(),
             quest: Quest::default(),
+            reading: 0,
+            research: None,
+            looking: None,
+            failed: None,
             thumbs: HashMap::new(),
             asked: HashSet::new(),
             arrived: HashSet::new(),
@@ -317,11 +379,6 @@ impl Ui {
         });
         app.on_model_limited(|t| with(|ui| ui.limit_model(&t)));
         app.on_model_drop(|| with(|ui| ui.drop_model()));
-        app.on_load_more(|| {
-            with(|ui| {
-                let _ = ui.finder.send(Ask::More);
-            });
-        });
         app.on_close_hint(|| {
             with(|ui| {
                 if let Some(h) = ui.hint {
@@ -349,17 +406,8 @@ impl Ui {
                 ui.want_covers();
             });
         });
-        app.on_show_card(|i| with(|ui| ui.open_card(i as usize)));
-        app.on_close_card(|| {
-            with(|ui| {
-                ui.seen = None;
-                ui.details = Details::default();
-                ui.app(|a| {
-                    a.set_card_open(false);
-                    a.set_card(Card::default());
-                });
-            });
-        });
+        app.on_show_card(|i| with(|ui| ui.open_card(i)));
+        app.on_look_again(|| with(|ui| ui.research_again()));
         app.on_visit_card(|| {
             with(|ui| {
                 if let Some(url) = ui.details.url() {
@@ -371,6 +419,7 @@ impl Ui {
         app.on_viewed(|top, fit| {
             with(|ui| {
                 ui.view = (top.max(0) as usize, fit.max(0) as usize);
+                ui.read_near();
                 ui.want_covers();
             });
         });
@@ -614,6 +663,7 @@ impl Ui {
         let found = match found {
             Ok(f) => f,
             Err(e) => {
+                self.reading = 0;
                 return self.app(|a| a.invoke_show_toast(format!("Falló la búsqueda: {e}").into()));
             }
         };
@@ -621,6 +671,8 @@ impl Ui {
             Found::Card(w, details) => {
                 if self.is_seen(&w) {
                     self.details = *details;
+                    self.reading = self.reading.saturating_sub(1);
+                    self.research();
                     self.show_card();
                     if self.details.cover.shot.is_some() {
                         self.show_missing();
@@ -629,46 +681,106 @@ impl Ui {
                 return;
             }
             Found::Covers(all) => return self.covers_read(all),
+            Found::Stretch(i, results) => return self.stretch_read(i, results),
             f => f,
         };
         // Una respuesta a lo que ya no está escrito solo haría parpadear.
         if text != self.query {
             return;
         }
-        let (outcome, total) = match found {
-            Found::Card(..) | Found::Covers(_) => return,
+        let (outcome, catalogue) = match found {
+            Found::Card(..) | Found::Covers(_) | Found::Stretch(..) => return,
             Found::Results(o) => (o, None),
-            Found::Catalogue {
-                page,
-                append: true,
-                total,
-            } => {
-                self.outcome.results.extend(page.results);
-                self.catalogue = Some(total);
-                return self.show_results();
+            Found::Catalogue { sizes, near, total } => {
+                let read = near.into_iter().collect();
+                let new = Catalogue {
+                    total,
+                    sizes,
+                    read,
+                    near: 0..0,
+                };
+                (Outcome::default(), Some(new))
             }
-            Found::Catalogue { page, total, .. } => (
-                Outcome {
-                    results: page.results,
-                    ..Outcome::default()
-                },
-                Some(total),
-            ),
         };
-        if titles(&outcome) != titles(&self.outcome) {
+        let same = match (&catalogue, &self.catalogue) {
+            (Some(new), Some(old)) => new.agrees(old),
+            (None, None) => titles(&outcome.results) == titles(&self.outcome.results),
+            _ => false,
+        };
+        if !same {
             self.expanded.clear();
             self.all = false;
         }
         self.outcome = outcome;
-        self.catalogue = total;
+        self.catalogue = catalogue;
         self.show_results();
         if std::mem::take(&mut self.fresh) {
+            self.view.0 = 0;
             self.app(|a| a.set_epoch(a.get_epoch().wrapping_add(1)));
         }
+        self.read_near();
         let entered = std::mem::take(&mut self.entered);
         if entered && self.has_model() && self.offers_model() {
             self.ask_model();
         }
+    }
+
+    // ---- El catálogo, por tramos.
+
+    /// El cómic de una fila, por el número que lleva puesto.
+    fn result(&self, id: i32) -> Option<&ResultGroup> {
+        let id = usize::try_from(id).ok()?;
+        match &self.catalogue {
+            Some(c) => c.read.get(&(id / MOST))?.get(id % MOST),
+            None => self.outcome.results.get(id),
+        }
+    }
+
+    /// Lo primero de lo que se está enseñando.
+    fn first_results(&self) -> &[ResultGroup] {
+        match &self.catalogue {
+            Some(c) => c.read.get(&0).map_or(&[], Vec::as_slice),
+            None => &self.outcome.results,
+        }
+    }
+
+    fn stretch_read(&mut self, i: usize, results: Vec<ResultGroup>) {
+        let rows = self.rows_of(&results, i * MOST);
+        let Some(c) = self.catalogue.as_mut().filter(|c| i < c.sizes.len()) else {
+            return;
+        };
+        c.read.insert(i, results);
+        self.rows.fill(i, rows);
+        self.want_covers();
+    }
+
+    /// Tiene leído lo de alrededor de lo que se ve, para que al llegar ya esté, y
+    /// suelta lo que queda lejos.
+    fn read_near(&mut self) {
+        let Some(c) = &mut self.catalogue else {
+            return;
+        };
+        let (top, fit) = self.view;
+        let near = self
+            .rows
+            .around(top.saturating_sub(AHEAD)..top + fit + AHEAD);
+        let seen = self.rows.around(top..top + fit);
+        let keep = near.start.saturating_sub(2)..near.end + 2;
+        c.read.retain(|i, _| {
+            let near = keep.contains(i);
+            if !near {
+                c.sizes[*i] = self.rows.empty(*i);
+            }
+            near
+        });
+        let mut missing: Vec<usize> = near.clone().filter(|i| !c.read.contains_key(i)).collect();
+        if c.near == near {
+            return;
+        }
+        c.near = near.clone();
+        // Primero lo que ya se está viendo.
+        missing.sort_by_key(|i| (seen.start.abs_diff(*i), *i));
+        let _ = self.finder.send(Ask::Near(near, missing));
     }
 
     // ---- Ayuda del modelo.
@@ -999,8 +1111,9 @@ impl Ui {
 
     fn show_hints(&mut self) {
         let blank = self.query.trim().is_empty();
-        let any = !self.outcome.results.is_empty();
-        let copies = self.outcome.results.iter().take(6);
+        let first = self.first_results();
+        let any = !first.is_empty();
+        let copies = first.iter().take(6);
         let candidates = [
             (Hint::Model, !self.has_model() && self.offers_model()),
             (Hint::Describe, blank && any),
@@ -1026,19 +1139,14 @@ impl Ui {
         let o = &self.outcome;
         let only_first = o.confident && !self.all;
         let shown = if only_first { 1 } else { o.results.len() };
-        let mut rows = Vec::new();
-        for (i, r) in o.results.iter().take(shown).enumerate() {
-            let expanded = self.expanded.contains(&i);
-            for (j, s) in r
-                .sources
-                .iter()
-                .enumerate()
-                .take(if expanded { usize::MAX } else { 1 })
-            {
-                rows.push(self.row(r, s, i, j, expanded));
+        self.rows.lay(match &self.catalogue {
+            Some(c) => {
+                let read = |i| Some(self.rows_of(c.read.get(&i)?, i * MOST));
+                let sizes = c.sizes.iter().enumerate();
+                sizes.map(|(i, size)| (*size, read(i))).collect()
             }
-        }
-        sync_model(&self.rows, rows);
+            None => vec![(shown, Some(self.rows_of(&o.results[..shown], 0)))],
+        });
         self.want_covers();
 
         let hidden = o.results.len() - shown.min(o.results.len());
@@ -1046,7 +1154,7 @@ impl Ui {
         if let Some(c) = &o.corrected {
             note = format!("Resultados de «{c}»");
         }
-        match self.catalogue {
+        match self.catalogue.as_ref().map(|c| c.total) {
             Some(1) => note = "1 archivo".into(),
             Some(n) if n > 0 => note = format!("{} archivos, de la A a la Z", count(n)),
             _ => {}
@@ -1085,6 +1193,20 @@ impl Ui {
         }
         self.show_advice();
         self.show_hints();
+    }
+
+    /// Las filas de unos cómics, numerados desde `base`.
+    fn rows_of(&self, results: &[ResultGroup], base: usize) -> Vec<Row> {
+        let mut rows = Vec::with_capacity(results.len());
+        for (i, r) in results.iter().take(MOST).enumerate() {
+            let i = base + i;
+            let expanded = self.expanded.contains(&i);
+            let shown = if expanded { usize::MAX } else { 1 };
+            for (j, s) in r.sources.iter().enumerate().take(shown) {
+                rows.push(self.row(r, s, i, j, expanded));
+            }
+        }
+        rows
     }
 
     fn row(&self, r: &ResultGroup, s: &Source, result: usize, index: usize, expanded: bool) -> Row {
@@ -1132,6 +1254,7 @@ impl Ui {
             .flatten();
         Row {
             head: index == 0,
+            loading: false,
             title: title.into(),
             has_cover: cover.is_some(),
             cover: cover.unwrap_or_default(),
@@ -1178,11 +1301,8 @@ impl Ui {
     }
 
     fn get(&mut self, r: &Row) {
-        let source = self
-            .outcome
-            .results
-            .get(r.result as usize)
-            .and_then(|g| g.sources.get(r.index as usize));
+        let source = self.result(r.result);
+        let source = source.and_then(|g| g.sources.get(r.index as usize));
         let (Some(s), Some(e)) = (source, self.engine.get()) else {
             return;
         };
@@ -1326,22 +1446,19 @@ impl Ui {
         match e {
             Told::Cover(w) => {
                 self.ask_card(&w);
-                if let Some(t) = self.thumbs.get(&w) {
-                    let items = t.items.clone();
-                    let _ = self
-                        .finder
-                        .send(Ask::Covers(vec![Subject { wanted: w, items }]));
-                }
+                self.read_cover(w);
             }
             Told::Issue(w) => self.ask_card(&w),
             Told::Done(w) => {
                 if self.is_seen(&w) {
                     self.quest = Quest::Over;
-                    self.show_card();
+                    // Con lo último que se haya guardado se decide si falta algo.
+                    self.ask_card(&w);
                 }
             }
             Told::Exhausted(time) => {
                 self.quest = Quest::Until(Instant::now() + time);
+                self.research();
                 self.show_card();
             }
             Told::BadToken => {
@@ -1396,7 +1513,8 @@ impl Ui {
 
     /// Hay algo nuevo de una serie, o se ha descartado lo que tenía.
     pub(crate) fn card_changed(&mut self, series: &str) {
-        if let Some(s) = self.seen.clone().filter(|s| s.wanted.series == series) {
+        let seen = self.seen.as_ref();
+        if let Some(s) = seen.filter(|s| s.wanted.series == series).cloned() {
             self.ask_card(&s.wanted);
         }
         // El catálogo no depende de las fichas; lo que se busca, sí.
@@ -1406,18 +1524,36 @@ impl Ui {
     }
 
     /// Vuelve a leer la ficha, si es la que se ve.
-    fn ask_card(&self, w: &Wanted) {
+    fn ask_card(&mut self, w: &Wanted) {
         if let Some(s) = self.seen.as_ref().filter(|s| s.wanted == *w) {
+            self.reading += 1;
             let _ = self.finder.send(Ask::Card(s.clone()));
         }
+    }
+
+    /// Vuelve a mirar la portada de una fila.
+    fn read_cover(&self, w: Wanted) {
+        if let Some(t) = self.thumbs.get(&w) {
+            let items = t.items.clone();
+            let of = Subject { wanted: w, items };
+            let _ = self.finder.send(Ask::Covers(vec![of]));
+        }
+    }
+
+    /// La fila se queda sin portada hasta que llegue otra.
+    fn drop_cover(&mut self, w: &Wanted) {
+        if let Some(t) = self.thumbs.get_mut(w).filter(|t| !t.posted) {
+            (t.image, t.settled) = (None, false);
+        }
+        self.show_results();
     }
 
     fn is_seen(&self, w: &Wanted) -> bool {
         self.seen.as_ref().is_some_and(|s| s.wanted == *w)
     }
 
-    fn open_card(&mut self, result: usize) {
-        let Some(r) = self.outcome.results.get(result) else {
+    fn open_card(&mut self, result: i32) {
+        let Some(r) = self.result(result) else {
             return;
         };
         let of = subject(r);
@@ -1425,9 +1561,113 @@ impl Ui {
         self.seen = Some(of);
         self.details = Details::default();
         self.quest = Quest::Going;
+        self.reading = 0;
+        self.failed = None;
         self.ask_card(&w);
         self.tell_catalog(Catalog::Open(w));
         self.learn(Hint::Card);
+        self.app(|a| {
+            a.set_card_open(true);
+            a.set_panel_open(true);
+        });
+    }
+
+    // ---- Lo que el catálogo no sabe.
+
+    /// Qué se echa en falta de lo que se está viendo.
+    fn lacking(&self) -> Lacking {
+        let d = &self.details;
+        // La de Telegram puede estar todavía de camino.
+        let coming = d.cover.shot;
+        let coming = coming.is_some_and(|s| !self.arrived.contains(&(s.chat, s.msg)));
+        let cover = d.cover.pixels.is_none();
+        if d.edition.is_none() && d.card.is_none() && d.found().is_none() {
+            return Lacking::All;
+        }
+        match (cover && !coming, !d.has_summary()) {
+            (true, true) => Lacking::Both,
+            (true, false) => Lacking::Cover,
+            (false, true) => Lacking::Summary,
+            (false, false) => Lacking::Nothing,
+        }
+    }
+
+    /// Busca en internet lo que le falte a la ficha abierta. Cuesta dinero: una vez
+    /// por cómic, y cuando el catálogo ya ha dicho todo lo que sabía.
+    fn research(&mut self) {
+        let ready = self.cards_on
+            && self.reading == 0
+            && !matches!(self.quest, Quest::Going)
+            && self.looking.is_none()
+            && self.failed.is_none()
+            && self.details.find.is_none();
+        if !ready || self.lacking() == Lacking::Nothing {
+            return;
+        }
+        let (Some(seen), Some(tx)) = (&self.seen, &self.research) else {
+            return;
+        };
+        let Some(api) = self.chosen.current().filter(|a| a.engine().is_some()) else {
+            return;
+        };
+        let d = &self.details;
+        let known = match (&d.edition, &d.card) {
+            (Some(e), _) => {
+                let title = d.issue.as_ref().map_or("", |i| i.title.as_str());
+                let all = [e.name.as_str(), title, &e.publisher, &number(e.year)];
+                join(all, ", ").into()
+            }
+            (None, Some(c)) => c.title.clone(),
+            (None, None) => String::new(),
+        };
+        let wanted = seen.wanted.clone();
+        self.looking = Some(wanted.clone());
+        let _ = tx.send(Research::Look {
+            wanted,
+            known,
+            api: api.clone(),
+        });
+    }
+
+    pub(crate) fn researched(&mut self, told: Researched) {
+        self.looking = None;
+        self.show_spent();
+        match told {
+            Researched::Done(w) => {
+                self.ask_card(&w);
+                self.read_cover(w);
+            }
+            Researched::Failed(w, why) => {
+                if self.is_seen(&w) {
+                    self.failed = Some(why);
+                }
+            }
+        }
+        // Mientras tanto se ha podido abrir otro.
+        self.research();
+        self.show_card();
+    }
+
+    /// Olvida lo que se encontró en internet. Con `again`, se busca otra vez.
+    fn forget_find(&mut self, w: &Wanted, again: bool) {
+        self.failed = None;
+        if self.details.find.take().is_none() {
+            return;
+        }
+        if let Some(tx) = &self.research {
+            self.looking = Some(w.clone());
+            let wanted = w.clone();
+            let _ = tx.send(Research::Drop { wanted, again });
+        }
+    }
+
+    fn research_again(&mut self) {
+        let Some(w) = self.seen.as_ref().map(|s| s.wanted.clone()) else {
+            return;
+        };
+        self.forget_find(&w, true);
+        self.research();
+        self.show_card();
     }
 
     /// Lo que se ve no es ese cómic: se busca otra edición.
@@ -1436,19 +1676,22 @@ impl Ui {
             return;
         };
         if let Some(e) = &self.details.edition {
+            let id = e.id;
             self.quest = Quest::Going;
-            // Sin portada hasta que llegue la de la otra edición.
-            if let Some(t) = self.thumbs.get_mut(&w).filter(|t| !t.posted) {
-                (t.image, t.settled) = (None, false);
-            }
-            self.tell_catalog(Catalog::Reject(w, e.id));
-            self.show_results();
+            // Se buscó con el nombre de esa edición.
+            self.forget_find(&w, true);
+            self.drop_cover(&w);
+            self.tell_catalog(Catalog::Reject(w, id));
         } else if let Some(card) = &self.details.card {
             let source = card.source.clone();
+            self.forget_find(&w, true);
             self.tell_cards(Cards::Reject {
                 series: w.series,
                 source,
             });
+        } else {
+            self.forget_find(&w, false);
+            self.drop_cover(&w);
         }
     }
 
@@ -1466,7 +1709,7 @@ impl Ui {
         let rows = (top..top + fit).map_while(|i| self.rows.row_data(i));
         let heads = rows.filter(|r| r.head);
         heads
-            .filter_map(|r| self.outcome.results.get(r.result as usize))
+            .filter_map(|r| self.result(r.result))
             .map(subject)
             .collect()
     }
@@ -1517,8 +1760,8 @@ impl Ui {
         let card = self.details.cover.shot.as_ref().is_some_and(here);
         let _ = self.finder.send(Ask::Keep(keep));
         let _ = self.finder.send(Ask::Covers(again));
-        if card && let Some(s) = &self.seen {
-            let _ = self.finder.send(Ask::Card(s.clone()));
+        if card && let Some(w) = self.seen.as_ref().map(|s| s.wanted.clone()) {
+            self.ask_card(&w);
         }
     }
 
@@ -1536,7 +1779,7 @@ impl Ui {
             self.thumbs.insert(of.wanted, new);
         }
         if any {
-            for i in 0..self.rows.row_count() {
+            for i in self.rows.loaded().into_iter().flatten() {
                 self.dress(i);
             }
         }
@@ -1548,7 +1791,7 @@ impl Ui {
         let Some(mut row) = self.rows.row_data(i).filter(|r| r.head) else {
             return;
         };
-        let Some(r) = self.outcome.results.get(row.result as usize) else {
+        let Some(r) = self.result(row.result) else {
             return;
         };
         let known = self.thumbs.get(&Wanted::of(&r.info));
@@ -1618,7 +1861,11 @@ impl Ui {
             card.cover = picture(p);
             card.has_cover = true;
         }
-        let known = d.edition.is_some() || d.card.is_some() || d.cover.pixels.is_some();
+        let found = d.found();
+        let lacking = self.lacking();
+        let known = lacking != Lacking::All || d.cover.pixels.is_some();
+        let looking = self.looking.is_some() && d.find.is_none() && self.failed.is_none();
+        let web = self.web_progress(lacking, looking);
         let progress = match &self.quest {
             _ if !self.cards_on => String::new(),
             Quest::Going => "Buscándolo en el catálogo…".into(),
@@ -1635,25 +1882,38 @@ impl Ui {
                 }
             }
         };
-        card.offer = self.cards_on && !self.has_account() && matches!(self.quest, Quest::Until(_));
+        let exhausted = matches!(self.quest, Quest::Until(_)) && !self.has_account();
+        let (web, offer) = match web {
+            Some((text, offer)) if self.cards_on => (text, offer),
+            _ => (String::new(), Offer::None),
+        };
+        card.offer = match offer {
+            Offer::None if self.cards_on && exhausted && !looking => Offer::Account,
+            o => o,
+        };
         if !known {
             card.missing = if !self.cards_on {
                 "Las fichas de internet están desactivadas. Se activan en el menú.".into()
-            } else if progress.is_empty() {
-                "Este cómic no aparece en ningún catálogo.".into()
             } else {
-                progress.into()
+                join([web.as_str(), &progress], "\n\n")
             };
         } else {
             let whole = d.issue.as_ref().is_some_and(|i| i.detailed) && d.cover.pixels.is_some();
-            if whole {
-                card.offer = false;
-            } else {
-                card.note = progress.into();
+            if whole && card.offer == Offer::Account {
+                card.offer = Offer::None;
+            }
+            let progress = if whole { "" } else { &progress };
+            card.note = join([web.as_str(), progress], "\n");
+            if let Some(f) = found {
+                card.title = f.title.as_str().into();
+                card.origin = join([f.publisher.as_str(), &number(f.year)], " · ");
+                card.authors = f.authors.join(", ").into();
+                card.source = site(&f.url).into();
             }
             if let Some(c) = &d.card {
                 card.title = c.title.as_str().into();
                 card.origin = join([c.source.as_str(), &number(c.year), &c.publisher], " · ");
+                card.authors = SharedString::new();
                 card.summary = c.summary.as_str().into();
                 card.writers = c.authors.join(", ").into();
                 card.genres = c.genres.join(", ").into();
@@ -1700,12 +1960,84 @@ impl Ui {
                 card.artists = i.artists.join(", ").into();
                 card.characters = i.characters.join(", ").into();
             }
+            if !card.writers.is_empty() || !card.artists.is_empty() {
+                card.authors = SharedString::new();
+            }
+            if let Some(f) = found.filter(|f| card.summary.is_empty() && !f.summary.is_empty()) {
+                card.summary = f.summary.as_str().into();
+                card.credit = format!("Resumido por IA a partir de {}", site(&f.url)).into();
+            }
         }
-        self.app(|a| {
-            a.set_card(card);
-            a.set_card_open(true);
-            a.set_panel_open(true);
-        });
+        self.app(|a| a.set_card(card));
+    }
+
+    /// Cómo va la búsqueda en internet, y qué se puede hacer.
+    fn web_progress(&self, lacking: Lacking, looking: bool) -> Option<(String, Offer)> {
+        let what = match lacking {
+            Lacking::Nothing => return None,
+            Lacking::All => "",
+            Lacking::Cover => "la portada",
+            Lacking::Summary => "el argumento",
+            Lacking::Both => "ni la portada ni el argumento",
+        };
+        let all = lacking == Lacking::All;
+        let name = self.chosen.current().map_or("", Api::name);
+        if looking {
+            let what = match lacking {
+                Lacking::All => "Buscándolo",
+                Lacking::Cover => "Buscando la portada",
+                Lacking::Summary => "Buscando el argumento",
+                _ => "Buscando la portada y el argumento",
+            };
+            return Some((format!("{what} en internet con {name}…"), Offer::None));
+        }
+        if matches!(self.quest, Quest::Going) {
+            return None;
+        }
+        if let Some(why) = &self.failed {
+            let offer = if why.needs_setup() {
+                Offer::Model
+            } else {
+                Offer::Retry
+            };
+            return Some((format!("No se ha podido buscar en internet. {why}"), offer));
+        }
+        if self.details.find.is_some() {
+            return Some(if all {
+                let text = "No se ha encontrado nada, ni en el catálogo ni en internet.";
+                (text.into(), Offer::Retry)
+            } else {
+                (
+                    format!("No se ha encontrado {what} en internet."),
+                    Offer::None,
+                )
+            });
+        }
+        if !all {
+            return None;
+        }
+        let able = self.chosen.current().is_some_and(|a| a.engine().is_some());
+        let over = matches!(self.quest, Quest::Over);
+        let missing = if over {
+            "Este cómic no aparece en el catálogo. "
+        } else {
+            ""
+        };
+        let text = if able {
+            missing.trim_end().to_owned()
+        } else if name.is_empty() {
+            format!("{missing}Con un modelo de IA también se puede buscar en internet.")
+        } else {
+            format!(
+                "{missing}{name} no busca en internet; con DeepSeek u OpenRouter, sí se podría."
+            )
+        };
+        let offer = if able || !over {
+            Offer::None
+        } else {
+            Offer::Model
+        };
+        Some((text, offer))
     }
 
     // ---- Descargas.
@@ -1893,7 +2225,7 @@ impl Ui {
         }
         let idle = s.chat.is_empty();
         let text = if !s.waiting.is_empty() {
-            format!("En espera: {}", s.waiting)
+            format!("Pausa: {}", s.waiting)
         } else if let [first, rest @ ..] = s.failed.as_slice() {
             let more = match rest.len() {
                 0 => String::new(),
@@ -1907,14 +2239,17 @@ impl Ui {
                 "Todo al día".into()
             }
         } else if s.files {
-            format!("Leyendo {}", s.chat)
+            format!("Buscando archivos en {}", s.chat)
         } else {
-            format!("Textos de {}", s.chat)
+            format!("Leyendo las sinopsis de {}", s.chat)
         };
         let detail = match s.indexed {
             0 => String::new(),
-            1 => "1 archivo indexado".into(),
-            n => format!("{} archivos indexados", count(n)),
+            1 => "1 archivo listo".into(),
+            n if !idle && !s.files => {
+                format!("{} archivos listos; ahora, de qué van", count(n))
+            }
+            n => format!("{} archivos listos", count(n)),
         };
         self.app(|a| {
             a.set_sync_text(text.into());
@@ -2048,9 +2383,8 @@ fn initial(title: &str) -> SharedString {
         .map_or("·".into(), |c| c.to_uppercase().to_string().into())
 }
 
-fn titles(o: &Outcome) -> Vec<(&str, Option<tdl_core::Range>)> {
-    o.results
-        .iter()
+fn titles(all: &[ResultGroup]) -> Vec<(&str, Option<tdl_core::Range>)> {
+    all.iter()
         .map(|r| (r.info.title.as_str(), r.info.number()))
         .collect()
 }

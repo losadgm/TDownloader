@@ -283,6 +283,9 @@ mod tests {
     }
 
     impl Net for Fake {
+        fn page(&self, _: &str) -> Result<String, Failure> {
+            Err(Failure::Missing)
+        }
         fn fetch(&self, url: &str, body: Option<&Value>) -> Result<Value, Failure> {
             let all = format!("{url} {}", body.unwrap_or(&Value::Null));
             self.asked.lock().unwrap().push(all.clone());

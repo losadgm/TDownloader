@@ -380,21 +380,18 @@ fn main() -> tdl_core::Result<()> {
         ),
     ] {
         let t = Instant::now();
-        let n = searcher.count(&filter)?;
+        let parts = searcher.stretches(&filter, 60)?;
         let counted = t.elapsed().as_secs_f64() * 1e3;
-        let (mut next, mut times) = (None, Vec::new());
-        for _ in 0..100 {
+        let n: u64 = parts.iter().map(|p| p.files).sum();
+        let mut times = Vec::new();
+        for part in parts.iter().step_by(parts.len() / 100 + 1) {
             let t = Instant::now();
-            let page = searcher.browse(&filter, next.as_ref(), 300)?;
+            searcher.stretch(&filter, part)?;
             times.push(t.elapsed().as_secs_f64() * 1e3);
-            next = page.next;
-            if next.is_none() {
-                break;
-            }
         }
         let worst = times.iter().copied().fold(0.0, f64::max);
         println!(
-            "Catálogo ({label}, {n}): contar {counted:.1} ms, primer tramo {:.1}, peor {worst:.1}",
+            "Catálogo ({label}, {n}): repartir {counted:.1} ms, primer tramo {:.1}, peor {worst:.1}",
             times[0]
         );
     }

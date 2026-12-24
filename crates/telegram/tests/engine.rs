@@ -263,6 +263,128 @@ async fn acceso_completo_y_con_errores() {
     assert!(session.exists());
 }
 
+/// Marcar y desmarcar deprisa: vale lo último, en el orden que sea.
+#[tokio::test(flavor = "multi_thread")]
+async fn cambiar_de_idea_deprisa() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = start(small(SimOptions::instant(), 400), dir.path());
+    r.chats().await;
+    for _ in 0..50 {
+        r.engine.select_chat(-5, true);
+        r.engine.select_chat(-5, false);
+    }
+    r.engine.select_chat(-5, true);
+    let quiet = Duration::from_millis(500);
+    let mut last = SyncStatus::default();
+    while let Ok(Some(e)) = tokio::time::timeout(quiet, r.events.recv()).await {
+        if let Event::Sync(s) = e {
+            last = s;
+        }
+    }
+    assert_eq!((last.chat.as_str(), last.indexed), ("", 400));
+}
+
+/// Un chat quitado y vuelto a poner mientras llegaba una página empieza de cero.
+#[tokio::test(start_paused = true)]
+async fn lo_quitado_a_medias_se_vuelve_a_leer() {
+    let step = Duration::from_millis(10);
+    let options = SimOptions {
+        latency: step,
+        ..SimOptions::instant()
+    };
+    for turns in 0..16 {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(
+            tdl_core::Store::open(&index_path(dir.path())).unwrap(),
+        ));
+        let state = Arc::new(Mutex::new(
+            tdl_telegram::State::open(&dir.path().join("e.db")).unwrap(),
+        ));
+        let info = ChatInfo {
+            id: -5,
+            title: "Cómics".into(),
+            kind: ChatKind::Group,
+        };
+        let choose = || {
+            store.lock().unwrap().add_chat(-5, "Cómics").unwrap();
+            state.lock().unwrap().select(&info).unwrap();
+        };
+        choose();
+        let sync = tdl_telegram::sync::Sync {
+            client: Arc::new(small(options.clone(), 400)),
+            store: store.clone(),
+            state: state.clone(),
+            wake: Default::default(),
+            notify: Box::new(|_| {}),
+            live: Default::default(),
+        };
+        let change = async {
+            tokio::time::sleep(step * turns + step / 2).await;
+            state.lock().unwrap().unselect(-5).unwrap();
+            sync.live.lock().unwrap().remove(&-5);
+            store.lock().unwrap().remove_chat(-5).unwrap();
+            choose();
+        };
+        tokio::join!(sync.pass(), change);
+        assert!(sync.pass().await);
+        let left = store.lock().unwrap().item_count().unwrap();
+        assert_eq!(left, 400, "quitado tras {turns} peticiones");
+    }
+}
+
+/// Tras los archivos, de un canal solo se piden los mensajes que faltan.
+#[tokio::test(start_paused = true)]
+async fn el_texto_se_pide_sin_volver_a_leer_los_archivos() {
+    const CHANNEL: i64 = -1_000_000_000_005;
+    let dir = tempfile::tempdir().unwrap();
+    let info = ChatInfo {
+        id: CHANNEL,
+        title: "Cómics".into(),
+        kind: ChatKind::Channel,
+    };
+    // Una sinopsis cada diez, y las treinta primeras también son texto.
+    let message = |n: i64| {
+        let mut m = sim::file(n, n, &format!("Saga {n:04}.cbz"), 10);
+        if n % 10 == 0 || n <= 30 {
+            m.file = None;
+            m.text = format!("Sinopsis número {n}, con palabras");
+        }
+        m
+    };
+    let chats = vec![(info.clone(), (1..=3000).map(message).collect())];
+    let client = Arc::new(Sim::new(SimOptions::instant(), chats));
+    let path = index_path(dir.path());
+    let store = Arc::new(Mutex::new(tdl_core::Store::open(&path).unwrap()));
+    let state = tdl_telegram::State::open(&dir.path().join("e.db")).unwrap();
+    store.lock().unwrap().add_chat(CHANNEL, "Cómics").unwrap();
+    state.select(&info).unwrap();
+    let sync = tdl_telegram::sync::Sync {
+        client: client.clone(),
+        store: store.clone(),
+        state: Arc::new(Mutex::new(state)),
+        wake: Default::default(),
+        notify: Box::new(|_| {}),
+        live: Default::default(),
+    };
+    assert!(sync.pass().await);
+    // 1 para empezar, 27 de archivos, 1 para saber cuántos hay y 4 de lo que falta.
+    let calls = client.calls.load(Ordering::Relaxed);
+    assert!(
+        calls <= 34,
+        "{calls} peticiones; leyéndolo entero serían 58"
+    );
+    drop(store);
+    let texts = Searcher::open(&path).unwrap();
+    for n in [1, 30, 40, 1500, 2990] {
+        let found = first(dir.path(), &format!("sinopsis {n}"));
+        assert!(found.is_some(), "falta el texto {n}");
+    }
+    drop(texts);
+    let conn = tdl_core::Store::open(&path).unwrap();
+    assert_eq!(conn.gaps(CHANNEL, 45, 5).unwrap(), [40, 30, 29, 28, 27]);
+    assert_eq!(conn.gap_count(CHANNEL, 45).unwrap(), 31);
+}
+
 #[tokio::test(start_paused = true)]
 async fn no_repite_peticiones_de_mas() {
     let dir = tempfile::tempdir().unwrap();

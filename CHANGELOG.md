@@ -11,6 +11,14 @@
   catálogo.
 - El modelo de IA reconoce también títulos que no aparecen en el catálogo, por mal
   escritos o traducidos.
+- Al abrir un cómic que no está en el catálogo, o que no tiene portada o argumento, el
+  modelo de IA lo busca en internet. Solo gasta en lo que se abre.
+- La ficha y las descargas tienen cada una su botón, y se alterna entre ellas.
+- La barra de la lista mide desde el principio todo lo que hay, y se puede saltar a
+  cualquier parte: lo de alrededor se lee antes de llegar.
+- Tras encontrar los archivos, para leer las sinopsis de un canal solo se piden los
+  mensajes que faltan, y no el canal entero otra vez.
+- Marcar y desmarcar chats deprisa ya no deja alguno a medio leer.
 - Límite de gasto mensual para el modelo, junto a su elección: 0,50 $ de serie.
 - Se actualiza sola, sin cuenta ni programas de GitHub. Con el paquete `.deb` sigue
   pidiendo permiso.

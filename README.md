@@ -26,13 +26,19 @@ se descarga nada.
 
 ## El modelo de IA
 
-Es opcional, y de serie no hay ninguno. Hace dos cosas:
+Es opcional, y de serie no hay ninguno. Hace tres cosas:
 
 - **Deducir un cómic por su argumento.** Si lo escrito no encaja claramente con nada, se
   le pregunta con Intro. Se le envía solo esa frase.
 - **Reconocer títulos que no están en el catálogo**, por mal escritos, abreviados o
-  traducidos. Solo de lo que se ve o se abre, y una vez por serie. Se le envían el título,
-  el número y el año. Él propone nombres, y valen solo si están de verdad en el catálogo.
+  traducidos. Solo de lo que se abre, y una vez por serie. Se le envían el título, el
+  número y el año. Él propone nombres, y valen solo si están de verdad en el catálogo.
+- **Buscar en internet lo que falte** al abrir un cómic: qué es, si no está en el
+  catálogo, su portada o su argumento. Una vez por cómic; si no hay nada, lo dice y se
+  puede repetir. Se le envía lo mismo y, si se conoce, el nombre que le da el catálogo.
+  Valen solo las páginas que ha encontrado de verdad, y de ellas sale la portada. Lo
+  hacen los modelos de DeepSeek (siempre con `deepseek-flash`) y los de OpenRouter, que
+  cobra aparte cada búsqueda.
 
 En el menú, «Modelo de IA» pide la dirección, la clave y el nombre del modelo de cualquier
 servicio compatible con la API de OpenAI, y cuánto debe razonar. Con DeepSeek:
@@ -67,7 +73,8 @@ contraseña. Las portadas quedan en la carpeta de datos, en `portadas`.
 De Wikipedia, MangaUpdates y Open Library salen otros títulos y argumentos, que
 sirven para buscar: «red son» encuentra «Superman - Hijo Rojo».
 
-A internet solo salen el título, el número y el año. Se desactiva en el menú, en
+A internet solo salen el título, el número y el año, o el nombre que les da el catálogo.
+Se desactiva en el menú, en
 «Fichas y portadas de internet».
 
 Para ver qué cómic se cree que es cada archivo:

@@ -974,6 +974,13 @@ impl Telegram for Real {
         Ok(page(batch(answer)))
     }
 
+    async fn messages(&self, chat: i64, ids: &[i64]) -> ApiResult<Vec<Message>> {
+        let (_, found) = self.conn().await?.messages(chat, ids).await?;
+        let there = found.messages.into_iter();
+        let there = there.filter(|m| !matches!(m, tl::enums::Message::Empty(_)));
+        Ok(there.map(convert).collect())
+    }
+
     async fn pictures(&self, chat: i64, msgs: &[i64]) -> ApiResult<Vec<(i64, Vec<u8>)>> {
         let conn = self.conn().await?;
         let (_, found) = conn.messages(chat, msgs).await?;

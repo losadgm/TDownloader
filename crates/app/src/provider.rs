@@ -47,6 +47,14 @@ impl Effort {
     }
 }
 
+/// Cómo busca en internet un servicio: no hay una forma común de pedírselo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    Deepseek,
+    Openrouter,
+}
+
 /// Un servicio compatible con OpenAI. Sin `Debug`, para que la clave no acabe
 /// en ningún mensaje.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -60,6 +68,9 @@ pub struct Api {
     /// Lo que cobra, si el servicio lo dice.
     #[serde(default)]
     pub price: Option<Price>,
+    /// Si busca como otro, por estar delante de él. Se pone a mano en el archivo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<Engine>,
 }
 
 /// Lo que se supone que cobra uno del que no se sabe: como los más caros.
@@ -76,6 +87,25 @@ impl Api {
 
     pub fn host(&self) -> &str {
         host(&self.url).unwrap_or_default()
+    }
+
+    /// Con qué puede buscar en internet, si puede.
+    pub fn engine(&self) -> Option<Engine> {
+        self.engine.or(match self.host() {
+            "api.deepseek.com" => Some(Engine::Deepseek),
+            "openrouter.ai" => Some(Engine::Openrouter),
+            _ => None,
+        })
+    }
+
+    /// El que se usa para buscar, con la misma cuenta. En DeepSeek solo sabe uno.
+    pub fn searcher(&self) -> Self {
+        let mut api = self.clone();
+        if self.host() == "api.deepseek.com" && !self.model.contains("flash") {
+            api.model = "deepseek-flash".into();
+            api.price = None;
+        }
+        api
     }
 
     /// Está en este equipo o en la red de casa.
@@ -154,9 +184,10 @@ impl Chosen {
     pub fn draft(&self, url: &str, key: &str, model: &str) -> Result<Api, String> {
         let url = normalize(url)?;
         let mut key = key.trim().to_owned();
+        let saved = self.api.as_ref();
+        let saved = saved.filter(|s| host(&s.url) == host(&url));
         if key.is_empty()
-            && let Some(saved) = &self.api
-            && host(&saved.url) == host(&url)
+            && let Some(saved) = saved
         {
             key.clone_from(&saved.key);
         }
@@ -169,6 +200,7 @@ impl Chosen {
             model: model.trim().to_owned(),
             effort: Effort::default(),
             price: None,
+            engine: saved.and_then(|s| s.engine),
         })
     }
 }
@@ -286,6 +318,22 @@ mod tests {
         assert_eq!(price("http://[::1]:8080/v1", "x"), Some((0.0, 0.0)));
         assert_eq!(price("https://a.com/v1", "solar:free"), Some((0.0, 0.0)));
         assert_eq!(price("https://a.com/v1", "caro"), None);
+    }
+
+    #[test]
+    fn quien_busca_en_internet() {
+        let api = |url: &str, model: &str| Api {
+            url: url.into(),
+            model: model.into(),
+            ..Api::default()
+        };
+        let pro = api("https://api.deepseek.com", "deepseek-v4-pro");
+        assert_eq!(pro.engine(), Some(Engine::Deepseek));
+        assert_eq!(pro.searcher().model, "deepseek-flash");
+        let other = api("https://openrouter.ai/api/v1", "a/b:free");
+        assert_eq!(other.engine(), Some(Engine::Openrouter));
+        assert_eq!(other.searcher().model, "a/b:free");
+        assert_eq!(api("http://localhost:11434/v1", "x").engine(), None);
     }
 
     #[test]

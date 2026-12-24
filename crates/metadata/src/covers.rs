@@ -52,6 +52,14 @@ fn decode(bytes: &[u8]) -> Option<image::DynamicImage> {
     reader.decode().ok()
 }
 
+/// Si es una imagen con la forma y el tamaño de una portada, y no un logotipo.
+pub(crate) fn is_cover(bytes: &[u8]) -> bool {
+    decode(bytes).is_some_and(|i| {
+        let (w, h) = (i.width(), i.height());
+        w >= 120 && h * 10 >= w * 11 && h <= w * 2
+    })
+}
+
 /// Una portada guardada, lista para dibujar.
 #[derive(Clone)]
 pub struct Pixels {
@@ -128,6 +136,11 @@ mod tests {
         let mut big = Vec::new();
         let image = image::RgbImage::new(1000, 1500);
         JpegEncoder::new(&mut big).encode_image(&image).unwrap();
+        assert!(is_cover(&big) && !is_cover(b"<html>"));
+        let mut logo = Vec::new();
+        let square = image::RgbImage::new(600, 600);
+        JpegEncoder::new(&mut logo).encode_image(&square).unwrap();
+        assert!(!is_cover(&logo));
         assert!(save(&to, &big).unwrap());
         let (w, h) = image::image_dimensions(&to).unwrap();
         assert!(w <= WIDTH && h <= HEIGHT && w >= 350, "{w}x{h}");

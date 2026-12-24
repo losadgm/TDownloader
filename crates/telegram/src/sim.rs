@@ -272,6 +272,14 @@ impl Telegram for Sim {
         })
     }
 
+    async fn messages(&self, chat: i64, ids: &[i64]) -> ApiResult<Vec<Message>> {
+        self.request().await?;
+        let chats = lock(&self.chats);
+        let c = chats.iter().find(|c| c.info.id == chat);
+        let all = c.ok_or(ApiError::Gone)?.messages.iter();
+        Ok(all.filter(|m| ids.contains(&m.id)).cloned().collect())
+    }
+
     async fn pictures(&self, chat: i64, msgs: &[i64]) -> ApiResult<Vec<(i64, Vec<u8>)>> {
         self.request().await?;
         let chats = lock(&self.chats);

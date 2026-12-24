@@ -105,7 +105,6 @@ pub fn start(
                 guess: None,
                 guess_at: Instant::now(),
                 guessed: HashMap::new(),
-                puzzles: VecDeque::new(),
             };
             if let Err(e) = c.run(&rx) {
                 eprintln!("TDownloader: se dejan de buscar portadas: {e}");
@@ -202,8 +201,6 @@ struct Catalog {
     guess_at: Instant,
     /// Lo que ha contestado y aún no se ha podido comprobar.
     guessed: HashMap<String, Vec<String>>,
-    /// Lo que se ve y no se ha encontrado: se pregunta cuando no quede otra cosa.
-    puzzles: VecDeque<Wanted>,
 }
 
 impl Catalog {
@@ -239,7 +236,6 @@ impl Catalog {
                         self.show = all.into();
                         self.browsing = browsing;
                         self.waiting.clear();
-                        self.puzzles.clear();
                     }
                     Ask::Guess(g) => {
                         self.guess = g;
@@ -289,12 +285,7 @@ impl Catalog {
         }
         if let Some(w) = self.show.pop_front() {
             match self.cover(&w, reserve) {
-                Ok(true) => {}
-                Ok(false) => {
-                    if self.can_guess(&w)? {
-                        self.puzzles.push_back(w);
-                    }
-                }
+                Ok(_) => {}
                 Err(Stop::Db(e)) => return Err(e),
                 // Las demás puede que ya se sepan o sean de otra fuente.
                 Err(_) => self.waiting.push(w),
@@ -309,25 +300,6 @@ impl Catalog {
             }
             return Ok(Some(Duration::ZERO));
         }
-        if self.budget.left() >= reserve + TO_CHECK
-            && let Some(w) = self.puzzles.pop_front()
-        {
-            if !self.can_guess(&w)? {
-                return Ok(Some(Duration::ZERO));
-            }
-            match self.guess(&w, reserve) {
-                Ok(None) => {}
-                Ok(Some(_)) => {
-                    (self.tell)(Event::Issue(w.clone()));
-                    // Con su nombre ya se sabe dónde está la portada.
-                    self.nothing.remove(&w);
-                    self.show.push_front(w);
-                }
-                Err(Stop::Db(e)) => return Err(e),
-                Err(_) => {}
-            }
-            return Ok(Some(Duration::ZERO));
-        }
         let wait = if self.waiting.is_empty() {
             self.background()?
         } else {
@@ -336,9 +308,7 @@ impl Catalog {
         };
         let open = self.open.as_ref();
         let open = open.map(|_| self.open_at.saturating_duration_since(Instant::now()));
-        let puzzles = !self.puzzles.is_empty();
-        let puzzles = puzzles.then(|| self.budget.until(reserve + TO_CHECK));
-        Ok(wait.into_iter().chain(open).chain(puzzles).min())
+        Ok(wait.into_iter().chain(open).min())
     }
 
     /// Lo que falta para poder volver a preguntar tras un fallo.
@@ -765,6 +735,9 @@ mod tests {
     }
 
     impl Net for Fake {
+        fn page(&self, _: &str) -> Result<String, Failure> {
+            Err(Failure::Missing)
+        }
         fn fetch(&self, url: &str, _: Option<&Value>) -> Result<Value, Failure> {
             self.asked.lock().unwrap().push(url.to_owned());
             if self.down {
@@ -948,12 +921,13 @@ mod tests {
         let (e, _) = s.searcher.issue(&odd("Gato", 2)).unwrap().unwrap();
         assert_eq!(e.name, "Blacksad");
         assert!(s.searcher.card("gato").unwrap().is_none(), "no se enseña");
-        // Con lo que solo se ve, igual. Lo que no sabe no se pregunta otra vez, y no
-        // vale una serie que no llega a ese número.
+        // Lo que solo se ve no gasta. Lo que no sabe no se pregunta otra vez, y no vale
+        // una serie que no llega a ese número.
         let rest = [odd("Raro", 1), odd("Largo", 9), odd("Gato", 1)];
         s.show(rest.to_vec(), false);
         s.until(&Event::Cover(odd("Gato", 1)));
-        for w in &rest[..2] {
+        assert_eq!(*asked.lock().unwrap(), ["Gato"]);
+        for w in rest[..2].iter().chain(&rest[..2]) {
             s.ask.send(Ask::Open(w.clone())).unwrap();
             s.until(&Event::Done(w.clone()));
         }

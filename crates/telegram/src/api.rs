@@ -120,6 +120,13 @@ pub trait Telegram: Send + Sync + 'static {
         before: Option<i64>,
         limit: usize,
     ) -> impl Future<Output = ApiResult<Page>> + Send;
+    /// Esos mensajes, los que aún existan. Solo en canales y supergrupos, donde cada
+    /// chat numera los suyos.
+    fn messages(
+        &self,
+        chat: i64,
+        ids: &[i64],
+    ) -> impl Future<Output = ApiResult<Vec<Message>>> + Send;
     /// Las imágenes que llevan esos mensajes, en tamaño de portada. Falta la de
     /// quien no tenga.
     fn pictures(

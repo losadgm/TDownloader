@@ -363,7 +363,7 @@ impl<T: Telegram> Engine<T> {
         // Quitar un chat grande tarda; fuera del hilo de la interfaz.
         self.rt.spawn_blocking(move || {
             for id in ids {
-                e.select_one(id, on);
+                e.apply_choice(id);
             }
             e.inner.wake.notify_one();
             e.emit(Event::Changed);
@@ -378,15 +378,20 @@ impl<T: Telegram> Engine<T> {
         self.announce(&chats);
     }
 
-    fn select_one(&self, id: i64, on: bool) {
-        let info = lock(&self.inner.chats)
+    /// Deja un chat como esté marcado ahora. Al pulsar deprisa, estas tareas pueden
+    /// acabar en otro orden: vale lo último que se ve, no lo que se pidió en cada una.
+    fn apply_choice(&self, id: i64) {
+        let mut store = lock(&self.inner.store);
+        let row = lock(&self.inner.chats)
             .iter()
             .find(|r| r.info.id == id)
-            .map(|r| r.info.clone());
-        let Some(info) = info else { return };
+            .map(|r| (r.info.clone(), r.selected));
+        let Some((info, on)) = row else { return };
         let result = (|| -> tdl_core::Result<()> {
-            let mut store = lock(&self.inner.store);
             let state = lock(&self.inner.state);
+            if state.is_selected(id)? == on {
+                return Ok(());
+            }
             if on {
                 store.add_chat(id, &info.title)?;
                 state.select(&info)?;
@@ -398,6 +403,7 @@ impl<T: Telegram> Engine<T> {
             }
             Ok(())
         })();
+        drop(store);
         if let Err(err) = result {
             self.mark(&[id], !on);
             self.emit(Event::Error(format!(

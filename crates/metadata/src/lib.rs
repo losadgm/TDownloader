@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod covers;
 pub mod gcd;
 pub mod net;
+pub mod pages;
 mod sources;
 mod worker;
 

@@ -1,5 +1,7 @@
 //! El Telegram con el que trabaja la aplicación: el de verdad o el de demostración.
 
+use tdl_core::Message;
+
 use crate::api::{ApiResult, ChatInfo, Chunks, History, Page, SignIn, Telegram, Update};
 use crate::real::{Real, RealDownload};
 use crate::sim::{Sim, SimDownload};
@@ -64,6 +66,9 @@ impl Telegram for Client {
         limit: usize,
     ) -> ApiResult<Page> {
         either!(self, c => c.history(chat, kind, before, limit))
+    }
+    async fn messages(&self, chat: i64, ids: &[i64]) -> ApiResult<Vec<Message>> {
+        either!(self, c => c.messages(chat, ids))
     }
     async fn pictures(&self, chat: i64, msgs: &[i64]) -> ApiResult<Vec<(i64, Vec<u8>)>> {
         either!(self, c => c.pictures(chat, msgs))

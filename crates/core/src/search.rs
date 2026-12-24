@@ -5,9 +5,10 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 
 use crate::cards::{self, Card};
+use crate::finds::{self, Find};
 use crate::issues::{self, Edition, Issue, Wanted};
 use crate::parser::{self, ParsedName, Range};
 use crate::store::{
@@ -95,19 +96,22 @@ pub struct Ideas {
     pub words: Vec<String>,
 }
 
-/// Por dónde va el catálogo: lo siguiente es lo posterior a este título y número.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Cursor {
+/// Un sitio del catálogo: un título y un número.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Place {
     title_key: String,
-    num: Option<u32>,
+    /// -1 si no tiene.
+    num: i64,
 }
 
-/// Un tramo del catálogo, por orden alfabético y de lectura.
-#[derive(Debug, Clone, Default)]
-pub struct Page {
-    pub results: Vec<ResultGroup>,
-    /// Desde dónde seguir; `None` si no hay más.
-    pub next: Option<Cursor>,
+/// Un tramo del catálogo, por orden alfabético y de lectura. Nunca parte un cómic.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Stretch {
+    first: Place,
+    last: Place,
+    /// Cuántos cómics tiene, más o menos: puede haber varias ediciones del mismo.
+    pub comics: usize,
+    pub files: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -312,91 +316,66 @@ impl Searcher {
         })
     }
 
-    /// Todo lo que hay en los chats elegidos, un tramo de unos `rows` archivos
-    /// cada vez.
-    pub fn browse(&self, filter: &Filter, after: Option<&Cursor>, rows: usize) -> Result<Page> {
-        let chats = chat_condition(filter);
-        let after = after.map(|c| {
-            let num = c.num.map_or(-1, i64::from);
-            (c.title_key.as_str(), num)
-        });
-        // Un mismo cómic puede estar en varios chats: el tramo nunca lo parte.
-        let (from, args): (_, Vec<rusqlite::types::Value>) = match after {
-            None => ("1", vec![]),
-            Some((k, n)) => (
-                "title_key >= ?1 AND (title_key > ?1 OR ifnull(num, -1) > ?2)",
-                vec![k.to_owned().into(), n.into()],
-            ),
-        };
-        let mut found = self.catalogue(
-            &format!("{from}{chats} ORDER BY title_key, num LIMIT {}", rows + 1),
-            args,
-        )?;
-        let mut next = None;
-        if found.len() > rows {
-            let (cut, _) = found.pop().expect("hay más de `rows`");
-            let whole = found.partition_point(|(c, _)| *c != cut);
-            if whole > 0 {
-                found.truncate(whole);
-                next = found.last().map(|(c, _)| c.clone());
-            } else {
-                found = self.catalogue(
-                    &format!("title_key = ?1 AND ifnull(num, -1) = ?2{chats}"),
-                    vec![
-                        cut.title_key.clone().into(),
-                        cut.num.map_or(-1, i64::from).into(),
-                    ],
-                )?;
-                next = Some(cut);
+    /// Reparte todo lo que hay en los chats elegidos en tramos de `comics` cada uno.
+    pub fn stretches(&self, filter: &Filter, comics: usize) -> Result<Vec<Stretch>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT title_key, ifnull(num, -1), count(*) FROM items WHERE 1{}
+             GROUP BY title_key, num ORDER BY title_key, num",
+            chat_condition(filter)
+        ))?;
+        let mut rows = stmt.query([])?;
+        let mut all: Vec<Stretch> = Vec::new();
+        while let Some(r) = rows.next()? {
+            let title = r.get_ref(0)?.as_str().unwrap_or_default();
+            let num = r.get(1)?;
+            if all.last().is_none_or(|s| s.comics >= comics) {
+                let first = Place {
+                    title_key: title.to_owned(),
+                    num,
+                };
+                all.push(Stretch {
+                    first,
+                    ..Stretch::default()
+                });
             }
+            let s = all.last_mut().expect("se acaba de poner");
+            // Son decenas de miles: se aprovecha el mismo texto.
+            s.last.title_key.clear();
+            s.last.title_key.push_str(title);
+            s.last.num = num;
+            s.comics += 1;
+            s.files += r.get::<_, i64>(2)? as u64;
         }
-        let scored = found
-            .into_iter()
-            .map(|(_, row)| Scored {
+        Ok(all)
+    }
+
+    /// Lo que hay en un tramo.
+    pub fn stretch(&self, filter: &Filter, of: &Stretch) -> Result<Vec<ResultGroup>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT id, chat_id, msg_id, date, name, url, size FROM items
+             WHERE title_key BETWEEN ?1 AND ?3
+               AND (title_key > ?1 OR ifnull(num, -1) >= ?2)
+               AND (title_key < ?3 OR ifnull(num, -1) <= ?4){}",
+            chat_condition(filter)
+        ))?;
+        let (from, to) = (&of.first, &of.last);
+        let range = params![from.title_key, from.num, to.title_key, to.num];
+        let found = stmt.query_map(range, read_row)?.map(|row| {
+            let row = row?;
+            Ok(Scored {
                 info: parser::parse(&row.name),
                 row,
                 tier: Tier::Series,
                 score: 0.0,
                 snippet: None,
             })
-            .collect();
-        let mut results = self.group(scored)?;
+        });
+        let mut results = self.group(found.collect::<rusqlite::Result<_>>()?)?;
         results.sort_by_cached_key(|g| {
             let number = g.info.number().map(|r| (r.start, r.end));
             (g.info.title_key(), number, g.info.title.clone())
         });
-        Ok(Page { results, next })
-    }
-
-    fn catalogue(
-        &self,
-        condition: &str,
-        args: Vec<rusqlite::types::Value>,
-    ) -> Result<Vec<(Cursor, Row)>> {
-        let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT id, chat_id, msg_id, date, name, url, size, title_key, num FROM items
-             WHERE {condition}"
-        ))?;
-        let rows = stmt.query_map(params_from_iter(args), |r| {
-            let cursor = Cursor {
-                title_key: r.get(7)?,
-                num: r.get(8)?,
-            };
-            Ok((cursor, read_row(r)?))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Archivos y enlaces que hay en los chats elegidos.
-    pub fn count(&self, filter: &Filter) -> Result<u64> {
-        let sql = format!(
-            "SELECT count(*) FROM items WHERE 1{}",
-            chat_condition(filter)
-        );
-        Ok(self
-            .conn
-            .prepare_cached(&sql)?
-            .query_row([], |r| r.get(0))?)
+        Ok(results)
     }
 
     fn parse_query(&self, text: &str) -> Result<Option<Query>> {
@@ -682,6 +661,11 @@ impl Searcher {
     /// La ficha de una serie, si se ha encontrado.
     pub fn card(&self, series: &str) -> Result<Option<Card>> {
         cards::card(&self.conn, series)
+    }
+
+    /// Lo que se encontró de él en internet, si se ha buscado.
+    pub fn find(&self, w: &Wanted) -> Result<Option<Find>> {
+        finds::find(&self.conn, w)
     }
 
     /// La edición a la que pertenece un archivo y su número en ella, si se saben.

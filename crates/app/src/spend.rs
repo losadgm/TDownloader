@@ -115,8 +115,9 @@ impl Meter {
 
     /// Aparta lo que puede costar una pregunta, acortando la respuesta si hace falta.
     /// `None`: ya no cabe en el límite.
-    pub fn hold(&self, price: Price, input: u64, longest: u32) -> Option<Hold> {
-        let ask = price.cost(input, 0);
+    /// `fixed`: lo que cuesta además, por buscar en internet.
+    pub fn hold(&self, price: Price, input: u64, longest: u32, fixed: f64) -> Option<Hold> {
+        let ask = price.cost(input, 0) + fixed;
         let (left, longest) = {
             let now = self.now();
             let left = now.1 - now.0.dollars - ask;
@@ -127,11 +128,11 @@ impl Meter {
             };
             (left, fit)
         };
-        let free = price == Price::default();
+        let free = price == Price::default() && fixed == 0.0;
         if !free && (left < 0.0 || longest < SHORTEST) {
             return None;
         }
-        let dollars = price.cost(input, longest.into());
+        let dollars = price.cost(input, longest.into()) + fixed;
         self.add(dollars);
         Some(Hold { dollars, longest })
     }
@@ -185,21 +186,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gasto.json");
         let m = Meter::open(&path, 0.01);
-        let held = m.hold(FLASH, 500, 4000).unwrap();
+        let held = m.hold(FLASH, 500, 4000, 0.0).unwrap();
         assert_eq!(held.longest, 4000);
         assert!((m.spent() - 0.00495).abs() < 1e-9);
         // Con otra a medias, a la segunda solo le queda el resto.
-        let second = m.hold(FLASH, 500, 8000).unwrap();
+        let second = m.hold(FLASH, 500, 8000, 0.0).unwrap();
         assert!((4000..4200).contains(&second.longest), "{second:?}");
-        assert!(m.spent() <= 0.01 && m.hold(FLASH, 500, 4000).is_none());
+        assert!(m.spent() <= 0.01 && m.hold(FLASH, 500, 4000, 0.0).is_none());
         m.settle(&held, FLASH.cost(500, 100));
         m.settle(&second, 0.0);
         assert!((m.spent() - 0.00027).abs() < 1e-9, "{}", m.spent());
         // Se recuerda, y lo gratuito no cuenta ni con el límite a cero.
         let again = Meter::open(&path, 0.0);
         assert!((again.spent() - 0.00027).abs() < 1e-9);
-        assert!(again.hold(FLASH, 1, 1000).is_none());
-        assert_eq!(again.hold(Price::default(), 1, 1000).unwrap().longest, 1000);
+        assert!(again.hold(FLASH, 1, 1000, 0.0).is_none());
+        assert_eq!(
+            again.hold(Price::default(), 1, 1000, 0.0).unwrap().longest,
+            1000
+        );
+        let search = again.hold(Price::default(), 1, 1000, 0.02);
+        assert!(
+            search.is_none(),
+            "buscar cuesta aunque el modelo sea gratuito"
+        );
         // El mes siguiente se empieza de cero.
         std::fs::write(&path, r#"{"month":"2020-01","dollars":9.0}"#).unwrap();
         assert_eq!(Meter::open(&path, 1.0).spent(), 0.0);

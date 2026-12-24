@@ -8,6 +8,8 @@ mod format;
 mod hints;
 mod prefs;
 mod provider;
+mod research;
+mod shelf;
 mod spend;
 mod theme;
 mod ui;
@@ -187,6 +189,7 @@ pub fn open(options: Options) -> Result<Running, Failure> {
     let chosen = Chosen::load(&models);
     let meter = Meter::open(&options.data.join("gasto.json"), chosen.limit);
     let meter = Arc::new(meter);
+    let spending = meter.clone();
     let assistant = assistant::start(meter.clone(), |a| on_ui(move |ui| ui.assisted(a)));
     Ui::install(
         &app,
@@ -222,6 +225,15 @@ pub fn open(options: Options) -> Result<Running, Failure> {
                 };
                 let net = options.net;
                 let told = |e| on_ui(move |ui| ui.catalogued(e));
+                let tools = research::Tools {
+                    folder: covers.clone(),
+                    net: net.clone(),
+                    meter: spending,
+                };
+                match research::start(&index, tools, |t| on_ui(move |ui| ui.researched(t))) {
+                    Ok(r) => on_ui(move |ui| ui.research = Some(r)),
+                    Err(e) => eprintln!("TDownloader: no se buscará en internet: {e}"),
+                }
                 match tdl_metadata::catalog::start(&index, covers, net.clone(), told) {
                     Ok(c) => on_ui(move |ui| ui.catalogue_ready(c)),
                     Err(e) => eprintln!("TDownloader: no habrá portadas nuevas: {e}"),

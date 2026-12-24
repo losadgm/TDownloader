@@ -5,6 +5,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
+use crate::finds::{self, Find};
 use crate::issues::{self, Edition, Issue, Wanted};
 use crate::store::{open_connection, text_tokens};
 use crate::text::key;
@@ -229,6 +230,19 @@ impl Cards {
             )?
             .query_row([series, source], |r| r.get(0))
             .optional()?)
+    }
+
+    pub fn find(&self, w: &Wanted) -> Result<Option<Find>> {
+        finds::find(&self.conn, w)
+    }
+
+    pub fn save_find(&self, w: &Wanted, f: &Find) -> Result<()> {
+        finds::save(&self.conn, w, f)
+    }
+
+    /// Para que se pueda volver a buscar.
+    pub fn forget_find(&self, w: &Wanted) -> Result<()> {
+        finds::forget(&self.conn, w)
     }
 
     pub fn edition(&self, w: &Wanted) -> Result<Option<Edition>> {

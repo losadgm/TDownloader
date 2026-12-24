@@ -8,6 +8,8 @@ export enum Fetch { none, active, stopped, done, external }
 export struct Row {
     // Verdadero en la fila principal de un cómic; falso en sus otras fuentes.
     head: bool,
+    // Aún no se ha leído: solo ocupa su sitio.
+    loading: bool,
     title: string,
     cover: image,
     has-cover: bool,
@@ -51,6 +53,7 @@ component ResultRow inherits VerticalLayout {
         border-width: 1px;
         border-color: Theme.card-border;
         touch := TouchArea {
+            enabled: !root.item.loading;
             mouse-cursor: pointer;
             accessible-role: button;
             accessible-label: "Ver la ficha de " + root.item.title;
@@ -75,7 +78,8 @@ component ResultRow inherits VerticalLayout {
                         source: root.item.cover;
                         image-fit: cover;
                     }
-                    if !root.item.has-cover: Icon {
+                    if root.item.loading: Rectangle { background: Theme.flat-hover; }
+                    if !root.item.has-cover && !root.item.loading: Icon {
                         source: root.item.fetch == Fetch.external ? Icons.link : Icons.comic;
                         color: Theme.dim-fg;
                     }
@@ -85,14 +89,32 @@ component ResultRow inherits VerticalLayout {
                 alignment: center;
                 horizontal-stretch: 1;
                 spacing: 3px;
-                if root.item.head: Text {
+                if root.item.loading: HorizontalLayout {
+                    alignment: start;
+                    Rectangle {
+                        height: 12px;
+                        width: 180px;
+                        border-radius: 6px;
+                        background: Theme.flat-hover;
+                    }
+                }
+                if root.item.loading: HorizontalLayout {
+                    alignment: start;
+                    Rectangle {
+                        height: 10px;
+                        width: 110px;
+                        border-radius: 5px;
+                        background: Theme.flat-hover;
+                    }
+                }
+                if root.item.head && !root.item.loading: Text {
                     text: root.item.title;
                     color: Theme.window-fg;
                     font-size: Theme.font-size;
                     font-weight: 600;
                     overflow: elide;
                 }
-                Text {
+                if !root.item.loading: Text {
                     text: root.item.source;
                     color: Theme.dim-fg;
                     font-size: Theme.small-size;
@@ -124,7 +146,7 @@ component ResultRow inherits VerticalLayout {
                     clicked => { root.toggle(); }
                 }
             }
-            if root.item.head: VerticalLayout {
+            if root.item.head && !root.item.loading: VerticalLayout {
                 alignment: center;
                 Button {
                     kind: root.only && root.can-get ? ButtonKind.suggested : ButtonKind.normal;
@@ -170,7 +192,6 @@ export component SearchView inherits VerticalLayout {
     in property <string> hint;
     callback ask-model();
     callback close-hint();
-    callback load-more();
     // Primera fila que se ve y cuántas caben.
     callback viewed(int, int);
     callback get(Row);
@@ -240,11 +261,6 @@ export component SearchView inherits VerticalLayout {
         vertical-stretch: 1;
         property <int> epoch: root.epoch;
         changed epoch => { list.content-y = 0; }
-        // Un par de pantallas antes de llegar al final se pide lo siguiente.
-        property <bool> near-end: list.content-height + list.content-y < 3 * list.visible-height;
-        property <int> loaded: root.rows.length;
-        changed near-end => { if self.near-end { root.load-more(); } }
-        changed loaded => { if self.near-end { root.load-more(); } }
         property <length> row-height: max(20px, list.content-height / max(1, root.rows.length));
         property <int> top: max(0, floor(-list.content-y / self.row-height));
         property <int> fit: ceil(list.visible-height / self.row-height) + 1;

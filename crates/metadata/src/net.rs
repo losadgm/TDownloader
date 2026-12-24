@@ -23,6 +23,8 @@ pub trait Net: Send + Sync + std::fmt::Debug {
     fn fetch(&self, url: &str, body: Option<&Value>) -> Result<Value, Failure>;
     /// Baja una imagen.
     fn image(&self, url: &str) -> Result<Vec<u8>, Failure>;
+    /// Lee una página, o su principio si es muy larga.
+    fn page(&self, url: &str) -> Result<String, Failure>;
     /// Clave de la cuenta en el catálogo. Solo se le envía a él.
     fn set_token(&self, token: Option<String>);
     fn has_token(&self) -> bool;
@@ -32,6 +34,7 @@ pub trait Net: Send + Sync + std::fmt::Debug {
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
 const JSON: &str = "application/json";
 const LARGEST_IMAGE: u64 = 12 << 20;
+const LARGEST_PAGE: u64 = 1 << 20;
 
 /// Internet de verdad.
 pub struct Web {
@@ -63,7 +66,8 @@ impl Default for Web {
     }
 }
 
-pub(crate) fn host(url: &str) -> &str {
+/// El servidor de una dirección.
+pub fn host(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     rest.split(['/', '?']).next().unwrap_or(rest)
 }
@@ -105,6 +109,22 @@ impl Net for Web {
             404 | 410 => Err(Failure::Missing),
             _ => Err(Failure::Later),
         }
+    }
+
+    fn page(&self, url: &str) -> Result<String, Failure> {
+        use std::io::Read;
+        self.turn(host(url));
+        let ask = self.agent.get(url).config().https_only(true).build();
+        let mut response = ask.header("Accept", "text/html").call();
+        let response = response.as_mut().map_err(|_| Failure::Later)?;
+        if response.status().as_u16() != 200 {
+            return Err(Failure::Missing);
+        }
+        let mut bytes = Vec::new();
+        let body = response.body_mut().as_reader().take(LARGEST_PAGE);
+        // Lo que haya llegado vale: lo que se busca va al principio.
+        let _ = { body }.read_to_end(&mut bytes);
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     fn set_token(&self, token: Option<String>) {

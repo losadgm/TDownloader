@@ -4,6 +4,9 @@ import { ListView } from "std-widgets.slint";
 import { Theme, Icons } from "theme.slint";
 import { Button, ButtonKind, Icon, StatusPage, KeyScroll, ScrollArea, ScrollZone } from "widgets.slint";
 
+// Lo que se puede hacer para saber más.
+export enum Offer { none, account, model, retry }
+
 export struct Card {
     title: string,
     // Número y título de ese número.
@@ -13,8 +16,12 @@ export struct Card {
     cover: image,
     has-cover: bool,
     summary: string,
+    // Quién dice eso, si no es el catálogo.
+    credit: string,
     // Vacío lo que no conste.
     writers: string,
+    // Si no se sabe qué hizo cada uno.
+    authors: string,
     artists: string,
     characters: string,
     genres: string,
@@ -22,8 +29,7 @@ export struct Card {
     details: string,
     // Qué se está haciendo para completarla.
     note: string,
-    // Con una cuenta se sabría ya.
-    offer: bool,
+    offer: Offer,
     // Nombre del sitio de donde sale; vacío si no hay ficha.
     source: string,
     // Por qué no la hay.
@@ -49,10 +55,28 @@ component Fact inherits VerticalLayout {
 
 export component CardPanel inherits Rectangle {
     in property <Card> card;
-    callback close();
     callback visit();
     callback reject();
     callback open-account();
+    callback open-model();
+    callback retry();
+
+    property <string> offer-text: root.card.offer == Offer.account ? "Usar una cuenta gratuita"
+        : root.card.offer == Offer.model ? "Modelo de IA…"
+        : root.card.offer == Offer.retry ? "Buscar otra vez"
+        : "";
+    property <image> offer-icon: root.card.offer == Offer.account ? Icons.avatar
+        : root.card.offer == Offer.model ? Icons.search
+        : Icons.refresh;
+    function accept() {
+        if root.card.offer == Offer.account {
+            root.open-account();
+        } else if root.card.offer == Offer.model {
+            root.open-model();
+        } else {
+            root.retry();
+        }
+    }
 
     background: Theme.window-bg;
 
@@ -61,25 +85,20 @@ export component CardPanel inherits Rectangle {
         VerticalLayout {
             padding: 14px;
             spacing: 10px;
-            HorizontalLayout {
+            Text {
                 height: 34px;
-                spacing: 8px;
-                Text {
-                    text: "Ficha";
-                    color: Theme.window-fg;
-                    font-size: Theme.title-size;
-                    font-weight: 700;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                }
-                Button {
-                    kind: ButtonKind.flat;
-                    circular: true;
-                    show-icon: true;
-                    icon: Icons.close;
-                    tooltip: "Volver a las descargas";
-                    clicked => { root.close(); }
-                }
+                text: "Ficha";
+                color: Theme.window-fg;
+                font-size: Theme.title-size;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+            if root.card.title == "": StatusPage {
+                vertical-stretch: 1;
+                icon: Icons.comic;
+                icon-size: 56px;
+                title: "Ningún cómic abierto";
+                text: "Pulsa el título de uno para ver aquí su portada, de qué va y quién lo hizo.";
             }
             if root.card.missing != "": StatusPage {
                 vertical-stretch: 1;
@@ -87,11 +106,11 @@ export component CardPanel inherits Rectangle {
                 icon-size: 56px;
                 title: root.card.title;
                 text: root.card.missing;
-                button-text: root.card.offer ? "Usar una cuenta gratuita" : "";
-                button-icon: Icons.avatar;
-                activated => { root.open-account(); }
+                button-text: root.offer-text;
+                button-icon: root.offer-icon;
+                activated => { root.accept(); }
             }
-            if root.card.missing == "": Rectangle {
+            if root.card.missing == "" && root.card.title != "": Rectangle {
                 vertical-stretch: 1;
                 KeyScroll {
                     area: ScrollArea.downloads;
@@ -164,13 +183,13 @@ export component CardPanel inherits Rectangle {
                             font-size: Theme.small-size;
                             wrap: word-wrap;
                         }
-                        if c.offer: HorizontalLayout {
+                        if c.offer != Offer.none: HorizontalLayout {
                             alignment: start;
                             Button {
-                                text: "Usar una cuenta gratuita";
+                                text: root.offer-text;
                                 show-icon: true;
-                                icon: Icons.avatar;
-                                clicked => { root.open-account(); }
+                                icon: root.offer-icon;
+                                clicked => { root.accept(); }
                             }
                         }
                         if c.summary != "": Text {
@@ -179,6 +198,13 @@ export component CardPanel inherits Rectangle {
                             font-size: Theme.font-size;
                             wrap: word-wrap;
                         }
+                        if c.credit != "": Text {
+                            text: c.credit;
+                            color: Theme.dim-fg;
+                            font-size: Theme.caption-size;
+                            wrap: word-wrap;
+                        }
+                        if c.authors != "": Fact { name: "Autores"; value: c.authors; }
                         if c.writers != "": Fact { name: "Guion"; value: c.writers; }
                         if c.artists != "": Fact { name: "Dibujo"; value: c.artists; }
                         if c.characters != "": Fact { name: "Personajes"; value: c.characters; }

@@ -138,16 +138,22 @@ impl<T: Telegram> Sync<T> {
         limit: usize,
         status: &SyncStatus,
     ) -> Result<crate::api::Page, Stop> {
-        let page = patiently(
-            || self.client.history(chat, kind, before, limit),
-            |e| {
-                self.report(SyncStatus {
-                    waiting: e.to_string(),
-                    ..status.clone()
-                })
-            },
-        );
-        Ok(page.await?)
+        let ask = || self.client.history(chat, kind, before, limit);
+        Ok(patiently(ask, |e| self.wait(status, e)).await?)
+    }
+
+    fn wait(&self, status: &SyncStatus, e: &ApiError) {
+        self.report(SyncStatus {
+            waiting: e.to_string(),
+            ..status.clone()
+        });
+    }
+
+    /// Si compensa pedir uno a uno los mensajes que faltan en vez de volver a leer
+    /// el chat entero, archivos incluidos.
+    fn only_gaps(&self, chat: i64, before: i64, p: &Progress) -> Result<bool, Stop> {
+        let gaps = lock(&self.store).gap_count(chat, before)?;
+        Ok(is_channel(chat) && gaps < p.total.saturating_sub(p.seen))
     }
 
     fn progress(&self, chat: i64) -> Result<Progress, Stop> {
@@ -165,6 +171,33 @@ impl<T: Telegram> Sync<T> {
         Ok(store.upsert(chat, messages)?)
     }
 
+    /// Guarda una página y hasta dónde se ha llegado, si nada ha cambiado mientras
+    /// venía. Un chat quitado y vuelto a poner empieza de cero: con lo de antes se
+    /// daría por leído lo que se acaba de borrar.
+    fn keep(
+        &self,
+        chat: i64,
+        messages: &[Message],
+        from: &Progress,
+        to: Progress,
+    ) -> Result<bool, Stop> {
+        let mut store = lock(&self.store);
+        let state = lock(&self.state);
+        let now = state.progress(chat)?.ok_or(Stop::Unselected)?;
+        // Lo nuevo puede ir llegando a la vez.
+        let newest = now.newest;
+        if (Progress {
+            newest,
+            ..from.clone()
+        }) != now
+        {
+            return Ok(false);
+        }
+        store.upsert(chat, messages)?;
+        state.save_progress(chat, &Progress { newest, ..to })?;
+        Ok(true)
+    }
+
     async fn stage(&self, stage: Stage, chat: i64, title: &str) -> Result<(), Stop> {
         // También aquí: un chat elegido a media vuelta aún no sabe dónde empieza,
         // y sin eso parecería vacío.
@@ -177,8 +210,10 @@ impl<T: Telegram> Sync<T> {
         } else {
             History::All
         };
+        let mut gaps = None;
         loop {
-            let mut p = self.progress(chat)?;
+            let old = self.progress(chat)?;
+            let mut p = old.clone();
             let (before, done) = match kind {
                 History::Files => (p.files_before, p.files_done),
                 History::All => (p.all_before, p.all_done),
@@ -198,8 +233,36 @@ impl<T: Telegram> Sync<T> {
                 files: kind == History::Files,
                 ..Default::default()
             };
+            if kind == History::All && before.is_some() {
+                let only = match gaps {
+                    Some(yes) => yes,
+                    None => *gaps.insert(self.only_gaps(chat, from, &p)?),
+                };
+                if only {
+                    let ids = lock(&self.store).gaps(chat, from, PAGE)?;
+                    let mut found = Vec::new();
+                    if !ids.is_empty() {
+                        let ask = || self.client.messages(chat, &ids);
+                        found = patiently(ask, |e| self.wait(&status, e)).await?;
+                    }
+                    let reached = ids.last().copied().unwrap_or(1);
+                    p.all_done = ids.len() < PAGE;
+                    p.all_before = Some(reached);
+                    p.seen = p.total.min(p.seen + (from - reached) as u64);
+                    let (seen, total) = (p.seen, p.total);
+                    if self.keep(chat, &found, &old, p)? {
+                        self.report(SyncStatus {
+                            seen,
+                            total,
+                            ..status
+                        });
+                    } else {
+                        gaps = None;
+                    }
+                    continue;
+                }
+            }
             let page = self.page(chat, kind, Some(from), PAGE, &status).await?;
-            self.write(chat, &page.messages)?;
             p.seen += page.messages.len() as u64;
             p.total = page.total.max(p.seen);
             match kind {
@@ -210,13 +273,14 @@ impl<T: Telegram> Sync<T> {
                     (p.all_before, p.all_done) = (page.next.or(Some(from)), page.next.is_none())
                 }
             }
-            // Solo tras guardar los mensajes: un corte repite la página, no la pierde.
-            lock(&self.state).save_progress(chat, &p)?;
-            self.report(SyncStatus {
-                seen: p.seen,
-                total: p.total,
-                ..status
-            });
+            let (seen, total) = (p.seen, p.total);
+            if self.keep(chat, &page.messages, &old, p)? {
+                self.report(SyncStatus {
+                    seen,
+                    total,
+                    ..status
+                });
+            }
         }
     }
 

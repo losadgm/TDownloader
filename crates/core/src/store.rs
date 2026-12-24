@@ -10,7 +10,7 @@ use crate::parser::{self, ParsedName, Range};
 use crate::text::{index_tokens, stem};
 use crate::{Error, Result, links};
 
-const SCHEMA: i64 = 5;
+const SCHEMA: i64 = 6;
 
 /// Hasta dónde llega el texto que encabeza una tanda de archivos.
 const HEADER_WINDOW: i64 = 120;
@@ -192,6 +192,12 @@ impl Store {
                    date INTEGER NOT NULL, album INTEGER, photo INTEGER NOT NULL,
                    PRIMARY KEY(chat_id, msg_id)) WITHOUT ROWID;",
             )?;
+            tx.pragma_update(None, "user_version", 5)?;
+            tx.commit()?;
+        }
+        if version < 6 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(crate::finds::TABLES)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
         }
@@ -251,6 +257,37 @@ impl Store {
         Ok(self
             .conn
             .query_row("SELECT count(*) FROM items", [], |r| r.get(0))?)
+    }
+
+    /// Mensajes anteriores a `before` de los que no se tiene archivo ni enlace, de más
+    /// nuevo a más antiguo y como mucho `most`.
+    pub fn gaps(&self, chat: i64, before: i64, most: usize) -> Result<Vec<i64>> {
+        let mut known = self.conn.prepare_cached(
+            "SELECT DISTINCT msg_id FROM items WHERE chat_id = ?1 AND msg_id < ?2
+             ORDER BY msg_id DESC",
+        )?;
+        let mut gaps = Vec::new();
+        let mut next = before - 1;
+        for id in known.query_map([chat, before], |r| r.get::<_, i64>(0))? {
+            let id = id?;
+            gaps.extend((id + 1..=next).rev().take(most - gaps.len()));
+            if gaps.len() == most {
+                return Ok(gaps);
+            }
+            next = id - 1;
+        }
+        gaps.extend((1..=next).rev().take(most - gaps.len()));
+        Ok(gaps)
+    }
+
+    /// Cuántos son en total.
+    pub fn gap_count(&self, chat: i64, before: i64) -> Result<u64> {
+        let known: i64 = self.conn.query_row(
+            "SELECT count(DISTINCT msg_id) FROM items WHERE chat_id = ?1 AND msg_id BETWEEN 1 AND ?2 - 1",
+            [chat, before],
+            |r| r.get(0),
+        )?;
+        Ok((before - 1 - known).max(0) as u64)
     }
 
     /// Compacta el índice. Conviene tras la primera ingesta.

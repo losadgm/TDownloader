@@ -4,13 +4,13 @@ import { Button, ButtonKind, Entry, Icon, Switch, Separator, Popover, PanelGrip,
 import { Login, Stage } from "login.slint";
 import { SearchView, Row, Fetch } from "search.slint";
 import { DownloadsPanel, Download, Phase } from "panel.slint";
-import { CardPanel, Card } from "card.slint";
+import { CardPanel, Card, Offer } from "card.slint";
 import { ChatsView, Chat } from "chats.slint";
 import { Sidebar, Pick } from "sidebar.slint";
 import { ModelDialog } from "model.slint";
 import { AccountDialog } from "account.slint";
 
-export { Theme, Icons, Row, Pick, Fetch, Download, Phase, Chat, Stage, TabItem }
+export { Theme, Icons, Offer, Row, Pick, Fetch, Download, Phase, Chat, Stage, TabItem }
 
 export enum View { search, chats }
 
@@ -170,7 +170,6 @@ export component App inherits Window {
     in property <string> empty-detail;
     callback search(string);
     callback enter();
-    callback load-more();
     in-out property <int> epoch;
     in property <string> advice;
     in property <string> advice-action;
@@ -237,9 +236,10 @@ export component App inherits Window {
     in property <bool> cards-on: true;
     callback set-cards(bool);
     in property <Card> card;
+    // Qué enseña el panel derecho: la ficha o las descargas.
     in-out property <bool> card-open;
     callback show-card(int);
-    callback close-card();
+    callback look-again();
     callback visit-card();
     callback reject-card();
     callback viewed(int, int);
@@ -440,6 +440,17 @@ export component App inherits Window {
                         horizontal-stretch: 1;
                         min-width: 0px;
                     }
+                    Button {
+                        kind: ButtonKind.flat;
+                        show-icon: true;
+                        icon: Icons.info;
+                        checked: root.panel-open && root.card-open;
+                        tooltip: "Ficha del cómic";
+                        clicked => {
+                            root.panel-open = !self.checked;
+                            root.card-open = true;
+                        }
+                    }
                     Rectangle {
                         width: 34px;
                         Button {
@@ -448,9 +459,12 @@ export component App inherits Window {
                             kind: ButtonKind.flat;
                             show-icon: true;
                             icon: Icons.download;
-                            checked: root.panel-open;
+                            checked: root.panel-open && !root.card-open;
                             tooltip: root.downloads-badge != "" ? "Descargas (" + root.downloads-badge + " pendientes)" : "Descargas";
-                            clicked => { root.panel-open = !root.panel-open; }
+                            clicked => {
+                                root.panel-open = !self.checked;
+                                root.card-open = false;
+                            }
                         }
                         if root.downloads-badge != "": Rectangle {
                             x: parent.width - self.width + 3px;
@@ -658,7 +672,6 @@ export component App inherits Window {
                             hint: root.hint;
                             ask-model => { root.ask-model(); }
                             close-hint => { root.close-hint(); }
-                            load-more => { root.load-more(); }
                             show-card(i) => { root.show-card(i); }
                             viewed(top, fit) => { root.viewed(top, fit); }
                         }
@@ -701,10 +714,11 @@ export component App inherits Window {
                 if root.panel-open && root.card-open: CardPanel {
                     width: root.panel-w;
                     card: root.card;
-                    close => { root.close-card(); }
                     visit => { root.visit-card(); }
                     reject => { root.reject-card(); }
                     open-account => { root.open-account(); }
+                    open-model => { root.open-model(); }
+                    retry => { root.look-again(); }
                 }
                 if root.panel-open && !root.card-open: DownloadsPanel {
                     width: root.panel-w;
