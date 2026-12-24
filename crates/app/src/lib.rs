@@ -19,8 +19,6 @@ use tdl_telegram::engine::index_path;
 use tdl_telegram::sim::SimOptions;
 use tdl_telegram::{Engine, Sim};
 
-use assistant::Assistant;
-pub use assistant::Hermes;
 use prefs::Prefs;
 use provider::Providers;
 pub use ui::*;
@@ -33,8 +31,6 @@ pub struct Options {
     pub data: PathBuf,
     /// Carpeta de descargas mientras no se elija otra.
     pub downloads: PathBuf,
-    /// Por donde se llega al modelo de lenguaje.
-    pub hermes: Hermes,
 }
 
 impl Options {
@@ -66,7 +62,6 @@ impl Options {
         };
         Ok(Self {
             downloads: data.join("descargas"),
-            hermes: Hermes::default(),
             data,
         })
     }
@@ -86,7 +81,6 @@ pub fn run(options: Options) -> Result<(), Failure> {
 pub struct Running {
     pub app: App,
     layout: PathBuf,
-    _assistant: Assistant,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -133,14 +127,12 @@ pub fn open(options: Options) -> Result<Running, Failure> {
     let slot = Arc::new(std::sync::OnceLock::new());
     let models = options.data.join("modelo.json");
     let providers = Providers::load(&models);
-    let assistant = Assistant::start(options.hermes, providers.target(), |a| {
-        on_ui(move |ui| ui.assisted(a))
-    });
+    let assistant = assistant::start(|a| on_ui(move |ui| ui.assisted(a)));
     Ui::install(
         &app,
         slot.clone(),
         finder.clone(),
-        assistant.asks(),
+        assistant,
         (providers, models),
         &prefs,
     );
@@ -167,7 +159,6 @@ pub fn open(options: Options) -> Result<Running, Failure> {
     Ok(Running {
         app,
         layout,
-        _assistant: assistant,
         _runtime: runtime,
     })
 }

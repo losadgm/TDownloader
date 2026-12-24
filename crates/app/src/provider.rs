@@ -1,5 +1,5 @@
 //! Qué modelo de lenguaje se usa, si se usa alguno: cualquiera que hable como la
-//! API de OpenAI, o el gratuito de Hermes. La elección y las claves van en un archivo propio que
+//! API de OpenAI. La elección y las claves van en un archivo propio que
 //! solo puede leer el usuario.
 
 use std::io::Write;
@@ -14,19 +14,47 @@ pub enum Kind {
     Other,
     DeepSeek,
     OpenRouter,
-    Free,
 }
 
 /// En el orden de las pestañas.
-pub const KINDS: [Kind; 4] = [Kind::Other, Kind::DeepSeek, Kind::OpenRouter, Kind::Free];
+pub const KINDS: [Kind; 3] = [Kind::Other, Kind::DeepSeek, Kind::OpenRouter];
 
-/// A quién se pregunta.
-#[derive(Clone, Default, PartialEq)]
-pub enum Target {
+/// Cuánto razona el modelo antes de contestar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    /// Lo que tenga por costumbre: no se le dice nada.
+    Auto,
+    None,
+    /// Con Solar Mini, de aquí a «medio» no mejora y de «nada» a aquí, mucho.
     #[default]
-    Nobody,
-    Hermes,
-    Api(Api),
+    Low,
+    Medium,
+    High,
+}
+
+impl Effort {
+    pub const ALL: [Self; 5] = [Self::Auto, Self::None, Self::Low, Self::Medium, Self::High];
+
+    pub fn id(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::None => Some("none"),
+            Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Auto => "Automático",
+            Self::None => "Nada",
+            Self::Low => "Poco",
+            Self::Medium => "Medio",
+            Self::High => "Mucho",
+        }
+    }
 }
 
 impl Kind {
@@ -34,7 +62,7 @@ impl Kind {
         match self {
             Self::DeepSeek => "https://api.deepseek.com",
             Self::OpenRouter => "https://openrouter.ai/api/v1",
-            Self::Free | Self::Other => "",
+            Self::Other => "",
         }
     }
 
@@ -47,9 +75,6 @@ impl Kind {
 
     pub fn help(self) -> &'static str {
         match self {
-            Self::Free => {
-                "Solar Mini 4.5, sin coste ni clave. Funciona a través de Hermes, con la sesión de Nous iniciada."
-            }
             Self::DeepSeek => "La clave se crea en platform.deepseek.com, en «API keys».",
             Self::OpenRouter => {
                 "La clave se crea en openrouter.ai/keys. Los modelos acabados en «:free» no cuestan nada."
@@ -69,6 +94,8 @@ pub struct Api {
     #[serde(default)]
     pub key: String,
     pub model: String,
+    #[serde(default)]
+    pub effort: Effort,
 }
 
 impl Api {
@@ -121,7 +148,6 @@ impl Providers {
 
     pub fn get(&self, kind: Kind) -> Option<&Api> {
         match kind {
-            Kind::Free => None,
             Kind::DeepSeek => self.deepseek.as_ref(),
             Kind::OpenRouter => self.openrouter.as_ref(),
             Kind::Other => self.other.as_ref(),
@@ -129,24 +155,17 @@ impl Providers {
     }
 
     /// El que está en uso.
-    pub fn target(&self) -> Target {
-        match self.active {
-            Some(Kind::Free) => Target::Hermes,
-            Some(kind) => self.get(kind).cloned().map_or(Target::Nobody, Target::Api),
-            None => Target::Nobody,
-        }
+    pub fn current(&self) -> Option<&Api> {
+        self.get(self.active?)
     }
 
-    pub fn set(&mut self, kind: Kind, target: Target) {
+    pub fn set(&mut self, kind: Kind, api: Api) {
         self.active = Some(kind);
-        if let Target::Api(api) = target {
-            match kind {
-                Kind::Free => {}
-                Kind::DeepSeek => self.deepseek = Some(api),
-                Kind::OpenRouter => self.openrouter = Some(api),
-                Kind::Other => self.other = Some(api),
-            }
-        }
+        *match kind {
+            Kind::Other => &mut self.other,
+            Kind::DeepSeek => &mut self.deepseek,
+            Kind::OpenRouter => &mut self.openrouter,
+        } = Some(api);
     }
 
     /// Lo escrito en el formulario. Sin clave nueva vale la guardada, pero solo
@@ -174,6 +193,7 @@ impl Providers {
             url,
             key,
             model: model.trim().to_owned(),
+            effort: Effort::default(),
         })
     }
 }
@@ -278,7 +298,7 @@ mod tests {
     fn la_clave_no_cambia_de_servidor() {
         let mut p = Providers::default();
         let api = p.draft(Kind::Other, "https://a.com/v1", " k1 ", "m");
-        p.set(Kind::Other, api.map_or(Target::Nobody, Target::Api));
+        p.set(Kind::Other, api.unwrap_or_default());
         let same = p.draft(Kind::Other, "https://a.com/v2", "", "m");
         assert!(same.is_ok_and(|a| a.key == "k1"));
         let moved = p.draft(Kind::Other, "https://b.com/v1", "", "m");
@@ -291,12 +311,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("modelo.json");
         let mut p = Providers::default();
-        assert!(p.target() == Target::Nobody, "no hay ninguno de serie");
+        assert!(p.current().is_none(), "no hay ninguno de serie");
         let api = p.draft(Kind::DeepSeek, "", "secreta", "deepseek-flash");
-        p.set(Kind::DeepSeek, api.map_or(Target::Nobody, Target::Api));
-        assert!(matches!(p.target(), Target::Api(a) if a.key == "secreta"));
-        // Cambiar a otro no olvida la clave.
-        p.set(Kind::Free, Target::Hermes);
+        let mut api = api.unwrap_or_default();
+        api.effort = Effort::High;
+        p.set(Kind::DeepSeek, api);
+        assert!(p.current().is_some_and(|a| a.key == "secreta"));
+        // Dejar de usarlo no olvida la clave.
+        p.active = None;
         p.save(&path).unwrap();
         p.save(&path).unwrap();
         #[cfg(unix)]
@@ -306,13 +328,13 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         let again = Providers::load(&path);
-        assert!(again.target() == Target::Hermes);
+        assert!(again.current().is_none());
         assert!(
             again
                 .get(Kind::DeepSeek)
-                .is_some_and(|a| a.key == "secreta")
+                .is_some_and(|a| a.key == "secreta" && a.effort == Effort::High)
         );
         std::fs::write(&path, "{roto").unwrap();
-        assert!(Providers::load(&path).target() == Target::Nobody);
+        assert!(Providers::load(&path).current().is_none());
     }
 }

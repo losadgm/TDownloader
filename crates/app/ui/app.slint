@@ -1,6 +1,6 @@
 import { Palette } from "std-widgets.slint";
 import { Theme, Icons } from "theme.slint";
-import { Button, ButtonKind, Entry, Icon, Switch, Separator, Popover, PanelGrip, ScrollKeys, ScrollArea, ScrollZone } from "widgets.slint";
+import { Button, ButtonKind, Entry, Icon, Switch, Separator, Popover, PanelGrip, ScrollKeys, ScrollArea, ScrollZone, TabItem } from "widgets.slint";
 import { Login, Stage } from "login.slint";
 import { SearchView, Row, Fetch } from "search.slint";
 import { DownloadsPanel, Download, Phase } from "panel.slint";
@@ -8,7 +8,7 @@ import { ChatsView, Chat } from "chats.slint";
 import { Sidebar, Pick } from "sidebar.slint";
 import { ModelDialog } from "model.slint";
 
-export { Theme, Icons, Row, Pick, Fetch, Download, Phase, Chat, Stage }
+export { Theme, Icons, Row, Pick, Fetch, Download, Phase, Chat, Stage, TabItem }
 
 export enum View { search, chats }
 
@@ -239,7 +239,10 @@ export component App inherits Window {
     callback model-kind-changed(int);
     callback model-fetch(int, string, string);
     callback model-filter(string);
-    callback model-save(int, string, string, string);
+    callback model-save(int, string, string, string, int);
+    callback model-picked(string);
+    in property <[TabItem]> model-efforts;
+    in-out property <int> model-effort;
 
     // Avance de la ingesta
     in property <string> sync-text;
@@ -722,11 +725,14 @@ export component App inherits Window {
         failed: root.model-failed;
         busy: root.model-busy;
         active: root.model-active;
+        efforts: root.model-efforts;
+        effort <=> root.model-effort;
+        picked(m) => { root.model-picked(m); }
         drop => { root.model-drop(); }
         kind-changed(k) => { root.model-kind-changed(k); }
         fetch => { root.model-fetch(self.kind, self.url, self.key); }
         filter(t) => { root.model-filter(t); }
-        save => { root.model-save(self.kind, self.url, self.key, self.model); }
+        save => { root.model-save(self.kind, self.url, self.key, self.model, self.effort); }
         closed => {
             root.model-key = "";
             root.model-open = false;

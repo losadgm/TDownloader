@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Model, Timer};
-use tdownloader::{App, Fetch, Hermes, Options, Phase, Stage, View};
+use tdownloader::{App, Fetch, Options, Phase, Stage, View};
 
 async fn sleep(ms: u64) {
     #[derive(Default)]
@@ -254,7 +254,8 @@ async fn model(app: &App, out: &Path) {
     save(app, out, "6c-sin-modelo");
     assert_eq!(app.get_model_name(), "ninguno");
     assert_eq!(app.get_advice(), "");
-    app.invoke_model_save(3, "".into(), "".into(), "".into());
+    let url: slint::SharedString = SERVICE.with_borrow(|s| s.as_str().into());
+    app.invoke_model_save(0, url, "clave".into(), "modelo-grande".into(), 2);
     until(app, "ofrece el modelo", || {
         app.get_advice_action() == "Preguntar"
     })
@@ -279,14 +280,14 @@ async fn model(app: &App, out: &Path) {
 
 /// Cambia el modelo gratuito por otro servicio.
 async fn chooser(app: &App, out: &Path) {
-    let free = app.get_model_name();
     app.invoke_open_model();
     sleep(200).await;
-    save(app, out, "6e-hermes");
+    assert_eq!(app.get_model_name(), "modelo-grande");
+    assert!(app.get_model_active());
     app.invoke_model_kind_changed(1);
     sleep(100).await;
     save(app, out, "6f-deepseek");
-    app.invoke_model_save(1, "".into(), "".into(), "deepseek-flash".into());
+    app.invoke_model_save(1, "".into(), "".into(), "deepseek-flash".into(), 2);
     assert!(app.get_model_failed(), "sin clave no se puede guardar");
 
     let url: slint::SharedString = SERVICE.with_borrow(|s| s.as_str().into());
@@ -300,21 +301,25 @@ async fn chooser(app: &App, out: &Path) {
     app.invoke_model_filter("MINI".into());
     assert_eq!(app.get_model_list().row_count(), 1);
     app.invoke_model_filter("".into());
+    assert_eq!(app.get_model_efforts().row_count(), 5);
     app.set_model_id("modelo-mini".into());
+    app.invoke_model_picked("modelo-mini".into());
+    assert_eq!(app.get_model_efforts().row_count(), 3, "auto, nada y poco");
+    assert_eq!(app.get_model_effort(), 2);
     sleep(100).await;
     save(app, out, "6g-mi-servidor");
-    app.invoke_model_save(0, url, "clave".into(), "modelo-mini".into());
+    app.invoke_model_save(0, url, "".into(), "modelo-mini".into(), 1);
     until(app, "modelo guardado", || {
         app.get_model_status().starts_with("Listo")
     })
     .await;
-    assert!(app.get_model_has_key() && app.get_model_key().is_empty());
+    assert!(app.get_model_has_key(), "no conserva la clave que ya tenía");
+    app.set_model_open(false);
+    app.invoke_open_model();
+    assert_eq!(app.get_model_effort(), 1, "no recuerda el razonamiento");
     assert_eq!(app.get_model_name(), "modelo-mini");
     app.invoke_model_drop();
     assert_eq!(app.get_model_name(), "ninguno");
-    app.invoke_model_kind_changed(3);
-    app.invoke_model_save(3, "".into(), "".into(), "".into());
-    until(app, "de vuelta a Hermes", || app.get_model_name() == free).await;
     app.set_model_open(false);
     sleep(100).await;
 }
@@ -323,14 +328,13 @@ thread_local! {
     static SERVICE: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
-/// Hace de proxy de Hermes: contesta siempre lo mismo.
-fn fake_hermes(home: &Path) -> Hermes {
+/// Un servicio de modelos que contesta siempre lo mismo.
+fn fake_service() {
     use std::io::{Read, Write};
-    std::fs::write(home.join("proxy_token"), "clave").unwrap();
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
     let answer = r#"{"choices":[{"message":{"content":"{\"obras\":[{\"original\":\"Superman: Red Son\",\"es\":\"Superman: Hijo Rojo\"}],\"palabras\":[]}"}}]}"#;
-    let models = r#"{"data":[{"id":"modelo-grande"},{"id":"modelo-mini"}]}"#;
+    let models = r#"{"data":[{"id":"modelo-grande"},{"id":"modelo-mini","reasoning":{"supported_efforts":["low","none"]}}]}"#;
     std::thread::spawn(move || {
         for stream in server.incoming() {
             let mut stream = stream.unwrap();
@@ -351,11 +355,6 @@ fn fake_hermes(home: &Path) -> Hermes {
         }
     });
     SERVICE.set(format!("http://127.0.0.1:{port}/v1"));
-    Hermes {
-        command: "/no/existe".into(),
-        home: home.into(),
-        port,
-    }
 }
 
 fn save(app: &App, folder: &Path, name: &str) {
@@ -530,8 +529,8 @@ fn main() {
     let options = Options {
         data: data.path().into(),
         downloads: data.path().join("descargas"),
-        hermes: fake_hermes(data.path()),
     };
+    fake_service();
     let running = tdownloader::open(options).expect("la aplicación no abre");
     assert_eq!(running.app.get_panel_width(), 401.0);
     running.app.set_panel_width(390.0);

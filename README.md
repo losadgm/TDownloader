@@ -20,20 +20,22 @@ En la demostración vale cualquier teléfono, el código es `12345` y la contras
 Si lo escrito no encaja claramente con nada, un modelo de IA puede proponer
 títulos: se le pregunta con Intro. Solo se le envía la frase escrita. De serie no
 hay ninguno; se elige en el menú, en «Modelo de IA»: un servidor propio, DeepSeek,
-OpenRouter o cualquier servicio compatible con OpenAI. También el Hermes de este
-equipo, si lo hay.
+OpenRouter o cualquier servicio compatible con OpenAI. Ahí se elige también cuánto
+razona antes de contestar.
 
 Para servir Solar Mini 4.5 (gratuito) desde otro equipo de la red de Tailscale con
 [Hermes](https://hermes-agent.nousresearch.com):
 
 ```sh
-hermes auth add nous                                  # una sola vez
-hermes proxy start --host "$(tailscale ip -4)"        # queda en marcha
-cat ~/.hermes/proxy_token                             # la clave
+hermes auth add nous                                     # una sola vez
+hermes proxy start --host 0.0.0.0                        # queda en marcha
+tailscale serve --bg --https=8645 http://127.0.0.1:8645  # solo dentro de la red
+cat ~/.hermes/proxy_token                                # la clave
 ```
 
-En la aplicación, «Mi servidor»: dirección `http://IP:8645/v1` (con la IP, que el
-proxy no admite nombres), esa clave y el modelo `upstage/solar-mini-4-5:free`.
+En la aplicación, «Mi servidor»: dirección `https://EQUIPO.RED.ts.net:8645/v1`, esa
+clave y el modelo `upstage/solar-mini-4-5:free`. Con `0.0.0.0` el proxy también
+escucha en las demás redes del equipo, siempre pidiendo la clave.
 
 La elección y las claves quedan en `modelo.json`, en la carpeta de datos. No van
 cifradas, pero solo las puede leer tu usuario.

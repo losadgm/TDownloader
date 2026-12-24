@@ -2,7 +2,7 @@
 
 import { ListView } from "std-widgets.slint";
 import { Theme, Icons } from "theme.slint";
-import { Button, ButtonKind, Entry, Spinner, ToggleGroup } from "widgets.slint";
+import { Button, ButtonKind, Entry, Spinner, TabItem, ToggleGroup } from "widgets.slint";
 
 component Label inherits Text {
     color: Theme.dim-fg;
@@ -24,12 +24,14 @@ export component ModelDialog inherits Rectangle {
     callback fetch();
     callback filter(string);
     callback save();
+    callback picked(string);
+    in property <[TabItem]> efforts;
+    in-out property <int> effort;
     callback closed();
     // Es el que se está usando.
     in property <bool> active;
     callback drop();
 
-    property <bool> free: root.kind == 3;
 
     background: #00000080;
     TouchArea {
@@ -65,7 +67,7 @@ export component ModelDialog inherits Rectangle {
                 font-weight: 700;
             }
             ToggleGroup {
-                items: [{ title: "Mi servidor" }, { title: "DeepSeek" }, { title: "OpenRouter" }, { title: "Hermes" }];
+                items: [{ title: "Mi servidor" }, { title: "DeepSeek" }, { title: "OpenRouter" }];
                 current: root.kind;
                 changed-tab(i) => { root.kind-changed(i); }
             }
@@ -77,12 +79,12 @@ export component ModelDialog inherits Rectangle {
                 placeholder: "Dirección, por ejemplo http://192.168.1.50:11434/v1";
                 text <=> root.url;
             }
-            if !root.free: Entry {
+            Entry {
                 placeholder: root.has-key ? "Clave guardada; escribe otra para cambiarla" : root.kind == 0 ? "Clave, si la pide" : "Clave de la API";
                 secret: true;
                 text <=> root.key;
             }
-            if !root.free: HorizontalLayout {
+            HorizontalLayout {
                 spacing: 8px;
                 Entry {
                     placeholder: "Modelo";
@@ -96,7 +98,7 @@ export component ModelDialog inherits Rectangle {
                     clicked => { root.fetch(); }
                 }
             }
-            if !root.free && root.list.length > 0: ListView {
+            if root.list.length > 0: ListView {
                 height: min(140px, root.list.length * 28px);
                 for m in root.list: Rectangle {
                     height: 28px;
@@ -114,9 +116,21 @@ export component ModelDialog inherits Rectangle {
                     }
                     ta := TouchArea {
                         mouse-cursor: pointer;
-                        clicked => { root.model = m; }
+                        clicked => {
+                            root.model = m;
+                            root.picked(m);
+                        }
                     }
                 }
+            }
+            Label {
+                text: root.efforts.length > 1 ? "Razonamiento: con más suele acertar mejor, pero tarda más."
+                    : "Este modelo contesta directamente, sin razonar.";
+                wrap: word-wrap;
+            }
+            if root.efforts.length > 1: ToggleGroup {
+                items: root.efforts;
+                current <=> root.effort;
             }
             Label {
                 text: "Al preguntar se envía solo la frase que escribes; nunca nada de tus chats.";

@@ -23,7 +23,7 @@ use crate::finder::{Ask, Found, Request};
 use crate::format::{bytes, count, duration, tidy};
 use crate::hints::{Hint, Hints};
 use crate::prefs::{MIN_HEIGHT, MIN_WIDTH, Prefs};
-use crate::provider::{KINDS, Kind, Providers, Target};
+use crate::provider::{Api, Effort, KINDS, Kind, Providers};
 
 slint::include_modules!();
 
@@ -65,8 +65,10 @@ pub(crate) struct Ui {
     providers: Providers,
     providers_file: PathBuf,
     /// Lo que se está comprobando antes de guardarlo.
-    draft: Option<(Kind, Target)>,
-    model_ids: Vec<String>,
+    draft: Option<(Kind, Api)>,
+    models: Vec<assistant::Model>,
+    /// Los niveles de razonamiento que se ofrecen, en su orden.
+    efforts: Vec<Effort>,
     model_rows: Rc<VecModel<SharedString>>,
 
     query: String,
@@ -128,7 +130,8 @@ impl Ui {
             providers,
             providers_file,
             draft: None,
-            model_ids: Vec::new(),
+            models: Vec::new(),
+            efforts: Vec::new(),
             model_rows: Rc::default(),
             query: String::new(),
             outcome: Outcome::default(),
@@ -187,9 +190,15 @@ impl Ui {
         app.on_model_fetch(|k, url, key| {
             with(|ui| ui.fetch_models(kind(k), &url, &key));
         });
-        app.on_model_filter(|t| with(|ui| ui.show_model_list(&t)));
-        app.on_model_save(|k, url, key, model| {
-            with(|ui| ui.save_model(kind(k), &url, &key, &model));
+        app.on_model_filter(|t| {
+            with(|ui| {
+                ui.show_model_list(&t);
+                ui.show_efforts(&t);
+            });
+        });
+        app.on_model_picked(|t| with(|ui| ui.show_efforts(&t)));
+        app.on_model_save(|k, url, key, model, effort| {
+            with(|ui| ui.save_model(kind(k), &url, &key, &model, effort));
         });
         app.on_model_drop(|| with(|ui| ui.drop_model()));
         app.on_load_more(|| {
@@ -494,10 +503,12 @@ impl Ui {
             Advice::Failed(t) if t.needs_setup() => return self.open_model(),
             _ => {}
         }
+        let Some(api) = self.providers.current() else {
+            return self.open_model();
+        };
+        let question = assistant::Ask::Question(self.query.clone(), api.clone());
+        let _ = self.model.send(question);
         self.advice = Advice::Asking;
-        let _ = self
-            .model
-            .send(assistant::Ask::Question(self.query.clone()));
         self.show_advice();
     }
 
@@ -522,34 +533,29 @@ impl Ui {
                     Ok(l) => Ok(format!("{} modelos disponibles", l.len())),
                     Err(t) => Err(t.to_string()),
                 };
-                self.model_ids = list.unwrap_or_default();
+                self.models = list.unwrap_or_default();
                 self.show_model_list("");
+                let mut id = SharedString::new();
+                self.app(|a| id = a.get_model_id());
+                self.show_efforts(&id);
                 self.model_status(false, status);
             }
         }
     }
 
     fn has_model(&self) -> bool {
-        self.providers.target() != Target::Nobody
+        self.providers.current().is_some()
     }
 
     fn show_advice(&self) {
-        let target = self.providers.target();
-        let (name, to) = match &target {
-            Target::Nobody => ("ninguno", ""),
-            Target::Hermes => (assistant::FREE, "Nous, por Hermes"),
-            Target::Api(api) => (api.name(), api.host()),
-        };
+        let api = self.providers.current();
+        let (name, to) = api.map_or(("ninguno", ""), |a| (a.name(), a.host()));
         let (text, action) = match &self.advice {
             Advice::None if self.has_model() && self.offers_model() => (
                 format!("¿No es ninguno? {name} puede deducir el título por lo que cuentas."),
                 "Preguntar",
             ),
             Advice::None => (String::new(), ""),
-            Advice::Asking if target == Target::Hermes => (
-                format!("Preguntando a {name}. Suele tardar unos 15 segundos…"),
-                "",
-            ),
             Advice::Asking => (format!("Preguntando a {name}…"), ""),
             Advice::Given(i) if i.titles.is_empty() => {
                 (format!("{name} no sabe qué cómic puede ser."), "")
@@ -593,7 +599,7 @@ impl Ui {
     /// Enseña lo guardado de un servicio, sin su clave.
     fn show_model(&mut self, kind: Kind) {
         self.draft = None;
-        self.model_ids.clear();
+        self.models.clear();
         self.show_model_list("");
         let saved = self.providers.get(kind);
         let index = KINDS.iter().position(|k| *k == kind).unwrap_or(0);
@@ -606,7 +612,38 @@ impl Ui {
             a.set_model_has_key(saved.is_some_and(|s| !s.key.is_empty()));
             a.set_model_active(self.providers.active == Some(kind));
         });
+        let effort = saved.map_or(Effort::default(), |s| s.effort);
+        let id = saved.map_or(kind.model(), |s| &s.model).to_owned();
+        self.offer_efforts(&id, effort);
         self.model_status(false, Ok(String::new()));
+    }
+
+    /// Los niveles que admite ese modelo, conservando el que estuviera puesto.
+    fn show_efforts(&mut self, model: &str) {
+        let mut now = 0;
+        self.app(|a| now = a.get_model_effort());
+        let now = self.efforts.get(now as usize).copied();
+        self.offer_efforts(model, now.unwrap_or_default());
+    }
+
+    fn offer_efforts(&mut self, model: &str, now: Effort) {
+        let known = self.models.iter().find(|m| m.id == model);
+        self.efforts = match known.and_then(|m| m.efforts.as_ref()) {
+            Some(some) => std::iter::once(Effort::Auto)
+                .chain(some.iter().copied())
+                .collect(),
+            None => Effort::ALL.to_vec(),
+        };
+        let index = self.efforts.iter().position(|e| *e == now).unwrap_or(0);
+        let items = self.efforts.iter().map(|e| TabItem {
+            title: e.title().into(),
+            ..Default::default()
+        });
+        let items: Vec<TabItem> = items.collect();
+        self.app(|a| {
+            a.set_model_efforts(ModelRc::new(VecModel::from(items)));
+            a.set_model_effort(index as i32);
+        });
     }
 
     fn model_status(&self, busy: bool, status: Result<String, String>) {
@@ -619,7 +656,7 @@ impl Ui {
 
     fn show_model_list(&self, filter: &str) {
         let filter = filter.trim().to_lowercase();
-        let some = self.model_ids.iter();
+        let some = self.models.iter().map(|m| &m.id);
         let some = some.filter(|m| m.to_lowercase().contains(&filter));
         sync_model(&self.model_rows, some.map(SharedString::from).collect());
     }
@@ -635,27 +672,26 @@ impl Ui {
     }
 
     /// Solo se guarda lo que se ha visto funcionar.
-    fn save_model(&mut self, kind: Kind, url: &str, key: &str, model: &str) {
-        let target = if kind == Kind::Free {
-            Target::Hermes
-        } else {
-            match self.providers.draft(kind, url, key, model) {
-                Ok(a) if a.model.is_empty() => {
-                    return self.model_status(false, Err("Falta elegir el modelo.".into()));
-                }
-                Ok(a) => Target::Api(a),
-                Err(e) => return self.model_status(false, Err(e)),
+    fn save_model(&mut self, kind: Kind, url: &str, key: &str, model: &str, effort: i32) {
+        let mut api = match self.providers.draft(kind, url, key, model) {
+            Ok(a) if a.model.is_empty() => {
+                return self.model_status(false, Err("Falta elegir el modelo.".into()));
             }
+            Ok(a) => a,
+            Err(e) => return self.model_status(false, Err(e)),
         };
-        let _ = self.model.send(assistant::Ask::Check(target.clone()));
-        self.draft = Some((kind, target));
+        api.effort = self
+            .efforts
+            .get(effort as usize)
+            .copied()
+            .unwrap_or_default();
+        let _ = self.model.send(assistant::Ask::Check(api.clone()));
+        self.draft = Some((kind, api));
         self.model_status(true, Ok("Comprobando con una pregunta de prueba…".into()));
     }
 
     /// Pone en marcha lo que se acaba de elegir y lo guarda.
     fn use_model(&mut self) -> std::io::Result<()> {
-        let target = self.providers.target();
-        let _ = self.model.send(assistant::Ask::Use(target));
         self.advice = Advice::None;
         self.show_advice();
         self.show_hints();
@@ -676,14 +712,14 @@ impl Ui {
 
     fn model_checked(&mut self, done: Result<f32, Trouble>) {
         // Se cambió de idea mientras se comprobaba.
-        let Some((kind, target)) = self.draft.take() else {
+        let Some((kind, api)) = self.draft.take() else {
             return;
         };
         let seconds = match done {
             Ok(s) => s,
             Err(t) => return self.model_status(false, Err(t.to_string())),
         };
-        self.providers.set(kind, target);
+        self.providers.set(kind, api);
         let saved = self.use_model();
         self.app(|a| {
             a.set_model_key("".into());
