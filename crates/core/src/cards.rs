@@ -176,6 +176,14 @@ impl Cards {
         Ok(series.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Tiene alguna ficha, aunque se haya descartado.
+    pub fn has(&self, series: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM cards WHERE title_key = ?1")?
+            .exists([series])?)
+    }
+
     /// Apunta que ya se ha preguntado a `source`, y lo que haya respondido.
     pub fn save(&mut self, series: &str, source: &str, cards: &[Card]) -> Result<()> {
         let tx = self.conn.transaction()?;

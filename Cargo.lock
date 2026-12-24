@@ -4573,6 +4573,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tdl-metadata"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tdl-core",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
 name = "tdl-telegram"
 version = "0.1.0"
 dependencies = [
