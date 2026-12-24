@@ -7,6 +7,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
+use crate::cards::{self, Card};
 use crate::parser::{self, ParsedName, Range};
 use crate::store::{chat_token, context, items_near, open_connection, set_key, text_tokens};
 use crate::text::{fold, index_tokens, is_stopword, is_vague, key, key_of, stem, words};
@@ -22,6 +23,9 @@ const SNIPPET: usize = 150;
 const CANDIDATES: usize = 400;
 /// Mensajes cuyo texto encaja que se tienen en cuenta.
 const MESSAGES: usize = 60;
+/// Fichas que se tienen en cuenta, y archivos de la serie de cada una.
+const CARDS: usize = 20;
+const PER_CARD: usize = 20;
 /// A partir de aquí una palabra no distingue nada («cbr») y ordenar todo lo que
 /// la contiene solo cuesta tiempo.
 const TOO_COMMON: u32 = 50_000;
@@ -138,6 +142,8 @@ struct Query {
     /// Pares contiguos que existen unidos: (posición del primero, forma unida).
     joins: Vec<(usize, String)>,
     title_key: String,
+    /// Series que también se llaman así, según sus fichas.
+    aliases: Vec<String>,
     corrected: Option<String>,
 }
 
@@ -205,6 +211,10 @@ impl Searcher {
             Nearby::default(),
             &mut found,
         );
+        for series in &q.aliases {
+            let rows = self.titled(series, q.info.number(), CANDIDATES, filter)?;
+            collect(&q, rows, Nearby::default(), &mut found);
+        }
         let words = strict_expr(&q);
         let expr = match q.info.number() {
             Some(n) => format!("{words} AND {}", number_expr(n)),
@@ -431,6 +441,7 @@ impl Searcher {
         if raw.is_empty() {
             return Ok(None);
         }
+        let aliases = cards::named(&self.conn, &key_of(&raw))?;
         let described = raw.iter().filter(|w| !is_vague(w)).count() >= DESCRIPTION;
         let only_stop = raw.iter().all(|w| is_stopword(w));
         let ends_open = !text.ends_with(char::is_whitespace) && info.number().is_none();
@@ -454,6 +465,7 @@ impl Searcher {
                 && !prefix
                 && split.is_none()
                 && !described
+                && aliases.is_empty()
                 && self.text_count(&stems[0])? == 0
             {
                 similar = self.vocab.similar(w);
@@ -501,6 +513,7 @@ impl Searcher {
             terms,
             joins,
             title_key,
+            aliases,
             corrected,
         }))
     }
@@ -519,17 +532,27 @@ impl Searcher {
 
     /// Todos los elementos cuyo título es exactamente el pedido.
     fn by_title(&self, q: &Query, filter: &Filter) -> Result<Vec<Row>> {
+        self.titled(&q.title_key, q.info.number(), CANDIDATES, filter)
+    }
+
+    fn titled(
+        &self,
+        title_key: &str,
+        number: Option<Range>,
+        limit: usize,
+        filter: &Filter,
+    ) -> Result<Vec<Row>> {
         let mut sql =
             "SELECT id, chat_id, msg_id, date, name, url, size FROM items WHERE title_key = ?1"
                 .to_owned();
-        let mut args: Vec<rusqlite::types::Value> = vec![q.title_key.clone().into()];
-        if let Some(n) = q.info.number() {
+        let mut args: Vec<rusqlite::types::Value> = vec![title_key.to_owned().into()];
+        if let Some(n) = number {
             // Los packs que contienen el número llegan por el índice de texto.
             sql.push_str(" AND num BETWEEN ?2 AND ?3");
             args.extend([i64::from(n.start).into(), i64::from(n.end).into()]);
         }
         sql.push_str(&chat_condition(filter));
-        sql.push_str(&format!(" ORDER BY num LIMIT {CANDIDATES}"));
+        sql.push_str(&format!(" ORDER BY num LIMIT {limit}"));
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(params_from_iter(args), read_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -580,11 +603,15 @@ impl Searcher {
         if strict.is_empty() {
             return Ok(());
         }
-        let mut hits = self.texts(&strict.join(" AND "), filter)?;
+        let strict = strict.join(" AND ");
+        let mut hits = self.texts(&strict, filter)?;
+        let mut known = cards::matching(&self.conn, &strict, CARDS)?;
         if hits.is_empty()
+            && known.is_empty()
             && let Some(expr) = relaxed(useful().map(|(t, w)| (stem_expr(t), *w)))
         {
             hits = self.texts(&expr, filter)?;
+            known = cards::matching(&self.conn, &expr, CARDS)?;
         }
         // Lo que no está en ningún texto también cuenta: era parte de lo pedido.
         for (t, w) in q.terms.iter().zip(&mut weights) {
@@ -608,6 +635,18 @@ impl Searcher {
                 collect(q, vec![load.query_row([id], read_row)?], near, found);
             }
         }
+        for (series, card) in known {
+            let snippet = snippet(q, &card.summary);
+            let near = Nearby {
+                words: &text_tokens(&cards::text(&card)),
+                // Algo menos que el texto que puso quien compartió el archivo.
+                weight: 0.5,
+                term_weights: &weights,
+                snippet: (!snippet.is_empty()).then_some(snippet.as_str()),
+            };
+            let rows = self.titled(&series, q.info.number(), PER_CARD, filter)?;
+            collect(q, rows, near, found);
+        }
         Ok(())
     }
 
@@ -622,14 +661,21 @@ impl Searcher {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    /// En cuántos textos aparece una raíz.
+    /// La ficha de una serie, si se ha encontrado.
+    pub fn card(&self, series: &str) -> Result<Option<Card>> {
+        cards::card(&self.conn, series)
+    }
+
+    /// En cuántos textos y fichas aparece una raíz.
     fn text_count(&self, stem: &str) -> Result<u32> {
-        Ok(self
+        let in_cards = cards::text_count(&self.conn, stem)?;
+        let in_texts: u32 = self
             .conn
             .prepare_cached("SELECT doc FROM text_vocab WHERE term = ?1")?
             .query_row([stem], |r| r.get(0))
             .optional()?
-            .unwrap_or(0))
+            .unwrap_or(0);
+        Ok(in_texts + in_cards)
     }
 
     /// Junta copias del mismo cómic y las partes de un mismo archivo.
@@ -987,14 +1033,17 @@ fn score(q: &Query, row: &Row, info: &ParsedName, near: Nearby) -> (Tier, f32) {
             .copied()
             .unwrap_or(q.terms[i].weight)
     };
-    let total: f32 = (0..hits.len()).map(weight).sum();
-    let covered: f32 = hits.iter().enumerate().map(|(i, h)| weight(i) * h).sum();
-    let coverage = covered / total.max(1e-6);
-
     let title = info.title_key();
     let full = format!("{title}{}", key(&info.subtitle));
     let wanted = q.title_key.as_str();
     let is_title = wanted == title || wanted == full;
+    let is_alias = !is_title && q.aliases.contains(&title);
+    if is_alias {
+        hits.fill(1.0);
+    }
+    let total: f32 = (0..hits.len()).map(weight).sum();
+    let covered: f32 = hits.iter().enumerate().map(|(i, h)| weight(i) * h).sum();
+    let coverage = covered / total.max(1e-6);
     let mut sections = info.title.split(" - ").map(key);
     let is_first = sections.next().is_some_and(|s| s == wanted);
     let is_other = sections.any(|s| s == wanted)
@@ -1008,7 +1057,7 @@ fn score(q: &Query, row: &Row, info: &ParsedName, near: Nearby) -> (Tier, f32) {
         || (names_issue && number != NumberMatch::Contains)
     {
         Tier::Literal
-    } else if is_title || is_first {
+    } else if is_title || is_first || is_alias {
         Tier::Series
     } else if all_words {
         Tier::AllWords
@@ -1035,7 +1084,7 @@ fn score(q: &Query, row: &Row, info: &ParsedName, near: Nearby) -> (Tier, f32) {
     );
 
     // Entre iguales, mejor el nombre que no trae palabras de más.
-    let precision = if is_title || is_first {
+    let precision = if is_title || is_first || is_alias {
         1.0
     } else {
         let len = words(&format!("{} {}", info.title, info.subtitle))

@@ -1,0 +1,141 @@
+//! Fichas: qué se pregunta, qué se guarda y cómo ayudan a buscar.
+
+use tdl_core::{Card, Cards, FileInfo, Filter, Message, Outcome, Searcher, Store, Tier};
+use tempfile::TempDir;
+
+const COMICS: i64 = 1;
+const TRABAJO: i64 = 2;
+
+fn setup() -> (TempDir, Cards, Searcher) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let mut store = Store::open(&path).unwrap();
+    store.add_chat(COMICS, "Cómics").unwrap();
+    store.add_chat(TRABAJO, "Trabajo").unwrap();
+    let files = |names: &[&str]| -> Vec<Message> {
+        let one = |(i, name): (usize, &&str)| Message {
+            id: i as i64 + 1,
+            date: 1_700_000_000,
+            file: Some(FileInfo {
+                name: (*name).into(),
+                size: 1000,
+            }),
+            ..Default::default()
+        };
+        names.iter().enumerate().map(one).collect()
+    };
+    let comics = files(&[
+        "Superman - Hijo Rojo 01.cbr",
+        "Superman - Hijo Rojo 02.cbr",
+        "Superman - Hijo Rojo 03.cbr",
+        "Superman 01.cbr",
+        "Arrugas.pdf",
+        "Blacksad 01.cbz",
+        "Blacksad 02.cbz",
+    ]);
+    store.upsert(COMICS, &comics).unwrap();
+    let work = files(&["Contrato de alquiler.pdf", "Nómina mayo.pdf"]);
+    store.upsert(TRABAJO, &work).unwrap();
+    let searcher = Searcher::open(&path).unwrap();
+    (dir, Cards::open(&path).unwrap(), searcher)
+}
+
+fn red_son() -> Card {
+    Card {
+        source: "Wikipedia".into(),
+        title: "Superman: Hijo Rojo".into(),
+        aliases: vec!["Superman: Red Son".into(), "Red Son".into()],
+        summary: "La nave de Kal-El aterriza en una granja colectiva de Ucrania.".into(),
+        authors: vec!["Mark Millar".into(), "Dave Johnson".into()],
+        year: Some(2003),
+        ..Card::default()
+    }
+}
+
+const SERIES: &str = "supermanhijorojo";
+
+fn first(o: &Outcome) -> Option<&str> {
+    o.results.first().map(|r| r.info.title.as_str())
+}
+
+#[test]
+fn solo_se_pregunta_por_comics_y_una_vez() {
+    let (_dir, mut cards, _) = setup();
+    let titles = |cards: &Cards, source: &str| -> Vec<String> {
+        let all = cards.pending(source, 10).unwrap();
+        all.into_iter().map(|s| s.title).collect()
+    };
+    // Las de más archivos primero, y nada del chat del trabajo.
+    let all = ["Superman - Hijo Rojo", "Blacksad", "Arrugas", "Superman"];
+    assert_eq!(titles(&cards, "a"), all);
+    cards.save(SERIES, "a", &[red_son()]).unwrap();
+    cards.save("arrugas", "a", &[]).unwrap();
+    assert_eq!(titles(&cards, "a"), ["Blacksad", "Superman"]);
+    assert_eq!(titles(&cards, "b").len(), 4);
+}
+
+#[test]
+fn se_encuentra_por_otro_nombre() {
+    let (_dir, mut cards, searcher) = setup();
+    let find = |q: &str| searcher.search(q, &Filter::default()).unwrap();
+    assert_ne!(
+        find("red son").results.first().map(|r| r.tier),
+        Some(Tier::Series)
+    );
+    cards.save(SERIES, "a", &[red_son()]).unwrap();
+    let found = find("Red Son");
+    assert_eq!(first(&found), Some("Superman - Hijo Rojo"));
+    assert_eq!(found.results.len(), 3);
+    assert!(found.corrected.is_none());
+    let found = find("red son 2");
+    assert_eq!(found.results[0].info.issue.map(|n| n.start), Some(2));
+    assert!(found.confident);
+    // El título propio sigue mandando sobre el de una ficha.
+    assert_eq!(first(&find("superman")), Some("Superman"));
+}
+
+#[test]
+fn se_encuentra_por_la_sinopsis_y_los_autores() {
+    let (_dir, mut cards, searcher) = setup();
+    cards.save(SERIES, "a", &[red_son()]).unwrap();
+    for q in ["una nave que cae en ucrania", "mark millar"] {
+        let found = searcher.search(q, &Filter::default()).unwrap();
+        assert_eq!(first(&found), Some("Superman - Hijo Rojo"), "{q}");
+        assert_eq!(found.results[0].tier, Tier::Approx);
+        let snippet = found.results[0].snippet.as_deref().unwrap_or("");
+        assert!(snippet.contains("Kal-El"), "{q}: {snippet}");
+    }
+    let only = Filter {
+        chats: vec![TRABAJO],
+        limit: 0,
+    };
+    let found = searcher.search("mark millar", &only).unwrap();
+    assert!(found.results.is_empty());
+}
+
+#[test]
+fn lo_descartado_no_vuelve() {
+    let (_dir, mut cards, searcher) = setup();
+    let other = Card {
+        source: "Otra".into(),
+        ..Card::default()
+    };
+    cards
+        .save(SERIES, "a", &[other.clone(), red_son()])
+        .unwrap();
+    // Se enseña antes la que tiene sinopsis.
+    assert_eq!(searcher.card(SERIES).unwrap(), Some(red_son()));
+    cards.reject(SERIES, "Wikipedia").unwrap();
+    assert_eq!(searcher.card(SERIES).unwrap(), Some(other));
+    cards.save(SERIES, "a", &[red_son()]).unwrap();
+    for q in ["red son", "mark millar"] {
+        let found = searcher.search(q, &Filter::default()).unwrap();
+        assert!(
+            found
+                .results
+                .iter()
+                .all(|r| r.tier == Tier::Approx && r.snippet.is_none()),
+            "{q}"
+        );
+    }
+}
