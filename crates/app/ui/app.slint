@@ -266,6 +266,9 @@ export component App inherits Window {
     in property <bool> model-failed;
     in property <bool> model-busy;
     in property <bool> model-active;
+    in-out property <string> model-limit;
+    in property <string> model-spent;
+    callback model-limited(string);
     callback model-drop();
     in property <string> model-name;
     callback open-model();
@@ -804,6 +807,9 @@ export component App inherits Window {
         efforts: root.model-efforts;
         effort <=> root.model-effort;
         picked(m) => { root.model-picked(m); }
+        limit <=> root.model-limit;
+        spent: root.model-spent;
+        limited(t) => { root.model-limited(t); }
         drop => { root.model-drop(); }
         fetch => { root.model-fetch(self.url, self.key); }
         filter(t) => { root.model-filter(t); }

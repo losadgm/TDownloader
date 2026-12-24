@@ -24,28 +24,28 @@ está en el llavero del sistema o, si no hay, en un archivo que solo puede leer 
 usuario. Al cerrar sesión se borra. De los chats que no permiten guardar su contenido no
 se descarga nada.
 
-## Preguntar por el argumento
+## El modelo de IA
 
-Si lo escrito no encaja claramente con nada, un modelo de IA puede proponer
-títulos: se le pregunta con Intro. Solo se le envía la frase escrita. De serie no
-hay ninguno: en el menú, «Modelo de IA» pide la dirección, la clave y el nombre del
-modelo de cualquier servicio compatible con la API de OpenAI, y cuánto debe razonar.
+Es opcional, y de serie no hay ninguno. Hace dos cosas:
 
-Para servir Solar Mini 4.5 (gratuito) desde otro equipo de la red de Tailscale con
-[Hermes](https://hermes-agent.nousresearch.com):
+- **Deducir un cómic por su argumento.** Si lo escrito no encaja claramente con nada, se
+  le pregunta con Intro. Se le envía solo esa frase.
+- **Reconocer títulos que no están en el catálogo**, por mal escritos, abreviados o
+  traducidos. Solo de lo que se ve o se abre, y una vez por serie. Se le envían el título,
+  el número y el año. Él propone nombres, y valen solo si están de verdad en el catálogo.
 
-```sh
-hermes auth add nous                                     # una sola vez
-hermes proxy start --host 0.0.0.0                        # queda en marcha
-tailscale serve --bg --https=8645 http://127.0.0.1:8645  # solo dentro de la red
-cat ~/.hermes/proxy_token                                # la clave
-```
+En el menú, «Modelo de IA» pide la dirección, la clave y el nombre del modelo de cualquier
+servicio compatible con la API de OpenAI, y cuánto debe razonar. Con DeepSeek:
+`https://api.deepseek.com` y `deepseek-flash`; cada pregunta cuesta alrededor de una décima
+de céntimo.
 
-En la aplicación: dirección `https://EQUIPO.RED.ts.net:8645/v1`, esa
-clave y el modelo `upstage/solar-mini-4-5:free`. Con `0.0.0.0` el proxy también
-escucha en las demás redes del equipo, siempre pidiendo la clave.
+Ahí mismo se pone el **límite de gasto al mes**, que empieza en 0,50 $. Antes de cada
+pregunta se aparta lo que podría costar como mucho, así que no se pasa. El precio lo dice
+el propio servicio (OpenRouter), es el de hora punta (DeepSeek) o, si no se sabe, se supone
+caro. Los modelos de tu red y los gratuitos no cuentan. Lo gastado se guarda en
+`gasto.json`.
 
-Todo queda en `modelo.json`, en la carpeta de datos. La clave no va cifrada, pero solo
+Lo demás queda en `modelo.json`, en la carpeta de datos. La clave no va cifrada, pero solo
 la puede leer tu usuario.
 
 ## Fichas y portadas
@@ -78,18 +78,17 @@ cargo run -p tdl-metadata --example ficha -- CARPETA "Blacksad 02.cbr" "Akira 03
 
 ## Instalar y actualizar
 
-En Debian, Ubuntu y derivadas, con [`gh`](https://cli.github.com/) y la sesión iniciada:
+Cada versión está en [Publicadas](https://github.com/losadgm/TDownloader/releases/latest):
 
-```sh
-gh release download --repo losadgm/TDownloader --pattern '*.deb' --dir /tmp
-sudo apt install /tmp/tdownloader_*_amd64.deb
-```
+- **Windows y macOS**: el programa suelto, que se abre sin instalar nada. No va firmado, y
+  el sistema avisa la primera vez.
+- **Debian, Ubuntu y derivadas**: el `.deb`, con `sudo apt install ./tdownloader_*_amd64.deb`.
+- **Otros Linux**: `tdownloader-linux-x86_64`, tras darle permiso de ejecución.
 
-En los demás sistemas basta con el programa suelto de cada versión.
-
-Mientras está abierta, la aplicación mira cada hora si hay versión nueva. Si la hay,
-avisa en el escritorio, y se instala al pulsar el aviso o desde el menú. Como el
-repositorio es privado, usa la sesión de `gh`; no guarda ninguna clave.
+Al abrirla y cada hora, la aplicación mira si hay versión nueva. El programa suelto se
+actualiza solo, y la nueva se usa al volver a abrirlo. Con el `.deb` hace falta la
+contraseña del sistema: avisa en el escritorio y se instala al pulsar el aviso o desde el
+menú. No necesita cuenta de GitHub.
 
 ## Publicar una versión
 
@@ -115,6 +114,9 @@ cargo run --release -p tdl-core --example probar -- nombres.txt
 cargo run --release -p tdl-core --example probar -- nombres.txt "batman 5"
 # Rendimiento con 500.000 archivos (cerca de 1 min)
 cargo run --release -p tdl-core --example bench -- 500000
+# Cuánto aciertan los nombres difíciles con un modelo; gasta unas décimas de céntimo
+MODELO=…/modelo.json CLAVE=…/catalogo.clave \
+  cargo test -p tdownloader --lib nombre_real -- --ignored --nocapture
 # Cuánto acierta la búsqueda por argumento, sin modelo
 cargo test -p tdl-core --test synopsis -- --nocapture
 # Recorrido automático de la aplicación con capturas

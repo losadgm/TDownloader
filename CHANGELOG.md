@@ -9,6 +9,11 @@
   sin conexión en lo ya recogido.
 - La portada es la imagen con la que se publicó el cómic o el enlace; si no tiene, la del
   catálogo.
+- El modelo de IA reconoce también títulos que no aparecen en el catálogo, por mal
+  escritos o traducidos.
+- Límite de gasto mensual para el modelo, junto a su elección: 0,50 $ de serie.
+- Se actualiza sola, sin cuenta ni programas de GitHub. Con el paquete `.deb` sigue
+  pidiendo permiso.
 - La demostración sigue disponible con `--demostracion`.
 
 ## 0.2.0

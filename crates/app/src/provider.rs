@@ -7,6 +7,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use ureq::http::Uri;
 
+use crate::spend::{self, Price};
+
 /// Cuánto razona el modelo antes de contestar.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -55,7 +57,16 @@ pub struct Api {
     pub model: String,
     #[serde(default)]
     pub effort: Effort,
+    /// Lo que cobra, si el servicio lo dice.
+    #[serde(default)]
+    pub price: Option<Price>,
 }
+
+/// Lo que se supone que cobra uno del que no se sabe: como los más caros.
+const DEAR: Price = Price {
+    input: 5.0,
+    output: 25.0,
+};
 
 impl Api {
     /// Nombre corto del modelo, para enseñarlo.
@@ -66,14 +77,54 @@ impl Api {
     pub fn host(&self) -> &str {
         host(&self.url).unwrap_or_default()
     }
+
+    /// Está en este equipo o en la red de casa.
+    fn is_near(&self) -> bool {
+        let uri: Option<Uri> = self.url.parse().ok();
+        uri.is_some_and(|u| u.host().is_some_and(is_near))
+    }
+
+    /// Lo que cobra, o `None` si no se sabe.
+    pub fn known_price(&self) -> Option<Price> {
+        if self.price.is_some() {
+            return self.price;
+        }
+        if self.is_near() || self.model.ends_with(":free") {
+            return Some(Price::default());
+        }
+        // DeepSeek no lo dice al preguntarle. Son los de hora punta, los más altos:
+        // https://api-docs.deepseek.com/quick_start/pricing (diciembre de 2026).
+        let (input, output) = match (self.host(), self.model.as_str()) {
+            ("api.deepseek.com", m) if m.contains("flash") => (0.3, 1.2),
+            ("api.deepseek.com", _) => (1.32, 3.96),
+            _ => return None,
+        };
+        Some(Price { input, output })
+    }
+
+    pub fn price(&self) -> Price {
+        self.known_price().unwrap_or(DEAR)
+    }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Chosen {
     /// Se está usando. Dejar de hacerlo no olvida lo escrito.
     pub active: bool,
     pub api: Option<Api>,
+    /// Lo que se puede gastar al mes, en dólares.
+    pub limit: f64,
+}
+
+impl Default for Chosen {
+    fn default() -> Self {
+        Self {
+            active: false,
+            api: None,
+            limit: spend::LIMIT,
+        }
+    }
 }
 
 impl Chosen {
@@ -117,6 +168,7 @@ impl Chosen {
             key,
             model: model.trim().to_owned(),
             effort: Effort::default(),
+            price: None,
         })
     }
 }
@@ -218,6 +270,25 @@ mod tests {
     }
 
     #[test]
+    fn precios() {
+        let price = |url: &str, model: &str| {
+            let api = Api {
+                url: url.into(),
+                model: model.into(),
+                ..Api::default()
+            };
+            api.known_price().map(|p| (p.input, p.output))
+        };
+        let deepseek = "https://api.deepseek.com";
+        assert_eq!(price(deepseek, "deepseek-flash"), Some((0.3, 1.2)));
+        assert_eq!(price(deepseek, "deepseek-v4-pro"), Some((1.32, 3.96)));
+        assert_eq!(price("http://localhost:11434/v1", "x"), Some((0.0, 0.0)));
+        assert_eq!(price("http://[::1]:8080/v1", "x"), Some((0.0, 0.0)));
+        assert_eq!(price("https://a.com/v1", "solar:free"), Some((0.0, 0.0)));
+        assert_eq!(price("https://a.com/v1", "caro"), None);
+    }
+
+    #[test]
     fn la_clave_no_cambia_de_servidor() {
         let mut p = Chosen::default();
         let api = p.draft("https://a.com/v1", " k1 ", "m");
@@ -234,6 +305,10 @@ mod tests {
         let path = dir.path().join("modelo.json");
         let mut p = Chosen::default();
         assert!(p.current().is_none(), "no hay ninguno de serie");
+        // Lo guardado antes de que hubiera límite.
+        std::fs::write(&path, r#"{"active":false,"api":null}"#).unwrap();
+        assert_eq!(Chosen::load(&path).limit, spend::LIMIT);
+        p.limit = 2.0;
         let api = p.draft("https://a.com/v1", "secreta", "deepseek-flash");
         let mut api = api.unwrap_or_default();
         api.effort = Effort::High;
@@ -251,6 +326,7 @@ mod tests {
         }
         let again = Chosen::load(&path);
         assert!(again.current().is_none());
+        assert_eq!(again.limit, 2.0);
         assert!(
             again
                 .api

@@ -18,8 +18,18 @@ use crate::{covers, gcd, sources};
 const NAME: &str = "Grand Comics Database";
 /// Lo que valen las direcciones de las portadas, que caducan.
 const FRESH: Duration = Duration::from_secs(20 * 60);
+/// Con este nombre se guardan los títulos que ha dado el modelo de IA.
+const MODEL: &str = "modelo de IA";
+/// Si el modelo no contesta, se deja en paz este tiempo.
+const MODEL_REST: Duration = Duration::from_secs(300);
+/// Consultas que puede necesitar comprobar lo que diga.
+const TO_CHECK: f32 = 4.0;
 const REST: Duration = Duration::from_secs(60);
 const LONGEST_REST: Duration = Duration::from_secs(3600);
+
+/// Con qué nombres puede estar en el catálogo uno que no aparece. `None` si ahora no se
+/// puede saber; vacío, si no lo reconoce.
+pub type Guess = Arc<dyn Fn(&Wanted) -> Option<Vec<String>> + Send + Sync>;
 
 pub enum Ask {
     /// Puede haber series nuevas.
@@ -37,6 +47,8 @@ pub enum Ask {
     Open(Wanted),
     /// Ese archivo no es de esa edición.
     Reject(Wanted, i64),
+    /// A quién preguntar por los que no aparecen, si se puede.
+    Guess(Option<Guess>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +102,10 @@ pub fn start(
                 waiting: Vec::new(),
                 volumes: None,
                 nothing: HashSet::new(),
+                guess: None,
+                guess_at: Instant::now(),
+                guessed: HashMap::new(),
+                puzzles: VecDeque::new(),
             };
             if let Err(e) = c.run(&rx) {
                 eprintln!("TDownloader: se dejan de buscar portadas: {e}");
@@ -181,6 +197,13 @@ struct Catalog {
     volumes: Option<(String, Vec<sources::Volume>)>,
     /// En esta sesión ya se ha visto que no la hay.
     nothing: HashSet<Wanted>,
+    guess: Option<Guess>,
+    /// Desde cuándo se le puede volver a preguntar.
+    guess_at: Instant,
+    /// Lo que ha contestado y aún no se ha podido comprobar.
+    guessed: HashMap<String, Vec<String>>,
+    /// Lo que se ve y no se ha encontrado: se pregunta cuando no quede otra cosa.
+    puzzles: VecDeque<Wanted>,
 }
 
 impl Catalog {
@@ -216,6 +239,11 @@ impl Catalog {
                         self.show = all.into();
                         self.browsing = browsing;
                         self.waiting.clear();
+                        self.puzzles.clear();
+                    }
+                    Ask::Guess(g) => {
+                        self.guess = g;
+                        self.guess_at = Instant::now();
                     }
                     Ask::Open(w) => {
                         self.open = Some(w);
@@ -261,7 +289,12 @@ impl Catalog {
         }
         if let Some(w) = self.show.pop_front() {
             match self.cover(&w, reserve) {
-                Ok(_) => {}
+                Ok(true) => {}
+                Ok(false) => {
+                    if self.can_guess(&w)? {
+                        self.puzzles.push_back(w);
+                    }
+                }
                 Err(Stop::Db(e)) => return Err(e),
                 // Las demás puede que ya se sepan o sean de otra fuente.
                 Err(_) => self.waiting.push(w),
@@ -276,6 +309,25 @@ impl Catalog {
             }
             return Ok(Some(Duration::ZERO));
         }
+        if self.budget.left() >= reserve + TO_CHECK
+            && let Some(w) = self.puzzles.pop_front()
+        {
+            if !self.can_guess(&w)? {
+                return Ok(Some(Duration::ZERO));
+            }
+            match self.guess(&w, reserve) {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    (self.tell)(Event::Issue(w.clone()));
+                    // Con su nombre ya se sabe dónde está la portada.
+                    self.nothing.remove(&w);
+                    self.show.push_front(w);
+                }
+                Err(Stop::Db(e)) => return Err(e),
+                Err(_) => {}
+            }
+            return Ok(Some(Duration::ZERO));
+        }
         let wait = if self.waiting.is_empty() {
             self.background()?
         } else {
@@ -284,7 +336,9 @@ impl Catalog {
         };
         let open = self.open.as_ref();
         let open = open.map(|_| self.open_at.saturating_duration_since(Instant::now()));
-        Ok(wait.into_iter().chain(open).min())
+        let puzzles = !self.puzzles.is_empty();
+        let puzzles = puzzles.then(|| self.budget.until(reserve + TO_CHECK));
+        Ok(wait.into_iter().chain(open).chain(puzzles).min())
     }
 
     /// Lo que falta para poder volver a preguntar tras un fallo.
@@ -333,6 +387,7 @@ impl Catalog {
         self.cards.reject_edition(&w, id)?;
         self.cards.ask_again(&w.series, &asked(&w))?;
         self.cards.reject(&w.series, NAME)?;
+        self.cards.reject(&w.series, MODEL)?;
         // La portada también era de esa edición; las demás de la serie se irán
         // sustituyendo al pedirlas.
         let _ = std::fs::remove_file(covers::path(&self.folder, &w));
@@ -345,8 +400,12 @@ impl Catalog {
 
     /// Todo lo de un cómic: edición, número con su contenido y portada.
     fn complete(&mut self, w: &Wanted) -> Result<(), Stop> {
-        let edition = self.edition(w, 0.0)?;
+        let mut edition = self.edition(w, 0.0)?;
+        if edition.is_none() && self.can_guess(w)? && self.budget.left() >= TO_CHECK {
+            edition = self.guess(w, 0.0)?;
+        }
         if let Some(e) = &edition {
+            self.nothing.remove(w);
             (self.tell)(Event::Issue(w.clone()));
             if self.cards.issue(e, w)?.is_none() {
                 self.list(e, w, 0.0)?;
@@ -518,6 +577,57 @@ impl Catalog {
         Ok(found)
     }
 
+    /// Si se puede preguntar al modelo por este, que no se ha encontrado.
+    fn can_guess(&self, w: &Wanted) -> tdl_core::Result<bool> {
+        Ok(self.guess.is_some()
+            && self.guess_at <= Instant::now()
+            && self.cards.edition(w)?.is_none()
+            && self.cards.rejected_editions(w)?.is_empty()
+            // Al manga ya se le ha puesto nombre.
+            && self.cards.url(&w.series, sources::MANGADEX)?.is_none()
+            && !self.cards.asked(&w.series, MODEL)?)
+    }
+
+    /// Busca la edición con los nombres que diga el modelo. Él solo propone: vale lo
+    /// que esté de verdad en el catálogo, con ese mismo nombre.
+    fn guess(&mut self, w: &Wanted, reserve: f32) -> Result<Option<Edition>, Stop> {
+        let names = match self.guessed.get(&w.series) {
+            Some(n) => n.clone(),
+            None => {
+                let Some(n) = self.guess.as_ref().and_then(|ask| ask(w)) else {
+                    self.guess_at = Instant::now() + MODEL_REST;
+                    return Ok(None);
+                };
+                self.guessed.insert(w.series.clone(), n.clone());
+                n
+            }
+        };
+        let mut found = None;
+        for name in names {
+            if tdl_core::text::key(&name) == w.series {
+                continue;
+            }
+            let all = self.editions(&name, "", reserve)?;
+            if let Some(c) = gcd::best(&all, w, &[]).filter(|c| fits(c, w)) {
+                found = Some((name, c.edition.clone()));
+                break;
+            }
+        }
+        let card = found.as_ref().map(|(name, _)| Card {
+            source: MODEL.into(),
+            title: name.clone(),
+            hidden: true,
+            ..Card::default()
+        });
+        self.cards.save(&w.series, MODEL, card.as_slice())?;
+        self.guessed.remove(&w.series);
+        let Some((_, e)) = found else {
+            return Ok(None);
+        };
+        self.cards.save_edition(w, &e)?;
+        Ok(Some(e))
+    }
+
     fn editions(
         &mut self,
         title: &str,
@@ -601,6 +711,11 @@ impl Catalog {
         }
         Ok(())
     }
+}
+
+/// Que una edición propuesta tenga ese número y se publicase ese año.
+fn fits(c: &gcd::Candidate, w: &Wanted) -> bool {
+    c.plausible(w) && w.num.is_none_or(|n| n <= c.edition.issues)
 }
 
 /// Con qué nombre se apunta que ya se ha buscado la edición de un archivo.
@@ -799,6 +914,57 @@ mod tests {
         s.ask.send(Ask::Open(w.clone())).unwrap();
         s.until(&Event::Done(w));
         assert_eq!(s.asked().len(), before);
+    }
+
+    /// Un archivo con el nombre mal puesto, y un modelo que sabe cuál es.
+    #[test]
+    fn el_modelo_pone_nombre_a_lo_que_no_aparece() {
+        let s = setup(false);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let odd = |title: &str, num| Wanted {
+            series: title.to_lowercase(),
+            title: title.into(),
+            num: Some(num),
+            year: None,
+        };
+        let log = asked.clone();
+        let guess: Guess = Arc::new(move |w| {
+            log.lock().unwrap().push(w.title.clone());
+            match w.title.as_str() {
+                "Gato" | "Largo" => Some(vec!["No existe".into(), "Blacksad".into()]),
+                "Raro" => Some(vec![]),
+                _ => None,
+            }
+        });
+        s.ask.send(Ask::Enable(true)).unwrap();
+        // Sin modelo no se encuentra, y al ponerlo se vuelve a mirar.
+        s.ask.send(Ask::Open(odd("Gato", 2))).unwrap();
+        s.until(&Event::Done(odd("Gato", 2)));
+        assert!(!s.has_cover(&odd("Gato", 2)));
+        s.ask.send(Ask::Guess(Some(guess))).unwrap();
+        s.ask.send(Ask::Open(odd("Gato", 2))).unwrap();
+        s.until(&Event::Cover(odd("Gato", 2)));
+        s.until(&Event::Done(odd("Gato", 2)));
+        let (e, _) = s.searcher.issue(&odd("Gato", 2)).unwrap().unwrap();
+        assert_eq!(e.name, "Blacksad");
+        assert!(s.searcher.card("gato").unwrap().is_none(), "no se enseña");
+        // Con lo que solo se ve, igual. Lo que no sabe no se pregunta otra vez, y no
+        // vale una serie que no llega a ese número.
+        let rest = [odd("Raro", 1), odd("Largo", 9), odd("Gato", 1)];
+        s.show(rest.to_vec(), false);
+        s.until(&Event::Cover(odd("Gato", 1)));
+        for w in &rest[..2] {
+            s.ask.send(Ask::Open(w.clone())).unwrap();
+            s.until(&Event::Done(w.clone()));
+        }
+        assert!(s.searcher.issue(&odd("Largo", 9)).unwrap().is_none());
+        let mut titles = asked.lock().unwrap().clone();
+        titles.sort();
+        assert_eq!(titles, ["Gato", "Largo", "Raro"]);
+        // Si se descarta, no insiste.
+        s.ask.send(Ask::Reject(odd("Gato", 2), 7)).unwrap();
+        s.until(&Event::Done(odd("Gato", 2)));
+        assert_eq!(asked.lock().unwrap().len(), 3);
     }
 
     #[test]

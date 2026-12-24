@@ -360,8 +360,12 @@ impl Hub for Shelf {
         Ok(version.map(|version| Release {
             version,
             file: "x".into(),
+            url: "x".into(),
             sum: "x".into(),
         }))
+    }
+    fn alone(&self) -> bool {
+        false
     }
     fn install(&self, _: &Release) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(200));
@@ -554,10 +558,23 @@ async fn chooser(app: &App, out: &Path) {
         app.get_model_status().starts_with("Listo")
     })
     .await;
+    assert!(app.get_model_spent().contains("no cobra"));
+    app.invoke_model_limited("mucho".into());
+    assert!(app.get_model_failed(), "admite un límite sin sentido");
+    app.invoke_model_limited("1,5".into());
+    assert!(!app.get_model_failed());
     assert!(app.get_model_has_key(), "no conserva la clave que ya tenía");
     app.set_model_open(false);
     app.invoke_open_model();
     assert_eq!(app.get_model_effort(), 1, "no recuerda el razonamiento");
+    assert_eq!(app.get_model_limit(), "1,50");
+    let size = app.window().size();
+    app.window().set_size(slint::PhysicalSize::new(640, 400));
+    sleep(300).await;
+    save(app, out, "6g-pequena");
+    app.window().set_size(size);
+    sleep(300).await;
+    app.set_panel_width(390.0);
     assert_eq!(app.get_model_name(), "modelo-mini");
     app.invoke_model_drop();
     assert_eq!(app.get_model_name(), "ninguno");

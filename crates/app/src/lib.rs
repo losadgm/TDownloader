@@ -8,6 +8,7 @@ mod format;
 mod hints;
 mod prefs;
 mod provider;
+mod spend;
 mod theme;
 mod ui;
 pub mod update;
@@ -24,6 +25,7 @@ use tdl_telegram::{Client, Engine, Real, Sim};
 
 use prefs::Prefs;
 use provider::Chosen;
+use spend::Meter;
 pub use ui::*;
 use update::{GitHub, Hub};
 
@@ -183,13 +185,15 @@ pub fn open(options: Options) -> Result<Running, Failure> {
     let slot = Arc::new(std::sync::OnceLock::new());
     let models = options.data.join("modelo.json");
     let chosen = Chosen::load(&models);
-    let assistant = assistant::start(|a| on_ui(move |ui| ui.assisted(a)));
+    let meter = Meter::open(&options.data.join("gasto.json"), chosen.limit);
+    let meter = Arc::new(meter);
+    let assistant = assistant::start(meter.clone(), |a| on_ui(move |ui| ui.assisted(a)));
     Ui::install(
         &app,
         slot.clone(),
         finder.clone(),
         assistant,
-        (chosen, models),
+        (chosen, models, meter),
         options.data.join("catalogo.clave"),
         &prefs,
     );

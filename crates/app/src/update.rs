@@ -1,11 +1,10 @@
 //! Versiones nuevas de la propia aplicación, desde las publicadas en GitHub.
 //!
-//! El repositorio es privado: se entra con la sesión de `gh`, el programa de GitHub.
-//! La aplicación nunca ve ni guarda esa clave.
+//! El repositorio es público: no hace falta cuenta ni ningún otro programa. Donde se
+//! puede, la versión nueva se instala sola y se usa al volver a abrir.
 
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
@@ -16,12 +15,17 @@ use sha2::{Digest, Sha256};
 /// Al abrir se deja primero que se dibuje todo.
 const FIRST: Duration = Duration::from_secs(8);
 const EVERY: Duration = Duration::from_secs(3600);
+const ANSWER: Duration = Duration::from_secs(20);
+const DOWNLOAD: Duration = Duration::from_secs(900);
+/// Ocupa unos 30 MB: algo mayor no puede ser la aplicación.
+const LARGEST: u64 = 200 << 20;
 
 /// Una versión publicada, con el archivo que le va a este equipo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release {
     pub version: String,
     pub file: String,
+    pub url: String,
     /// Suma SHA-256 del archivo, en hexadecimal.
     pub sum: String,
 }
@@ -30,6 +34,8 @@ pub struct Release {
 pub trait Hub: Send + Sync + std::fmt::Debug {
     /// La última publicada, si hay alguna para este equipo.
     fn latest(&self) -> Result<Option<Release>, String>;
+    /// Puede instalarla sin pedir permiso.
+    fn alone(&self) -> bool;
     /// La descarga, la comprueba y la pone en lugar de la actual.
     fn install(&self, r: &Release) -> Result<(), String>;
     /// Aviso del escritorio. Llama a `chosen` si se pulsa.
@@ -62,13 +68,13 @@ pub fn start(hub: Arc<dyn Hub>, tell: impl Fn(Told) + Send + 'static) -> Sender<
     let (tx, rx) = channel();
     std::thread::Builder::new()
         .name("actualizar".into())
-        .spawn(move || run(&*hub, &rx, &tell))
+        .spawn(move || run(&*hub, &rx, &tell, FIRST))
         .expect("no se pudo crear el hilo de las actualizaciones");
     tx
 }
 
-fn run(hub: &dyn Hub, rx: &Receiver<Ask>, tell: &dyn Fn(Told)) {
-    let mut wait = FIRST;
+fn run(hub: &dyn Hub, rx: &Receiver<Ask>, tell: &dyn Fn(Told), first: Duration) {
+    let mut wait = first;
     let mut found: Option<Release> = None;
     loop {
         let ask = match rx.recv_timeout(wait) {
@@ -97,6 +103,13 @@ fn run(hub: &dyn Hub, rx: &Receiver<Ask>, tell: &dyn Fn(Told)) {
         match hub.latest() {
             Ok(Some(r)) if newer(&r.version, env!("CARGO_PKG_VERSION")) => {
                 let version = r.version.clone();
+                if !asked && hub.alone() && found.as_ref() != Some(&r) {
+                    match hub.install(&r) {
+                        Ok(()) => return tell(Told::Ready(version)),
+                        // Queda la opción de instalarla a mano, que dirá qué pasa.
+                        Err(e) => eprintln!("TDownloader: no se pudo actualizar: {e}"),
+                    }
+                }
                 // De cada versión se avisa una vez.
                 if asked || found.as_ref() != Some(&r) {
                     tell(Told::New { version, asked });
@@ -156,27 +169,29 @@ fn repo() -> &'static str {
     env!("CARGO_PKG_REPOSITORY").trim_start_matches("https://github.com/")
 }
 
-/// Ejecuta `gh`, que al abrir la aplicación desde el escritorio puede no estar en la
-/// ruta de programas.
-fn gh(args: &[&str]) -> Result<Output, String> {
-    let mut places = vec![PathBuf::from("gh")];
-    if let Some(dirs) = directories::BaseDirs::new() {
-        places.push(dirs.home_dir().join(".local/bin/gh"));
-    }
-    places.extend(["/usr/local/bin/gh", "/opt/homebrew/bin/gh"].map(PathBuf::from));
-    places.push("C:\\Program Files\\GitHub CLI\\gh.exe".into());
-    for place in places {
-        let mut c = quiet(&place);
-        c.args(args)
-            .env("GH_PROMPT_DISABLED", "1")
-            .env("GH_NO_UPDATE_NOTIFIER", "1");
-        match c.output() {
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("No se pudo ejecutar «gh»: {e}")),
-            Ok(o) => return Ok(o),
+fn agent(patience: Duration) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(patience))
+        .https_only(true)
+        .http_status_as_error(false)
+        .user_agent("desktop-updater/1");
+    config.build().into()
+}
+
+fn get(url: &str, patience: Duration) -> Result<ureq::http::Response<ureq::Body>, String> {
+    let sent = agent(patience).get(url).call();
+    let reply = sent.map_err(|e| match e {
+        ureq::Error::Timeout(_) => "GitHub tarda demasiado. Prueba más tarde.".to_owned(),
+        ureq::Error::HostNotFound | ureq::Error::ConnectionFailed | ureq::Error::Io(_) => {
+            "No se puede conectar con GitHub.".into()
         }
+        e => format!("No se puede preguntar a GitHub: {e}"),
+    })?;
+    match reply.status().as_u16() {
+        200 | 404 => Ok(reply),
+        403 | 429 => Err("GitHub no admite más consultas por ahora. Prueba en una hora.".into()),
+        n => Err(format!("GitHub no responde bien (error {n}).")),
     }
-    Err("Para actualizarse hace falta «gh», el programa de GitHub, con la sesión iniciada.".into())
 }
 
 /// Sin que en Windows se abra una consola.
@@ -192,17 +207,8 @@ fn quiet(program: &Path) -> Command {
     c
 }
 
-fn complaint(o: &Output) -> String {
-    let text = String::from_utf8_lossy(&o.stderr);
-    if text.contains("gh auth login") {
-        return "GitHub pide iniciar sesión: ejecuta «gh auth login» en una terminal.".into();
-    }
-    let last = text.lines().rfind(|l| !l.trim().is_empty());
-    format!("GitHub no responde: {}", last.unwrap_or("sin explicación"))
-}
-
 fn read_release(v: &Value, file: impl Fn(&str) -> String) -> Option<Release> {
-    let version = v["tagName"].as_str()?.trim_start_matches('v').to_owned();
+    let version = v["tag_name"].as_str()?.trim_start_matches('v').to_owned();
     let file = file(&version);
     let assets = v["assets"].as_array()?;
     let asset = assets.iter().find(|a| a["name"] == file.as_str())?;
@@ -210,7 +216,25 @@ fn read_release(v: &Value, file: impl Fn(&str) -> String) -> Option<Release> {
         .as_str()?
         .strip_prefix("sha256:")?
         .to_owned();
-    Some(Release { version, file, sum })
+    let url = asset["browser_download_url"].as_str()?.to_owned();
+    Some(Release {
+        version,
+        file,
+        url,
+        sum,
+    })
+}
+
+fn download(url: &str, to: &Path) -> Result<(), String> {
+    let mut reply = get(url, DOWNLOAD)?;
+    if reply.status().as_u16() != 200 {
+        return Err("GitHub ya no tiene esa versión. Prueba más tarde.".into());
+    }
+    let mut from = reply.body_mut().with_config().limit(LARGEST).reader();
+    std::fs::File::create(to)
+        .and_then(|mut to| std::io::copy(&mut from, &mut to))
+        .map_err(|e| format!("No se pudo descargar la versión nueva: {e}"))?;
+    Ok(())
 }
 
 fn check_sum(path: &Path, sum: &str) -> Result<(), String> {
@@ -258,24 +282,18 @@ fn try_out(new: &Path, version: &str) -> Result<(), String> {
 
 impl Hub for GitHub {
     fn latest(&self) -> Result<Option<Release>, String> {
-        let ask = [
-            "release",
-            "view",
-            "--repo",
-            repo(),
-            "--json",
-            "tagName,assets",
-        ];
-        let o = gh(&ask)?;
-        if !o.status.success() {
-            if String::from_utf8_lossy(&o.stderr).contains("release not found") {
-                return Ok(None);
-            }
-            return Err(complaint(&o));
+        let url = format!("https://api.github.com/repos/{}/releases/latest", repo());
+        let mut reply = get(&url, ANSWER)?;
+        if reply.status().as_u16() == 404 {
+            return Ok(None);
         }
-        let v = serde_json::from_slice(&o.stdout)
-            .map_err(|_| "GitHub ha contestado algo que no se entiende.".to_owned())?;
+        let v = reply.body_mut().read_json();
+        let v = v.map_err(|_| "GitHub ha contestado algo que no se entiende.".to_owned())?;
         Ok(read_release(&v, |version| self.file(version)))
+    }
+
+    fn alone(&self) -> bool {
+        !self.packaged()
     }
 
     fn install(&self, r: &Release) -> Result<(), String> {
@@ -289,23 +307,8 @@ impl Hub for GitHub {
             .prefix(".tdownloader-")
             .tempdir_in(folder)
             .map_err(|e| format!("No se puede escribir donde está la aplicación: {e}"))?;
-        let tag = format!("v{}", r.version);
-        let to = folder.path().to_string_lossy();
-        let o = gh(&[
-            "release",
-            "download",
-            &tag,
-            "--repo",
-            repo(),
-            "--pattern",
-            &r.file,
-            "--dir",
-            &to,
-        ])?;
-        if !o.status.success() {
-            return Err(complaint(&o));
-        }
         let new = folder.path().join(&r.file);
+        download(&r.url, &new)?;
         check_sum(&new, &r.sum)?;
         if self.packaged() {
             // El sistema pide la contraseña en su propia ventana.
@@ -384,10 +387,10 @@ mod tests {
 
     #[test]
     fn elige_el_archivo_de_este_equipo() {
-        let v = json!({"tagName": "v0.3.0", "assets": [
-            {"name": "tdownloader_0.3.0_amd64.deb", "digest": "sha256:aa"},
-            {"name": "tdownloader-linux-x86_64", "digest": "sha256:bb"},
-            {"name": "sin-suma", "digest": null}]});
+        let v = json!({"tag_name": "v0.3.0", "assets": [
+            {"name": "tdownloader_0.3.0_amd64.deb", "digest": "sha256:aa", "browser_download_url": "https://x/a"},
+            {"name": "tdownloader-linux-x86_64", "digest": "sha256:bb", "browser_download_url": "https://x/b"},
+            {"name": "sin-suma", "digest": null, "browser_download_url": "https://x/c"}]});
         let packaged = GitHub {
             exe: "/usr/bin/tdownloader".into(),
         };
@@ -396,9 +399,62 @@ mod tests {
             assert_eq!((r.version.as_str(), r.sum.as_str()), ("0.3.0", "aa"));
         }
         let r = read_release(&v, |_| "tdownloader-linux-x86_64".into()).unwrap();
-        assert_eq!(r.sum, "bb");
+        assert_eq!((r.sum.as_str(), r.url.as_str()), ("bb", "https://x/b"));
         assert_eq!(read_release(&v, |_| "sin-suma".into()), None);
         assert_eq!(read_release(&v, |_| "otro".into()), None);
+    }
+
+    /// Una estantería con una versión nueva, que falla al instalarla si está rota.
+    #[derive(Debug)]
+    struct Shelf {
+        alone: bool,
+        broken: bool,
+    }
+
+    impl Hub for Shelf {
+        fn latest(&self) -> Result<Option<Release>, String> {
+            let x = || "x".to_owned();
+            Ok(Some(Release {
+                version: "99.0.0".into(),
+                file: x(),
+                url: x(),
+                sum: x(),
+            }))
+        }
+        fn alone(&self) -> bool {
+            self.alone
+        }
+        fn install(&self, _: &Release) -> Result<(), String> {
+            if self.broken {
+                Err("rota".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn announce(&self, _: &str, _: Box<dyn FnOnce() + Send>) {}
+    }
+
+    #[test]
+    fn se_instala_sola_donde_puede() {
+        let told = |alone, broken| {
+            let (tx, rx) = channel();
+            let (ask, asks) = channel();
+            let hub = Shelf { alone, broken };
+            std::thread::spawn(move || {
+                run(&hub, &asks, &|t| drop(tx.send(t)), Duration::ZERO);
+            });
+            let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let more = rx.recv_timeout(Duration::from_millis(50)).is_ok();
+            drop(ask);
+            (first, more)
+        };
+        let new = Told::New {
+            version: "99.0.0".into(),
+            asked: false,
+        };
+        assert_eq!(told(true, false), (Told::Ready("99.0.0".into()), false));
+        assert_eq!(told(true, true), (new.clone(), false));
+        assert_eq!(told(false, false), (new, false));
     }
 
     #[test]
@@ -426,7 +482,7 @@ mod tests {
 
     /// Con el repositorio de verdad: `cargo test -p tdownloader publicada -- --ignored`.
     #[test]
-    #[ignore = "necesita red y la sesión de gh"]
+    #[ignore = "necesita red"]
     fn la_publicada_se_instala() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("tdownloader");

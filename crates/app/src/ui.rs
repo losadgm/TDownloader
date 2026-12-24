@@ -16,7 +16,7 @@ use slint::{
 use tdl_core::parser::{is_comic_ext, split_extension};
 use tdl_core::text::{fold, is_vague, words};
 use tdl_core::{Filter, Ideas, Outcome, ResultGroup, Shot, Source, Tier, Wanted};
-use tdl_metadata::catalog::{Ask as Catalog, Event as Told};
+use tdl_metadata::catalog::{Ask as Catalog, Event as Told, Guess};
 use tdl_metadata::covers::Pixels;
 use tdl_metadata::{Ask as Cards, Failure as Refused};
 use tdl_telegram::state::{MAX_PARALLEL, Settings};
@@ -32,6 +32,7 @@ use crate::format::{bytes, count, duration, tidy};
 use crate::hints::{Hint, Hints};
 use crate::prefs::{MIN_HEIGHT, MIN_WIDTH, Prefs};
 use crate::provider::{Api, Chosen, Effort};
+use crate::spend::{self, Meter, Price};
 use crate::update::{Ask as Renew, Hub, Told as Renewed};
 
 slint::include_modules!();
@@ -73,6 +74,8 @@ pub(crate) struct Ui {
     model: Sender<assistant::Ask>,
     chosen: Chosen,
     chosen_file: PathBuf,
+    /// Lo gastado este mes en él.
+    meter: Arc<Meter>,
     /// Lo que se está comprobando antes de guardarlo.
     draft: Option<Api>,
     models: Vec<assistant::Model>,
@@ -203,7 +206,7 @@ impl Ui {
         engine: Slot,
         finder: Sender<Ask>,
         model: Sender<assistant::Ask>,
-        (chosen, chosen_file): (Chosen, PathBuf),
+        (chosen, chosen_file, meter): (Chosen, PathBuf, Arc<Meter>),
         token_file: PathBuf,
         prefs: &Prefs,
     ) {
@@ -214,6 +217,7 @@ impl Ui {
             model,
             chosen,
             chosen_file,
+            meter,
             draft: None,
             models: Vec::new(),
             efforts: Vec::new(),
@@ -311,6 +315,7 @@ impl Ui {
         app.on_model_save(|url, key, model, effort| {
             with(|ui| ui.save_model(&url, &key, &model, effort));
         });
+        app.on_model_limited(|t| with(|ui| ui.limit_model(&t)));
         app.on_model_drop(|| with(|ui| ui.drop_model()));
         app.on_load_more(|| {
             with(|ui| {
@@ -766,6 +771,7 @@ impl Ui {
                 };
                 (format!("{lead} {name}: {}", some.join(", ")), "")
             }
+            Advice::Failed(Trouble::Limit) => (Trouble::Limit.to_string(), "Cambiar el límite"),
             Advice::Failed(t) if t.needs_setup() => (t.to_string(), "Elegir modelo"),
             Advice::Failed(t) => (t.to_string(), "Reintentar"),
         };
@@ -773,7 +779,7 @@ impl Ui {
             a.set_advice(text.into());
             a.set_advice_action(action.into());
             a.set_advice_tip(match action {
-                "Elegir modelo" => SharedString::new(),
+                "Elegir modelo" | "Cambiar el límite" => SharedString::new(),
                 _ => format!("Envía solo esta frase a {to} (Intro)").into(),
             });
             a.set_advice_busy(matches!(self.advice, Advice::Asking));
@@ -795,10 +801,66 @@ impl Ui {
             a.set_model_key("".into());
             a.set_model_has_key(!saved.key.is_empty());
             a.set_model_active(self.chosen.active);
+            a.set_model_limit(spend::show(self.chosen.limit).into());
             a.set_model_open(true);
         });
+        self.show_spent();
         self.offer_efforts(&saved.model, saved.effort);
         self.model_status(false, Ok(String::new()));
+    }
+
+    fn show_spent(&self) {
+        let spent = spend::show(self.meter.spent());
+        let api = self.chosen.current();
+        let note = match api.map(Api::known_price) {
+            Some(Some(p)) if p == Price::default() => " Este modelo no cobra.",
+            Some(None) => " No se sabe lo que cobra este modelo: se cuenta como si fuera caro.",
+            _ => "",
+        };
+        self.app(|a| {
+            let text = format!("Este mes van {spent} $, contados por lo alto.{note}");
+            a.set_model_spent(text.into());
+        });
+    }
+
+    /// El límite vale según se escribe: no hace falta volver a probar el modelo.
+    fn limit_model(&mut self, text: &str) {
+        let Some(limit) = spend::read(text) else {
+            let e = "El límite es una cantidad en dólares, por ejemplo 0,50.";
+            return self.model_status(false, Err(e.into()));
+        };
+        self.chosen.limit = limit;
+        self.meter.set_limit(limit);
+        if matches!(self.advice, Advice::Failed(Trouble::Limit)) {
+            self.advice = Advice::None;
+            self.show_advice();
+        }
+        self.offer_guess();
+        let saved = self.chosen.save(&self.chosen_file);
+        self.model_status(
+            false,
+            match saved {
+                Ok(()) => Ok(String::new()),
+                Err(e) => Err(format!("No se ha podido guardar: {e}")),
+            },
+        );
+    }
+
+    /// Deja al catálogo preguntar al modelo por lo que no encuentra.
+    fn offer_guess(&self) {
+        let api = self.chosen.current().cloned();
+        let guess = api.map(|api| {
+            let meter = self.meter.clone();
+            let ask = move |w: &Wanted| match assistant::names(&api, &meter, w) {
+                Ok(names) => Some(names),
+                Err(e) => {
+                    eprintln!("TDownloader: el modelo no ha puesto nombre a un cómic: {e}");
+                    None
+                }
+            };
+            Arc::new(ask) as Guess
+        });
+        self.tell_catalog(Catalog::Guess(guess));
     }
 
     /// Los niveles que admite ese modelo, conservando el que estuviera puesto.
@@ -868,6 +930,8 @@ impl Ui {
             .get(effort as usize)
             .copied()
             .unwrap_or_default();
+        let same = self.models.iter().find(|m| m.id == api.model);
+        api.price = same.and_then(|m| m.price);
         let _ = self.model.send(assistant::Ask::Check(api.clone()));
         self.draft = Some(api);
         self.model_status(true, Ok("Comprobando con una pregunta de prueba…".into()));
@@ -878,6 +942,7 @@ impl Ui {
         self.advice = Advice::None;
         self.show_advice();
         self.show_hints();
+        self.offer_guess();
         self.chosen.save(&self.chosen_file)
     }
 
@@ -893,13 +958,17 @@ impl Ui {
         self.model_status(false, status);
     }
 
-    fn model_checked(&mut self, done: Result<f32, Trouble>) {
+    fn model_checked(&mut self, done: Result<(f32, Option<Price>), Trouble>) {
         // Se cambió de idea mientras se comprobaba.
-        let Some(api) = self.draft.take() else {
+        let Some(mut api) = self.draft.take() else {
             return;
         };
+        self.show_spent();
         let seconds = match done {
-            Ok(s) => s,
+            Ok((s, price)) => {
+                api.price = price;
+                s
+            }
             Err(t) => return self.model_status(false, Err(t.to_string())),
         };
         let has_key = !api.key.is_empty();
@@ -910,6 +979,7 @@ impl Ui {
             a.set_model_has_key(has_key);
             a.set_model_active(true);
         });
+        self.show_spent();
         let seconds = format!("{seconds:.1}").replace('.', ",");
         self.model_status(
             false,
@@ -1242,6 +1312,7 @@ impl Ui {
         let token = account::load(&self.token_file);
         self.app(|a| a.set_account_active(token.is_some()));
         self.tell_catalog(Catalog::Token(token));
+        self.offer_guess();
         self.tell_catalog(Catalog::Enable(self.cards_on));
     }
 
