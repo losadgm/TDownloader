@@ -1,8 +1,10 @@
 //! Aplicación de escritorio. La ventana se abre primero; la base de datos, la
 //! sesión y la búsqueda arrancan en otros hilos y van avisando.
 
+mod assistant;
 mod finder;
 mod format;
+mod hints;
 mod prefs;
 mod theme;
 mod ui;
@@ -16,6 +18,8 @@ use tdl_telegram::engine::index_path;
 use tdl_telegram::sim::SimOptions;
 use tdl_telegram::{Engine, Sim};
 
+use assistant::Assistant;
+pub use assistant::Hermes;
 use prefs::Prefs;
 pub use ui::*;
 
@@ -27,6 +31,8 @@ pub struct Options {
     pub data: PathBuf,
     /// Carpeta de descargas mientras no se elija otra.
     pub downloads: PathBuf,
+    /// Por donde se llega al modelo de lenguaje.
+    pub hermes: Hermes,
 }
 
 impl Options {
@@ -58,6 +64,7 @@ impl Options {
         };
         Ok(Self {
             downloads: data.join("descargas"),
+            hermes: Hermes::default(),
             data,
         })
     }
@@ -77,6 +84,7 @@ pub fn run(options: Options) -> Result<(), Failure> {
 pub struct Running {
     pub app: App,
     layout: PathBuf,
+    _assistant: Assistant,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -121,7 +129,16 @@ pub fn open(options: Options) -> Result<Running, Failure> {
 
     let finder = finder::start(|text, found| on_ui(move |ui| ui.found(&text, found)));
     let slot = Arc::new(std::sync::OnceLock::new());
-    Ui::install(&app, slot.clone(), finder.clone(), &prefs);
+    let assistant = Assistant::start(options.hermes, |text, ideas| {
+        on_ui(move |ui| ui.advised(&text, ideas))
+    });
+    Ui::install(
+        &app,
+        slot.clone(),
+        finder.clone(),
+        assistant.questions(),
+        &prefs,
+    );
     app.show()?;
     slint::Timer::single_shot(std::time::Duration::ZERO, || {
         ui::with(|ui| ui.check_scale())
@@ -145,6 +162,7 @@ pub fn open(options: Options) -> Result<Running, Failure> {
     Ok(Running {
         app,
         layout,
+        _assistant: assistant,
         _runtime: runtime,
     })
 }

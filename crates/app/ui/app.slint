@@ -1,6 +1,6 @@
-import { Palette, AboutSlint } from "std-widgets.slint";
+import { Palette } from "std-widgets.slint";
 import { Theme, Icons } from "theme.slint";
-import { Button, ButtonKind, Entry, Icon, Separator, Popover, PanelGrip, ScrollKeys, ScrollArea, ScrollZone } from "widgets.slint";
+import { Button, ButtonKind, Entry, Icon, Switch, Separator, Popover, PanelGrip, ScrollKeys, ScrollArea, ScrollZone } from "widgets.slint";
 import { Login, Stage } from "login.slint";
 import { SearchView, Row, Fetch } from "search.slint";
 import { DownloadsPanel, Download, Phase } from "panel.slint";
@@ -101,6 +101,33 @@ component StepperRow inherits Rectangle {
     }
 }
 
+component SwitchRow inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    callback toggled(bool);
+    height: max(40px, label.preferred-height + 14px);
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 8px;
+        label := Text {
+            text: root.text;
+            color: Theme.window-fg;
+            font-size: Theme.font-size;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        VerticalLayout {
+            alignment: center;
+            Switch {
+                label: root.text;
+                checked: root.checked;
+                toggled(on) => { root.toggled(on); }
+            }
+        }
+    }
+}
+
 export component App inherits Window {
     title: "TDownloader";
     icon: @image-url("tdownloader.svg");
@@ -132,6 +159,15 @@ export component App inherits Window {
     in property <string> empty-title;
     in property <string> empty-detail;
     callback search(string);
+    callback enter();
+    callback load-more();
+    in-out property <int> epoch;
+    in property <string> advice;
+    in property <string> advice-action;
+    in property <bool> advice-busy;
+    callback ask-model();
+    in property <string> hint;
+    callback close-hint();
     callback get(Row);
     callback toggle(int);
     callback show-all();
@@ -165,6 +201,11 @@ export component App inherits Window {
     callback set-chats-all(bool);
     callback filter-chats(string);
     callback select-chat(string, bool);
+    in property <string> all-action;
+    in property <bool> can-all;
+    callback select-all-chats();
+    in property <string> chats-hint;
+    callback close-chats-hint();
 
     // Menú
     in property <int> parallel: 3;
@@ -172,6 +213,8 @@ export component App inherits Window {
     in property <string> account;
     in property <string> version;
     callback set-parallel(int);
+    in property <bool> hints-on: true;
+    callback set-hints(bool);
     callback sign-out();
     property <bool> about-open;
 
@@ -324,6 +367,7 @@ export component App inherits Window {
                         accepted(t) => {
                             root.view = View.search;
                             root.search(t);
+                            root.enter();
                             keys.focus();
                         }
                         edited(t) => {
@@ -436,6 +480,11 @@ export component App inherits Window {
                                 step(d) => { root.set-parallel(clamp(root.parallel + d, 1, root.max-parallel)); }
                                 reset => { root.set-parallel(3); }
                             }
+                            SwitchRow {
+                                text: "Pistas";
+                                checked: root.hints-on;
+                                toggled(on) => { root.set-hints(on); }
+                            }
                             Separator { }
                             MenuRow {
                                 text: "Acerca de TDownloader";
@@ -501,6 +550,14 @@ export component App inherits Window {
                             toggle(i) => { root.toggle(i); }
                             show-all => { root.show-all(); }
                             pick-none => { root.pick-none(); }
+                            epoch: root.epoch;
+                            advice: root.advice;
+                            advice-action: root.advice-action;
+                            advice-busy: root.advice-busy;
+                            hint: root.hint;
+                            ask-model => { root.ask-model(); }
+                            close-hint => { root.close-hint(); }
+                            load-more => { root.load-more(); }
                         }
                         if root.view == View.chats: ChatsView {
                             width: 100%;
@@ -513,6 +570,11 @@ export component App inherits Window {
                             filter(t) => { root.filter-chats(t); }
                             select(k, b) => { root.select-chat(k, b); }
                             done => { root.view = View.search; }
+                            all-action: root.all-action;
+                            can-all: root.can-all;
+                            hint: root.chats-hint;
+                            select-all => { root.select-all-chats(); }
+                            close-hint => { root.close-chats-hint(); }
                         }
                     }
                     // Tirador de la barra lateral: estrecharla del todo la pliega.
@@ -655,16 +717,20 @@ export component App inherits Window {
                     horizontal-alignment: center;
                 }
                 Text {
-                    text: "Buscador y descargador ligero para tus chats de Telegram.\nCliente no oficial: no pertenece a Telegram.\nProyecto personal sin ánimo de lucro.";
+                    text: "Buscador y descargador ligero para tus chats de Telegram.\nProyecto personal sin ánimo de lucro.";
                     color: Theme.dim-fg;
                     font-size: Theme.small-size;
                     horizontal-alignment: center;
                     wrap: word-wrap;
                 }
                 Separator { }
-                HorizontalLayout {
-                    alignment: center;
-                    AboutSlint { }
+                Text {
+                    text: "Cliente no oficial de Telegram\nPreguntas: Solar Mini 4.5, por Hermes"
+                        + "\nInterfaz: Slint" + (root.follow-system ? "" : " · Tema GTK del sistema");
+                    color: Theme.dim-fg;
+                    font-size: Theme.caption-size;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
                 }
                 HorizontalLayout {
                     alignment: center;

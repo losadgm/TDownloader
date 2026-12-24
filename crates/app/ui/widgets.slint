@@ -459,6 +459,45 @@ export component Separator inherits Rectangle {
 }
 
 // Página de estado (estilo AdwStatusPage).
+// Consejo de una línea, que se puede cerrar.
+export component HintBar inherits Rectangle {
+    in property <string> text;
+    callback closed();
+    border-radius: Theme.radius-large;
+    background: Theme.flat-hover;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+    HorizontalLayout {
+        padding: 4px;
+        padding-left: 14px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            Icon { source: Icons.info; color: Theme.accent; }
+        }
+        Text {
+            text: root.text;
+            color: Theme.dim-fg;
+            font-size: Theme.small-size;
+            vertical-alignment: center;
+            wrap: word-wrap;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+        VerticalLayout {
+            alignment: center;
+            Button {
+                kind: ButtonKind.flat;
+                circular: true;
+                show-icon: true;
+                icon: Icons.close;
+                tooltip: "Entendido";
+                clicked => { root.closed(); }
+            }
+        }
+    }
+}
+
 export component StatusPage {
     in property <image> icon;
     in property <string> title;

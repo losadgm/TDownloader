@@ -15,6 +15,13 @@ En la demostración vale cualquier teléfono, el código es `12345` y la contras
 `demo`. Los datos quedan en la carpeta de datos del usuario, bajo
 `tdownloader/demostracion`; con `--datos CARPETA` se usa otra.
 
+## Preguntar por el argumento
+
+Si lo escrito no encaja claramente con nada, Intro se lo pregunta a Solar Mini 4.5
+(gratuito) a través de [Hermes](https://hermes-agent.nousresearch.com). Hace falta
+tenerlo instalado y haber iniciado sesión una vez con `hermes auth add nous`. Solo
+se envía la frase escrita.
+
 ## Partes
 
 - `crates/core`: interpreta nombres de archivo, mantiene el índice y busca. Sin red.
@@ -31,6 +38,8 @@ cargo run --release -p tdl-core --example probar -- nombres.txt
 cargo run --release -p tdl-core --example probar -- nombres.txt "batman 5"
 # Rendimiento con 500.000 archivos (cerca de 1 min)
 cargo run --release -p tdl-core --example bench -- 500000
+# Cuánto acierta la búsqueda por argumento, sin modelo
+cargo test -p tdl-core --test synopsis -- --nocapture
 # Recorrido automático de la aplicación con capturas
 xvfb-run cargo run --profile medir -p tdownloader --example capturas -- CARPETA
 ```

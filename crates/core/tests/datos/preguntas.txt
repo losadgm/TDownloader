@@ -1,0 +1,49 @@
+# Mismas palabras que la sinopsis
+literal|kal-el unión soviética|Superman - Hijo Rojo.cbr
+literal|detective gato asesinato actriz|Blacksad 01.cbr
+literal|nevada mortal buenos aires|El eternauta.pdf
+literal|cuaderno que mata|Death Note 01.cbz
+literal|llaves mágicas mansión|Locke & Key 01.cbr
+literal|vampiro irlandés|Predicador 01.cbr
+literal|anciano con alzhéimer en una residencia|Arrugas.pdf
+literal|motorista poderes psíquicos|Akira 01.cbz
+literal|insectos gigantes selva tóxica|Nausicaa 01.cbz
+literal|judío polaco superviviente de auschwitz|Maus.cbr
+literal|plaga cromosoma y|Y el ultimo hombre 01.cbr
+literal|jack el destripador|From Hell.cbr
+# Las mismas palabras en otra forma: plural, género, tiempo verbal
+formas|gatos detectives que investigan crímenes y asesinatos|Blacksad 01.cbr
+formas|robot investigando la destrucción de otros robots|Pluto 01.cbz
+formas|soldados enemigos que se enamoraron y huyeron|Saga 01.cbr
+formas|la niña que creció en la revolución de Irán|Persepolis.pdf
+formas|policías que despiertan de un coma con zombi|Los muertos vivientes 01.cbr
+formas|una ley para registrar superhéroe|Civil War.cbr
+formas|neurocirujanos que salvaron a un asesino|Monster 01.cbz
+formas|mercenarios que cazan un demonio|Berserk 01.cbz
+formas|un vecino con enfermedades contagiosas en aldeas de duendes|Los pitufos negros.pdf
+formas|prima perdida en valles con un dragón|Bone 01.cbr
+formas|los sueños del reportero con accidentes de aviones|Tintin en el Tibet.pdf
+formas|sectas que cumplen una profecía|20th Century Boys 01.cbz
+# Como lo contaría alguien que lo leyó hace años
+propias|uno en el que Superman cae en la URSS|Superman - Hijo Rojo.cbr
+propias|el del gato que es investigador privado|Blacksad 01.cbr
+propias|el de los nazis que son gatos y los judíos ratones|Maus.cbr
+propias|uno de un cura que busca a Dios|Predicador 01.cbr
+propias|una libreta que si escribes un nombre la persona muere|Death Note 01.cbz
+propias|se mueren todos los hombres menos uno|Y el ultimo hombre 01.cbr
+propias|apocalipsis zombi con un sheriff|Los muertos vivientes 01.cbr
+propias|un señor mayor con problemas de memoria en un asilo|Arrugas.pdf
+propias|médico que persigue a un psicópata al que curó de pequeño|Monster 01.cbz
+propias|un adulto que vuelve a ser adolescente y revive su pasado|Barrio lejano.pdf
+propias|superhéroes malvados controlados por una empresa|The Boys 01.cbr
+propias|chaval sin poderes que se disfraza de héroe|Kick-Ass 01.cbr
+propias|familia que se cambia de casa y encuentra llaves con magia|Locke & Key 01.cbr
+propias|samurái que quiere ser el mejor espadachín|Vagabond 01.cbz
+propias|infancia en un orfanato en la época de Franco|Paracuellos.pdf
+propias|la nieve mata a la gente en Argentina|El eternauta.pdf
+propias|chica iraní que cuenta su infancia|Persepolis.pdf
+propias|enmascarado que pone bombas contra la dictadura en Londres|V de Vendetta.cbr
+propias|Batman viejo que vuelve a la acción|Batman - El regreso del Caballero Oscuro.cbr
+propias|personajes de cuentos viviendo en nuestro mundo|Fabulas 01.cbr
+propias|pareja de razas enemigas que tiene un bebé en el espacio|Saga 01.cbr
+propias|jóvenes que montan una banda de música|Solanin.pdf

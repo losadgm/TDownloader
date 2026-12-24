@@ -280,40 +280,51 @@ impl<T: Telegram> Engine<T> {
 
     /// Añade un chat al corpus o lo quita con todo lo indexado.
     pub fn select_chat(&self, id: i64, on: bool) {
+        self.select_chats(vec![id], on);
+    }
+
+    /// Lo mismo con varios de una vez.
+    pub fn select_chats(&self, ids: Vec<i64>, on: bool) {
         let e = self.clone();
         // Quitar un chat grande tarda; fuera del hilo de la interfaz.
         self.rt.spawn_blocking(move || {
-            let info = {
-                let mut chats = lock(&e.inner.chats);
-                let Some(r) = chats.iter_mut().find(|r| r.info.id == id) else {
-                    return;
-                };
-                r.selected = on;
-                r.info.clone()
-            };
-            let result = (|| -> tdl_core::Result<()> {
-                let mut store = lock(&e.inner.store);
-                let state = lock(&e.inner.state);
-                if on {
-                    store.add_chat(id, &info.title)?;
-                    state.select(&info)?;
-                } else {
-                    state.unselect(id)?;
-                    drop(state);
-                    lock(&e.inner.sync.live).remove(&id);
-                    store.remove_chat(id)?;
-                }
-                Ok(())
-            })();
-            if let Err(err) = result {
-                e.emit(Event::Error(format!(
-                    "No se pudo cambiar el chat «{}»: {err}",
-                    info.title
-                )));
+            for id in ids {
+                e.select_one(id, on);
             }
             e.inner.wake.notify_one();
             e.emit(Event::Changed);
         });
+    }
+
+    fn select_one(&self, id: i64, on: bool) {
+        let info = {
+            let mut chats = lock(&self.inner.chats);
+            let Some(r) = chats.iter_mut().find(|r| r.info.id == id) else {
+                return;
+            };
+            r.selected = on;
+            r.info.clone()
+        };
+        let result = (|| -> tdl_core::Result<()> {
+            let mut store = lock(&self.inner.store);
+            let state = lock(&self.inner.state);
+            if on {
+                store.add_chat(id, &info.title)?;
+                state.select(&info)?;
+            } else {
+                state.unselect(id)?;
+                drop(state);
+                lock(&self.inner.sync.live).remove(&id);
+                store.remove_chat(id)?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = result {
+            self.emit(Event::Error(format!(
+                "No se pudo cambiar el chat «{}»: {err}",
+                info.title
+            )));
+        }
     }
 
     pub fn settings(&self) -> Settings {

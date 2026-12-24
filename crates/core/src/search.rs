@@ -5,14 +5,19 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::Path;
 
-use rusqlite::{Connection, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
 use crate::parser::{self, ParsedName, Range};
-use crate::store::{chat_token, context, items_near, open_connection, set_key};
-use crate::text::{fold, index_tokens, is_stopword, key, key_of, words};
+use crate::store::{chat_token, context, items_near, open_connection, set_key, text_tokens};
+use crate::text::{fold, index_tokens, is_stopword, is_vague, key, key_of, stem, words};
 use crate::vocab::Vocab;
 use crate::{Result, links};
 
+/// Con tantas palabras se está contando el argumento: lo que no está en el índice
+/// no es una errata.
+const DESCRIPTION: usize = 5;
+/// Letras del fragmento de sinopsis que se enseña.
+const SNIPPET: usize = 150;
 /// Candidatos que se puntúan por consulta.
 const CANDIDATES: usize = 400;
 /// Mensajes cuyo texto encaja que se tienen en cuenta.
@@ -70,6 +75,32 @@ pub struct ResultGroup {
     pub tier: Tier,
     pub score: f32,
     pub sources: Vec<Source>,
+    /// Si salió por el texto que lo acompaña, la parte que encaja.
+    pub snippet: Option<String>,
+}
+
+/// Lo que un modelo de lenguaje cree que se está describiendo.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Ideas {
+    /// Títulos posibles, del más al menos probable.
+    pub titles: Vec<String>,
+    /// Palabras que tendría su sinopsis.
+    pub words: Vec<String>,
+}
+
+/// Por dónde va el catálogo: lo siguiente es lo posterior a este título y número.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cursor {
+    title_key: String,
+    num: Option<u32>,
+}
+
+/// Un tramo del catálogo, por orden alfabético y de lectura.
+#[derive(Debug, Clone, Default)]
+pub struct Page {
+    pub results: Vec<ResultGroup>,
+    /// Desde dónde seguir; `None` si no hay más.
+    pub next: Option<Cursor>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -96,6 +127,8 @@ struct Term {
     /// Se puede partir en dos palabras del índice: «spiderman» → «spider man».
     split: Option<(String, String)>,
     weight: f32,
+    /// Raíces con las que se busca en los textos.
+    stems: Vec<String>,
 }
 
 struct Query {
@@ -123,6 +156,7 @@ struct Scored {
     info: ParsedName,
     tier: Tier,
     score: f32,
+    snippet: Option<String>,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -185,16 +219,11 @@ impl Searcher {
         if !found.values().any(|s| s.tier <= Tier::AllWords) {
             // Ningún nombre encaja: se mira el texto que acompaña a los archivos.
             // Va antes que los nombres a medias, para que su contexto cuente.
-            let relaxed = relaxed_expr(&q);
-            if !self.by_context(&q, &words, filter, &mut found)?
-                && let Some(expr) = &relaxed
-            {
-                self.by_context(&q, expr, filter, &mut found)?;
-            }
-            if let Some(expr) = &relaxed {
+            self.by_context(&q, filter, &mut found)?;
+            if let Some(expr) = relaxed(q.terms.iter().map(|t| (term_expr(t), t.weight))) {
                 collect(
                     &q,
-                    self.by_name(&q, expr, filter)?,
+                    self.by_name(&q, &expr, filter)?,
                     Nearby::default(),
                     &mut found,
                 );
@@ -203,6 +232,10 @@ impl Searcher {
 
         let mut results = self.group(found.into_values().collect())?;
         results.sort_by(compare);
+        if q.info.number().is_none() {
+            let start = results.partition_point(|r| r.tier != Tier::Approx);
+            lead_with_each_series(&mut results[start..]);
+        }
         let confident = is_confident(&q, &results);
         results.truncate(limit);
         Ok(Outcome {
@@ -210,6 +243,134 @@ impl Searcher {
             confident,
             corrected: q.corrected,
         })
+    }
+
+    /// Como [`Searcher::search`], con las ideas de un modelo por delante. Solo
+    /// salen archivos que existen: un título inventado no encuentra nada.
+    pub fn search_with(&self, text: &str, ideas: &Ideas, filter: &Filter) -> Result<Outcome> {
+        let mut sure = Vec::new();
+        for title in &ideas.titles {
+            let found = self.search(title, filter)?;
+            if found.corrected.is_none() {
+                let strict = |g: &ResultGroup| g.tier != Tier::Approx;
+                sure.extend(found.results.into_iter().filter(strict));
+            }
+        }
+        let mut maybe = self.search(text, filter)?.results;
+        if !ideas.words.is_empty() {
+            let by_words = self.search(&ideas.words.join(" "), filter)?.results;
+            // Alternando: ninguna de las dos listas es claramente mejor.
+            let mut a = maybe.into_iter();
+            let mut b = by_words.into_iter();
+            maybe = Vec::new();
+            loop {
+                let pair = [a.next(), b.next()];
+                if pair.iter().all(Option::is_none) {
+                    break;
+                }
+                maybe.extend(pair.into_iter().flatten());
+            }
+        }
+        lead_with_each_series(&mut sure);
+        lead_with_each_series(&mut maybe);
+        let mut seen = std::collections::HashSet::new();
+        let mut results: Vec<ResultGroup> = sure.into_iter().chain(maybe).collect();
+        results.retain(|g| {
+            let number = g.info.number().map(|n| (n.start, n.end));
+            seen.insert((g.info.title_key(), number, g.info.subtitle.clone()))
+        });
+        results.truncate(if filter.limit == 0 { 50 } else { filter.limit });
+        Ok(Outcome {
+            results,
+            ..Outcome::default()
+        })
+    }
+
+    /// Todo lo que hay en los chats elegidos, un tramo de unos `rows` archivos
+    /// cada vez.
+    pub fn browse(&self, filter: &Filter, after: Option<&Cursor>, rows: usize) -> Result<Page> {
+        let chats = chat_condition(filter);
+        let after = after.map(|c| {
+            let num = c.num.map_or(-1, i64::from);
+            (c.title_key.as_str(), num)
+        });
+        // Un mismo cómic puede estar en varios chats: el tramo nunca lo parte.
+        let (from, args): (_, Vec<rusqlite::types::Value>) = match after {
+            None => ("1", vec![]),
+            Some((k, n)) => (
+                "title_key >= ?1 AND (title_key > ?1 OR ifnull(num, -1) > ?2)",
+                vec![k.to_owned().into(), n.into()],
+            ),
+        };
+        let mut found = self.catalogue(
+            &format!("{from}{chats} ORDER BY title_key, num LIMIT {}", rows + 1),
+            args,
+        )?;
+        let mut next = None;
+        if found.len() > rows {
+            let (cut, _) = found.pop().expect("hay más de `rows`");
+            let whole = found.partition_point(|(c, _)| *c != cut);
+            if whole > 0 {
+                found.truncate(whole);
+                next = found.last().map(|(c, _)| c.clone());
+            } else {
+                found = self.catalogue(
+                    &format!("title_key = ?1 AND ifnull(num, -1) = ?2{chats}"),
+                    vec![
+                        cut.title_key.clone().into(),
+                        cut.num.map_or(-1, i64::from).into(),
+                    ],
+                )?;
+                next = Some(cut);
+            }
+        }
+        let scored = found
+            .into_iter()
+            .map(|(_, row)| Scored {
+                info: parser::parse(&row.name),
+                row,
+                tier: Tier::Series,
+                score: 0.0,
+                snippet: None,
+            })
+            .collect();
+        let mut results = self.group(scored)?;
+        results.sort_by_cached_key(|g| {
+            let number = g.info.number().map(|r| (r.start, r.end));
+            (g.info.title_key(), number, g.info.title.clone())
+        });
+        Ok(Page { results, next })
+    }
+
+    fn catalogue(
+        &self,
+        condition: &str,
+        args: Vec<rusqlite::types::Value>,
+    ) -> Result<Vec<(Cursor, Row)>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT id, chat_id, msg_id, date, name, url, size, title_key, num FROM items
+             WHERE {condition}"
+        ))?;
+        let rows = stmt.query_map(params_from_iter(args), |r| {
+            let cursor = Cursor {
+                title_key: r.get(7)?,
+                num: r.get(8)?,
+            };
+            Ok((cursor, read_row(r)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Archivos y enlaces que hay en los chats elegidos.
+    pub fn count(&self, filter: &Filter) -> Result<u64> {
+        let sql = format!(
+            "SELECT count(*) FROM items WHERE 1{}",
+            chat_condition(filter)
+        );
+        Ok(self
+            .conn
+            .prepare_cached(&sql)?
+            .query_row([], |r| r.get(0))?)
     }
 
     fn parse_query(&self, text: &str) -> Result<Option<Query>> {
@@ -270,6 +431,7 @@ impl Searcher {
         if raw.is_empty() {
             return Ok(None);
         }
+        let described = raw.iter().filter(|w| !is_vague(w)).count() >= DESCRIPTION;
         let only_stop = raw.iter().all(|w| is_stopword(w));
         let ends_open = !text.ends_with(char::is_whitespace) && info.number().is_none();
         let mut corrected_words = raw.clone();
@@ -287,7 +449,13 @@ impl Searcher {
                 && self.vocab.has_prefix(w);
             let split = self.split_word(w);
             let mut similar = Vec::new();
-            if count == 0 && !prefix && split.is_none() && !self.in_texts(w)? {
+            let mut stems = vec![stem(w)];
+            if count == 0
+                && !prefix
+                && split.is_none()
+                && !described
+                && self.text_count(&stems[0])? == 0
+            {
                 similar = self.vocab.similar(w);
                 if let Some(best) = similar.first() {
                     corrected_words[i] = best.clone();
@@ -295,6 +463,13 @@ impl Searcher {
                 }
             }
             let weight = (1.0 + 1e6 / (1.0 + count as f32)).ln();
+            stems.extend(similar.iter().map(|s| stem(s)));
+            if last && ends_open {
+                // Una palabra a medio escribir aún no ha llegado a su raíz, o ya
+                // se ha pasado de ella: «investigad» → «investig».
+                stems.extend((5..w.len()).filter_map(|n| w.get(..n)).map(str::to_owned));
+            }
+            stems.dedup();
             positions.push(i);
             terms.push(Term {
                 text: w.clone(),
@@ -303,6 +478,7 @@ impl Searcher {
                 known: count > 0,
                 split,
                 weight,
+                stems,
             });
         }
         let joins = (1..terms.len())
@@ -352,10 +528,7 @@ impl Searcher {
             sql.push_str(" AND num BETWEEN ?2 AND ?3");
             args.extend([i64::from(n.start).into(), i64::from(n.end).into()]);
         }
-        if !filter.chats.is_empty() {
-            let ids: Vec<String> = filter.chats.iter().map(i64::to_string).collect();
-            sql.push_str(&format!(" AND chat_id IN ({})", ids.join(",")));
-        }
+        sql.push_str(&chat_condition(filter));
         sql.push_str(&format!(" ORDER BY num LIMIT {CANDIDATES}"));
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(params_from_iter(args), read_row)?;
@@ -381,51 +554,82 @@ impl Searcher {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Archivos cuyo texto cercano encaja. Devuelve `false` si no hay ninguno.
+    /// Archivos cuyo texto cercano encaja: con todas las palabras de la consulta
+    /// o, si ninguno las tiene, con las que más distinguen.
     fn by_context(
         &self,
         q: &Query,
-        expr: &str,
         filter: &Filter,
         found: &mut HashMap<i64, Scored>,
-    ) -> Result<bool> {
-        let hits: Vec<(i64, String)> = self
+    ) -> Result<()> {
+        // Aquí pesa lo rara que es cada palabra en los textos, no en los nombres.
+        let mut weights = Vec::new();
+        for t in &q.terms {
+            let mut count = 0;
+            for s in &t.stems {
+                count += self.text_count(s)?;
+            }
+            weights.push(if is_vague(&t.text) || (count == 0 && !t.prefix) {
+                0.0
+            } else {
+                (1.0 + 1e6 / (1.0 + count as f32)).ln()
+            });
+        }
+        let useful = || q.terms.iter().zip(&weights).filter(|(_, w)| **w > 0.0);
+        let strict: Vec<String> = useful().map(|(t, _)| stem_expr(t)).collect();
+        if strict.is_empty() {
+            return Ok(());
+        }
+        let mut hits = self.texts(&strict.join(" AND "), filter)?;
+        if hits.is_empty()
+            && let Some(expr) = relaxed(useful().map(|(t, w)| (stem_expr(t), *w)))
+        {
+            hits = self.texts(&expr, filter)?;
+        }
+        // Lo que no está en ningún texto también cuenta: era parte de lo pedido.
+        for (t, w) in q.terms.iter().zip(&mut weights) {
+            if *w == 0.0 && !is_vague(&t.text) {
+                *w = 6.0;
+            }
+        }
+        let mut load = self.conn.prepare_cached(
+            "SELECT id, chat_id, msg_id, date, name, url, size FROM items WHERE id = ?1",
+        )?;
+        for (message, text) in hits {
+            let words = text_tokens(&text);
+            let snippet = snippet(q, &text);
+            for (id, own) in items_near(&self.conn, message)? {
+                let near = Nearby {
+                    words: &words,
+                    weight: if own { 0.6 } else { 0.3 },
+                    term_weights: &weights,
+                    snippet: own.then_some(snippet.as_str()),
+                };
+                collect(q, vec![load.query_row([id], read_row)?], near, found);
+            }
+        }
+        Ok(())
+    }
+
+    fn texts(&self, expr: &str, filter: &Filter) -> Result<Vec<(i64, String)>> {
+        Ok(self
             .conn
             .prepare_cached(
                 "SELECT m.id, m.text FROM (SELECT rowid FROM texts WHERE texts MATCH ?1 ORDER BY rank LIMIT ?2) f
                  JOIN messages m ON m.id = f.rowid",
             )?
             .query_map((in_chats(expr, filter), MESSAGES as i64), |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        let mut load = self.conn.prepare_cached(
-            "SELECT id, chat_id, msg_id, date, name, url, size FROM items WHERE id = ?1",
-        )?;
-        let mut any = false;
-        for (message, text) in hits {
-            let words = index_tokens(&text);
-            for (id, own) in items_near(&self.conn, message)? {
-                let weight = if own { 0.6 } else { 0.3 };
-                let row = load.query_row([id], read_row)?;
-                collect(
-                    q,
-                    vec![row],
-                    Nearby {
-                        words: &words,
-                        weight,
-                    },
-                    found,
-                );
-                any = true;
-            }
-        }
-        Ok(any)
+            .collect::<rusqlite::Result<_>>()?)
     }
 
-    fn in_texts(&self, w: &str) -> Result<bool> {
+    /// En cuántos textos aparece una raíz.
+    fn text_count(&self, stem: &str) -> Result<u32> {
         Ok(self
             .conn
-            .prepare_cached("SELECT 1 FROM texts WHERE texts MATCH ?1 LIMIT 1")?
-            .exists([format!("text : \"{w}\"")])?)
+            .prepare_cached("SELECT doc FROM text_vocab WHERE term = ?1")?
+            .query_row([stem], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0))
     }
 
     /// Junta copias del mismo cómic y las partes de un mismo archivo.
@@ -451,7 +655,11 @@ impl Searcher {
                 _ => single(&s),
             };
             match at.get(&id) {
-                Some(&i) => groups[i].1.sources.push(source),
+                Some(&i) => {
+                    let g = &mut groups[i].1;
+                    g.sources.push(source);
+                    g.snippet = g.snippet.take().or(s.snippet);
+                }
                 None => {
                     at.insert(id.clone(), groups.len());
                     let g = ResultGroup {
@@ -459,6 +667,7 @@ impl Searcher {
                         tier: s.tier,
                         score: s.score,
                         sources: vec![source],
+                        snippet: s.snippet,
                     };
                     groups.push((id, g));
                 }
@@ -578,13 +787,26 @@ fn strict_expr(q: &Query) -> String {
     and.join(" AND ")
 }
 
+/// La palabra, por su raíz, dentro de un texto.
+fn stem_expr(t: &Term) -> String {
+    let mut any: Vec<String> = t.stems.iter().map(|s| format!("\"{s}\"")).collect();
+    if t.prefix {
+        any.push(format!("\"{}\"*", t.stems[0]));
+    }
+    if let Some((a, b)) = &t.split {
+        any.push(format!("\"{} {}\"", stem(a), stem(b)));
+    }
+    format!("({})", any.join(" OR "))
+}
+
 /// Expresión para cuando nada encaja del todo: basta con parte de las palabras.
-fn relaxed_expr(q: &Query) -> Option<String> {
-    let mut terms: Vec<&Term> = q.terms.iter().collect();
+/// Recibe la expresión de cada una y cuánto distingue.
+fn relaxed(terms: impl Iterator<Item = (String, f32)>) -> Option<String> {
+    let mut terms: Vec<(String, f32)> = terms.collect();
     // Las más raras son las que identifican; las comunes cuestan y no aportan.
-    terms.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+    terms.sort_by(|a, b| b.1.total_cmp(&a.1));
     terms.truncate(6);
-    let exprs: Vec<String> = terms.iter().map(|t| term_expr(t)).collect();
+    let exprs: Vec<String> = terms.into_iter().map(|(e, _)| e).collect();
     match exprs.len() {
         0 => None,
         1 | 2 => Some(exprs.join(" OR ")),
@@ -598,6 +820,15 @@ fn relaxed_expr(q: &Query) -> Option<String> {
             Some(pairs.join(" OR "))
         }
     }
+}
+
+/// Condición SQL que limita a los chats elegidos.
+fn chat_condition(filter: &Filter) -> String {
+    if filter.chats.is_empty() {
+        return String::new();
+    }
+    let ids: Vec<String> = filter.chats.iter().map(i64::to_string).collect();
+    format!(" AND chat_id IN ({})", ids.join(","))
 }
 
 /// Limita la expresión a los chats elegidos, sin salir del índice.
@@ -618,8 +849,47 @@ fn in_chats(expr: &str, filter: &Filter) -> String {
 /// Texto que acompaña a un archivo y cuánto se fía uno de que hable de él.
 #[derive(Clone, Copy, Default)]
 struct Nearby<'a> {
+    /// Raíces del texto.
     words: &'a [String],
     weight: f32,
+    /// Cuánto distingue cada palabra de la consulta entre los textos.
+    term_weights: &'a [f32],
+    snippet: Option<&'a str>,
+}
+
+/// La línea del texto que más se parece a lo pedido, recortada.
+fn snippet(q: &Query, text: &str) -> String {
+    let hits = |s: &str| {
+        let words = text_tokens(s);
+        q.terms
+            .iter()
+            .filter(|t| !is_vague(&t.text) && near_match(t, &words) > 0.0)
+            .count()
+    };
+    let best = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        // A igualdad, `max_by_key` da la última: la sinopsis va tras el título.
+        .max_by_key(|l| hits(l))
+        .unwrap_or_default();
+    if best.chars().count() <= SNIPPET {
+        return best.to_owned();
+    }
+    let words: Vec<&str> = best.split_whitespace().collect();
+    // Desde un poco antes de la primera coincidencia.
+    let first = words.iter().position(|w| hits(w) > 0).unwrap_or(0);
+    let start = first.saturating_sub(4);
+    let mut out = String::from(if start > 0 { "… " } else { "" });
+    for w in &words[start..] {
+        if out.chars().count() + w.chars().count() > SNIPPET {
+            out.push('…');
+            break;
+        }
+        out.push_str(w);
+        out.push(' ');
+    }
+    out.trim_end().to_owned()
 }
 
 /// Puntúa los candidatos nuevos y mejora los ya vistos si su contexto ayuda.
@@ -638,6 +908,7 @@ fn collect(q: &Query, rows: Vec<Row>, near: Nearby, found: &mut HashMap<i64, Sco
                     info,
                     tier,
                     score,
+                    snippet: near.snippet.map(str::to_owned),
                 },
             );
         }
@@ -681,6 +952,17 @@ fn term_match(t: &Term, name: &[String]) -> f32 {
     }
 }
 
+/// Lo mismo con un texto, del que se tienen las raíces.
+fn near_match(t: &Term, stems: &[String]) -> f32 {
+    if t.stems.iter().any(|s| stems.contains(s)) {
+        1.0
+    } else if t.prefix && stems.iter().any(|n| n.starts_with(&t.stems[0])) {
+        0.9
+    } else {
+        0.0
+    }
+}
+
 fn score(q: &Query, row: &Row, info: &ParsedName, near: Nearby) -> (Tier, f32) {
     let name = index_tokens(&row.name);
     let number = match_number(&q.info, info, &name);
@@ -696,17 +978,18 @@ fn score(q: &Query, row: &Row, info: &ParsedName, near: Nearby) -> (Tier, f32) {
     // Lo que solo dice el texto cercano cuenta menos que lo que dice el nombre.
     if !near.words.is_empty() {
         for (t, h) in q.terms.iter().zip(&mut hits) {
-            *h = h.max(near.weight * term_match(t, near.words));
+            *h = h.max(near.weight * near_match(t, near.words));
         }
     }
-    let total: f32 = q.terms.iter().map(|t| t.weight).sum();
-    let coverage = q
-        .terms
-        .iter()
-        .zip(&hits)
-        .map(|(t, h)| t.weight * h)
-        .sum::<f32>()
-        / total.max(1e-6);
+    let weight = |i: usize| {
+        near.term_weights
+            .get(i)
+            .copied()
+            .unwrap_or(q.terms[i].weight)
+    };
+    let total: f32 = (0..hits.len()).map(weight).sum();
+    let covered: f32 = hits.iter().enumerate().map(|(i, h)| weight(i) * h).sum();
+    let coverage = covered / total.max(1e-6);
 
     let title = info.title_key();
     let full = format!("{title}{}", key(&info.subtitle));
@@ -786,6 +1069,18 @@ fn compare(a: &ResultGroup, b: &ResultGroup) -> Ordering {
         .then(number(a).cmp(&number(b)))
         .then(newest(b).cmp(&newest(a)))
         .then(a.info.title.cmp(&b.info.title))
+}
+
+/// Primero una entrega de cada serie: la sinopsis de una con cien números no
+/// debe tapar a las demás.
+fn lead_with_each_series(results: &mut [ResultGroup]) {
+    let mut seen = std::collections::HashSet::new();
+    let again: Vec<bool> = results
+        .iter()
+        .map(|r| !seen.insert(r.info.title_key()))
+        .collect();
+    let mut order = again.iter();
+    results.sort_by_cached_key(|_| *order.next().expect("una marca por resultado"));
 }
 
 fn is_confident(q: &Query, results: &[ResultGroup]) -> bool {

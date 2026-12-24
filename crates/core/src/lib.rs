@@ -9,7 +9,7 @@ pub mod text;
 mod vocab;
 
 pub use parser::{ParsedName, Range};
-pub use search::{Filter, Outcome, Part, ResultGroup, Searcher, Source, Tier};
+pub use search::{Cursor, Filter, Ideas, Outcome, Page, Part, ResultGroup, Searcher, Source, Tier};
 pub use store::{FileInfo, Link, Message, Store};
 
 #[derive(Debug)]

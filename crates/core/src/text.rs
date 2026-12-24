@@ -93,6 +93,64 @@ pub fn is_stopword(w: &str) -> bool {
     STOP.binary_search(&w).is_ok()
 }
 
+/// Palabras que en una descripción no dicen de qué trata: «uno en el que hay…».
+pub fn is_vague(w: &str) -> bool {
+    const VAGUE: &[&str] = &[
+        "algo", "algun", "alguien", "aquel", "ese", "esa", "esta", "este", "como", "cuando",
+        "cual", "donde", "era", "es", "fue", "ha", "han", "hay", "historia", "le", "les", "mas",
+        "me", "menos", "muy", "no", "nos", "o", "otra", "otras", "otro", "otros", "ser", "se",
+        "si", "sin", "sobre", "son", "su", "sus", "tiene", "tienen", "todas", "todo", "todos",
+        "trata", "u", "uno", "unos", "va", "ya",
+    ];
+    is_stopword(w) || VAGUE.contains(&w)
+}
+
+/// Raíz aproximada de una palabra ya normalizada, para que «investigan»,
+/// «investigando» e «investigador» cuenten como la misma al buscar en sinopsis.
+/// Es tosca a propósito: junta de más antes que de menos, y siempre se piden
+/// varias palabras.
+pub fn stem(w: &str) -> String {
+    const LONG: &[&str] = &[
+        "amientos", "imientos", "amiento", "imiento", "aciones", "iciones", "adores", "adoras",
+        "idores", "acion", "icion", "adora", "iendo", "ieron", "ador", "idor", "ando", "aron",
+        "aban", "ados", "adas", "idos", "idas", "ado", "ada", "ido", "ida", "aba", "ian", "ing",
+    ];
+    const SHORT: &[&str] = &[
+        "ia", "ar", "er", "ir", "an", "en", "es", "os", "as", "o", "a", "e", "s",
+    ];
+    if !w.bytes().all(|b| b.is_ascii_lowercase()) {
+        return w.to_owned();
+    }
+    let mut s = w;
+    // Hasta que no cambie: «crímenes» y «crimen» deben acabar en lo mismo.
+    loop {
+        let cut = |list: &[&str], min: usize| {
+            list.iter()
+                .filter_map(|x| s.strip_suffix(x))
+                .find(|rest| rest.len() >= min)
+        };
+        match cut(LONG, 4).or_else(|| cut(SHORT, 3)) {
+            Some(rest) => s = rest,
+            None => break,
+        }
+    }
+    // «despierta» y «despertar», «vuelve» y «volver».
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("ie").into_iter().chain(rest.find("ue")).min() {
+        let silent = rest[..i].ends_with(['g', 'q']);
+        out.push_str(&rest[..i]);
+        out.push_str(match (&rest[i..i + 2], silent) {
+            (pair, true) => pair,
+            ("ie", _) => "e",
+            _ => "o",
+        });
+        rest = &rest[i + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Clave compacta para comparar títulos: sin espacios, signos, artículo inicial
 /// ni conjunciones. «The X-Men» y «x men» dan la misma clave.
 pub fn key(s: &str) -> String {
@@ -133,6 +191,37 @@ mod tests {
         assert_eq!(index_tokens("Spider-Man"), ["spider", "man", "spiderman"]);
         assert_eq!(index_tokens("B.P.R.D. 01"), ["bprd", "1"]);
         assert_eq!(index_tokens("Red.Son.01-03"), ["red", "son", "1", "3"]);
+    }
+
+    #[test]
+    fn raices() {
+        for same in [
+            &[
+                "investiga",
+                "investigan",
+                "investigando",
+                "investigador",
+                "investigacion",
+            ][..],
+            &["crimen", "crimenes"],
+            &["asesinato", "asesinatos"],
+            &["despierta", "despiertan", "despertar"],
+            &["nino", "nina", "ninos"],
+            &["mujer", "mujeres"],
+            &["revolucion", "revoluciones"],
+            &["superheroe", "superheroes"],
+        ] {
+            let all: Vec<String> = same.iter().map(|w| stem(w)).collect();
+            assert!(all.iter().all(|s| *s == all[0]), "{same:?} → {all:?}");
+        }
+        for (a, b) in [
+            ("guerra", "gorra"),
+            ("gato", "gorila"),
+            ("espada", "espacio"),
+        ] {
+            assert_ne!(stem(a), stem(b));
+        }
+        assert_eq!(stem("x23"), "x23");
     }
 
     #[test]

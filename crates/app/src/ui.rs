@@ -10,16 +10,18 @@ use std::sync::{Arc, OnceLock};
 use slint::platform::WindowEvent;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 use tdl_core::parser::{is_comic_ext, split_extension};
-use tdl_core::text::fold;
-use tdl_core::{Filter, Outcome, ResultGroup, Source};
+use tdl_core::text::{fold, is_vague, words};
+use tdl_core::{Filter, Ideas, Outcome, ResultGroup, Source, Tier};
 use tdl_telegram::state::{MAX_PARALLEL, Settings};
 use tdl_telegram::{
     ChatKind, ChatRow, DownloadState, DownloadView, Engine, Event, Login, NewDownload, Sim,
     SyncStatus,
 };
 
-use crate::finder::Ask;
+use crate::assistant::{self, Trouble};
+use crate::finder::{Ask, Found, Request};
 use crate::format::{bytes, count, duration, tidy};
+use crate::hints::{Hint, Hints};
 use crate::prefs::{MIN_HEIGHT, MIN_WIDTH, Prefs};
 
 slint::include_modules!();
@@ -44,13 +46,31 @@ pub(crate) fn with(f: impl FnOnce(&mut Ui)) {
     });
 }
 
+/// En qué está la ayuda del modelo con lo que hay escrito.
+#[derive(Default)]
+enum Advice {
+    #[default]
+    None,
+    Asking,
+    Given(Ideas),
+    Failed(Trouble),
+}
+
 pub(crate) struct Ui {
     app: Weak<App>,
     engine: Slot,
     finder: Sender<Ask>,
+    model: Sender<String>,
 
     query: String,
     outcome: Outcome,
+    /// Archivos que hay en los chats elegidos, si lo que se ve es el catálogo.
+    catalogue: Option<u64>,
+    /// La próxima respuesta es a otra pregunta: se enseña desde el principio.
+    fresh: bool,
+    advice: Advice,
+    /// Se pulsó Intro: si no hay nada claro, se pregunta al modelo.
+    entered: bool,
     /// Se pidió ver más allá del resultado inequívoco.
     all: bool,
     expanded: HashSet<usize>,
@@ -64,6 +84,8 @@ pub(crate) struct Ui {
     chats_all: bool,
     chats_filter: String,
     chat_rows: Rc<VecModel<Chat>>,
+    /// Los que se acaban de elegir con «Seleccionar todos», por si fue sin querer.
+    added: Vec<i64>,
     picks: Rc<VecModel<Pick>>,
     /// Ya se decidió con qué vista empezar.
     settled: bool,
@@ -74,16 +96,33 @@ pub(crate) struct Ui {
     system_scale: f32,
     /// La última que se puso; si la ventana tiene otra, la cambió el escritorio.
     window_scale: f32,
+
+    hints: Hints,
+    /// La que se ve en el buscador.
+    hint: Option<Hint>,
+    /// Se cerró una a mano: hasta la próxima vez no sale otra.
+    hushed: bool,
 }
 
 impl Ui {
-    pub(crate) fn install(app: &App, engine: Slot, finder: Sender<Ask>, prefs: &Prefs) {
+    pub(crate) fn install(
+        app: &App,
+        engine: Slot,
+        finder: Sender<Ask>,
+        model: Sender<String>,
+        prefs: &Prefs,
+    ) {
         let ui = Ui {
             app: app.as_weak(),
             engine,
             finder,
+            model,
             query: String::new(),
             outcome: Outcome::default(),
+            catalogue: None,
+            fresh: true,
+            advice: Advice::None,
+            entered: false,
             all: false,
             expanded: HashSet::new(),
             picked: HashSet::new(),
@@ -94,12 +133,16 @@ impl Ui {
             chats_all: false,
             chats_filter: String::new(),
             chat_rows: Rc::default(),
+            added: Vec::new(),
             picks: Rc::default(),
             settled: false,
             indexed: 0,
             zoom: prefs.zoom,
             system_scale: 1.0,
             window_scale: 0.0,
+            hints: prefs.hints.clone(),
+            hint: None,
+            hushed: false,
         };
         app.set_rows(ModelRc::from(ui.rows.clone()));
         app.set_downloads(ModelRc::from(ui.download_rows.clone()));
@@ -107,13 +150,44 @@ impl Ui {
         app.set_picks(ModelRc::from(ui.picks.clone()));
         app.set_max_parallel(MAX_PARALLEL as i32);
         UI.set(Some(ui));
-        with(|ui| ui.show_results());
+        with(|ui| {
+            ui.show_results();
+            ui.ask();
+        });
 
         app.on_login_submit(|stage, text| with(|ui| ui.submit(stage, text.into())));
         app.on_search(|t| {
             with(|ui| {
-                ui.query = t.into();
+                if t != ui.query {
+                    ui.query = t.into();
+                    ui.advice = Advice::None;
+                }
+                ui.entered = false;
                 ui.ask();
+            });
+        });
+        app.on_enter(|| with(|ui| ui.entered = true));
+        app.on_ask_model(|| with(|ui| ui.ask_model()));
+        app.on_load_more(|| {
+            with(|ui| {
+                let _ = ui.finder.send(Ask::More);
+            });
+        });
+        app.on_close_hint(|| {
+            with(|ui| {
+                if let Some(h) = ui.hint {
+                    ui.hints.learn(h);
+                    ui.hushed = true;
+                    ui.show_hints();
+                }
+            });
+        });
+        app.on_close_chats_hint(|| with(|ui| ui.learn(Hint::Chats)));
+        app.on_set_hints(|on| {
+            with(|ui| {
+                ui.hints.turn(on);
+                ui.hushed = false;
+                ui.show_hints();
             });
         });
         app.on_get(|r| with(|ui| ui.get(&r)));
@@ -124,6 +198,7 @@ impl Ui {
                     ui.expanded.insert(i);
                 }
                 ui.show_results();
+                ui.learn(Hint::Copies);
             });
         });
         app.on_show_all(|| {
@@ -140,6 +215,7 @@ impl Ui {
                 }
                 ui.show_chats();
                 ui.ask();
+                ui.learn(Hint::Filter);
             });
         });
         app.on_pick_none(|| {
@@ -164,6 +240,7 @@ impl Ui {
             with(|ui| {
                 ui.chats_all = b;
                 ui.chats_filter.clear();
+                ui.added.clear();
                 ui.show_chats();
             });
         });
@@ -173,7 +250,15 @@ impl Ui {
                 ui.show_chats();
             });
         });
-        app.on_select_chat(|k, on| with(|ui| ui.select(&k, on)));
+        app.on_select_chat(|k, on| {
+            with(|ui| {
+                if let Ok(id) = k.parse() {
+                    ui.added.clear();
+                    ui.select(&[id], on);
+                }
+            });
+        });
+        app.on_select_all_chats(|| with(|ui| ui.select_all()));
 
         app.on_choose_folder(choose_folder);
         app.on_set_parallel(|n| {
@@ -296,29 +381,174 @@ impl Ui {
     // ---- Búsqueda.
 
     fn ask(&mut self) {
-        let filter = Filter {
-            chats: self.picked.iter().copied().collect(),
-            limit: 0,
-        };
-        let _ = self.finder.send(Ask::Query(self.query.clone(), filter));
+        self.fresh = true;
+        let _ = self.finder.send(Ask::Query(Request {
+            text: self.query.clone(),
+            filter: Filter {
+                chats: self.picked.iter().copied().collect(),
+                limit: 0,
+            },
+            ideas: match &self.advice {
+                Advice::Given(ideas) => Some(ideas.clone()),
+                _ => None,
+            },
+        }));
     }
 
-    pub(crate) fn found(&mut self, text: &str, found: Result<Outcome, String>) {
-        match found {
-            Ok(o) => {
-                // Una respuesta a lo que ya no está escrito solo haría parpadear.
-                if text != self.query {
-                    return;
-                }
-                if titles(&o) != titles(&self.outcome) {
-                    self.expanded.clear();
-                    self.all = false;
-                }
-                self.outcome = o;
-                self.show_results();
+    pub(crate) fn found(&mut self, text: &str, found: Result<Found, String>) {
+        let found = match found {
+            Ok(f) => f,
+            Err(e) => {
+                return self.app(|a| a.invoke_show_toast(format!("Falló la búsqueda: {e}").into()));
             }
-            Err(e) => self.app(|a| a.invoke_show_toast(format!("Falló la búsqueda: {e}").into())),
+        };
+        // Una respuesta a lo que ya no está escrito solo haría parpadear.
+        if text != self.query {
+            return;
         }
+        let (outcome, total) = match found {
+            Found::Results(o) => (o, None),
+            Found::Catalogue {
+                page,
+                append: true,
+                total,
+            } => {
+                self.outcome.results.extend(page.results);
+                self.catalogue = Some(total);
+                return self.show_results();
+            }
+            Found::Catalogue { page, total, .. } => (
+                Outcome {
+                    results: page.results,
+                    ..Outcome::default()
+                },
+                Some(total),
+            ),
+        };
+        if titles(&outcome) != titles(&self.outcome) {
+            self.expanded.clear();
+            self.all = false;
+        }
+        self.outcome = outcome;
+        self.catalogue = total;
+        self.show_results();
+        if std::mem::take(&mut self.fresh) {
+            self.app(|a| a.set_epoch(a.get_epoch().wrapping_add(1)));
+        }
+        if std::mem::take(&mut self.entered) && self.offers_model() {
+            self.ask_model();
+        }
+    }
+
+    // ---- Ayuda del modelo.
+
+    /// Parece el argumento de un cómic y no hay ninguno que encaje claramente.
+    fn offers_model(&self) -> bool {
+        let useful = words(&fold(&self.query))
+            .iter()
+            .filter(|w| !is_vague(w))
+            .count();
+        let vague = self
+            .outcome
+            .results
+            .first()
+            .is_none_or(|r| r.tier == Tier::Approx);
+        self.indexed > 0
+            && vague
+            && useful
+                >= if self.outcome.results.is_empty() {
+                    2
+                } else {
+                    3
+                }
+    }
+
+    fn ask_model(&mut self) {
+        if matches!(self.advice, Advice::Asking | Advice::Given(_)) {
+            return;
+        }
+        self.advice = Advice::Asking;
+        let _ = self.model.send(self.query.clone());
+        self.show_advice();
+    }
+
+    pub(crate) fn advised(&mut self, text: &str, ideas: Result<Ideas, Trouble>) {
+        if text != self.query || !matches!(self.advice, Advice::Asking) {
+            return;
+        }
+        match ideas {
+            Ok(ideas) => {
+                self.advice = Advice::Given(ideas);
+                self.ask();
+            }
+            Err(t) => self.advice = Advice::Failed(t),
+        }
+        self.show_advice();
+    }
+
+    fn show_advice(&self) {
+        let name = assistant::NAME;
+        let (text, action) = match &self.advice {
+            Advice::None if self.offers_model() => (
+                format!("¿No es ninguno? {name} puede deducir el título por lo que cuentas."),
+                "Preguntar",
+            ),
+            Advice::None => (String::new(), ""),
+            Advice::Asking => (format!("Preguntando a {name}…"), ""),
+            Advice::Given(i) if i.titles.is_empty() => {
+                (format!("{name} no sabe qué cómic puede ser."), "")
+            }
+            Advice::Given(i) => {
+                let some: Vec<&str> = i.titles.iter().take(3).map(String::as_str).collect();
+                let hit = self
+                    .outcome
+                    .results
+                    .first()
+                    .is_some_and(|r| r.tier != Tier::Approx);
+                let lead = if hit {
+                    "Según"
+                } else {
+                    "No está en tus chats, pero según"
+                };
+                (format!("{lead} {name}: {}", some.join(", ")), "")
+            }
+            Advice::Failed(t) => (t.to_string(), "Reintentar"),
+        };
+        self.app(|a| {
+            a.set_advice(text.into());
+            a.set_advice_action(action.into());
+            a.set_advice_busy(matches!(self.advice, Advice::Asking));
+        });
+    }
+
+    // ---- Pistas.
+
+    fn learn(&mut self, h: Hint) {
+        self.hints.learn(h);
+        self.show_hints();
+    }
+
+    fn show_hints(&mut self) {
+        let blank = self.query.trim().is_empty();
+        let any = !self.outcome.results.is_empty();
+        let copies = self.outcome.results.iter().take(6);
+        let candidates = [
+            (Hint::Describe, blank && any),
+            (Hint::Filter, any && self.picks.row_count() > 1),
+            (
+                Hint::Copies,
+                copies.into_iter().any(|r| r.sources.len() > 1),
+            ),
+            (Hint::Keys, any),
+        ];
+        self.hint = self.hints.pick(&candidates).filter(|_| !self.hushed);
+        let chats = self.hints.pick(&[(Hint::Chats, !self.chats.is_empty())]);
+        let text = |h: Option<Hint>| h.map_or("", Hint::text).into();
+        self.app(|a| {
+            a.set_hint(text(self.hint));
+            a.set_chats_hint(text(chats));
+            a.set_hints_on(self.hints.on);
+        });
     }
 
     fn show_results(&mut self) {
@@ -344,6 +574,11 @@ impl Ui {
         if let Some(c) = &o.corrected {
             note = format!("Resultados de «{c}»");
         }
+        match self.catalogue {
+            Some(1) => note = "1 archivo".into(),
+            Some(n) if n > 0 => note = format!("{} archivos, de la A a la Z", count(n)),
+            _ => {}
+        }
         let blank = self.query.trim().is_empty();
         let (title, detail) = if self.indexed == 0 {
             (
@@ -352,8 +587,8 @@ impl Ui {
             )
         } else if blank {
             (
-                "¿Qué cómic buscas?",
-                "Por ejemplo: «batman 5», «la vuelta a la galia» o «detective gato».",
+                "Aquí no hay nada todavía",
+                "Los chats que buscas no tienen archivos, o aún se están leyendo.",
             )
         } else {
             (
@@ -362,12 +597,22 @@ impl Ui {
             )
         };
         self.app(|a| {
-            a.set_single(shown == 1);
+            a.set_single(shown == 1 && !blank);
             a.set_note(note.into());
             a.set_can_show_all(only_first && hidden > 0);
             a.set_empty_title(title.into());
             a.set_empty_detail(detail.into());
         });
+        if self
+            .outcome
+            .results
+            .first()
+            .is_some_and(|r| r.snippet.is_some())
+        {
+            self.hints.learn(Hint::Describe);
+        }
+        self.show_advice();
+        self.show_hints();
     }
 
     fn row(&self, r: &ResultGroup, s: &Source, result: usize, index: usize, expanded: bool) -> Row {
@@ -414,6 +659,7 @@ impl Ui {
             head: index == 0,
             title: title.into(),
             source: source.join(" · ").into(),
+            snippet: r.snippet.as_deref().unwrap_or_default().into(),
             warning: if s.incomplete {
                 "Faltan partes".into()
             } else {
@@ -564,24 +810,41 @@ impl Ui {
 
     // ---- Chats.
 
-    fn select(&mut self, key: &str, on: bool) {
-        let Ok(id) = key.parse::<i64>() else { return };
+    fn select(&mut self, ids: &[i64], on: bool) {
         if let Some(e) = self.engine.get() {
-            e.select_chat(id, on);
+            e.select_chats(ids.to_vec(), on);
         }
-        if let Some(c) = self.chats.iter_mut().find(|c| c.info.id == id) {
-            c.selected = on;
+        for c in &mut self.chats {
+            if ids.contains(&c.info.id) {
+                c.selected = on;
+            }
         }
         if !on {
-            self.picked.remove(&id);
+            self.picked.retain(|id| !ids.contains(id));
         }
         self.show_chats();
         self.ask();
     }
 
-    fn show_chats(&mut self) {
-        let mut shown: Vec<&ChatRow> = self
-            .chats
+    /// Elige todos los que se están viendo o, recién hecho, lo deshace. Nunca
+    /// quita los que ya estaban: volver a leerlos puede llevar horas.
+    fn select_all(&mut self) {
+        if !self.added.is_empty() {
+            let ids = std::mem::take(&mut self.added);
+            return self.select(&ids, false);
+        }
+        self.added = self
+            .shown_chats()
+            .iter()
+            .filter(|c| !c.selected)
+            .map(|c| c.info.id)
+            .collect();
+        let ids = self.added.clone();
+        self.select(&ids, true);
+    }
+
+    fn shown_chats(&self) -> Vec<&ChatRow> {
+        self.chats
             .iter()
             .filter(|c| {
                 if self.chats_all {
@@ -590,7 +853,19 @@ impl Ui {
                     c.recommended() || c.selected
                 }
             })
-            .collect();
+            .collect()
+    }
+
+    fn show_chats(&mut self) {
+        let mut shown = self.shown_chats();
+        let left = shown.iter().filter(|c| !c.selected).count();
+        let all_action = match (shown.len(), left) {
+            (0, _) => String::new(),
+            _ if !self.added.is_empty() => "Deshacer".into(),
+            (_, 0) => "Todos seleccionados".into(),
+            _ => format!("Seleccionar todos ({left})"),
+        };
+        let can_all = left > 0 || !self.added.is_empty();
         shown.sort_by(|a, b| {
             b.recommended()
                 .cmp(&a.recommended())
@@ -620,9 +895,12 @@ impl Ui {
         sync_model(&self.picks, picks.collect());
         self.app(|a| {
             a.set_chats_all(self.chats_all);
+            a.set_all_action(all_action.into());
+            a.set_can_all(can_all);
             a.set_any_picked(!self.picked.is_empty());
             a.set_selected_count(selected.len() as i32);
         });
+        self.show_hints();
     }
 
     fn sync(&mut self, s: &SyncStatus) {
@@ -734,6 +1012,7 @@ impl Ui {
             side_width: app.get_side_width(),
             panel_open: app.get_panel_open(),
             panel_width: app.get_panel_width(),
+            hints: self.hints.clone(),
         }
     }
 

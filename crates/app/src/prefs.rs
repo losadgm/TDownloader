@@ -3,6 +3,8 @@
 
 use std::path::Path;
 
+use crate::hints::Hints;
+
 pub const MIN_WIDTH: f32 = 640.0;
 pub const MIN_HEIGHT: f32 = 400.0;
 
@@ -15,6 +17,7 @@ pub struct Prefs {
     pub side_width: f32,
     pub panel_open: bool,
     pub panel_width: f32,
+    pub hints: Hints,
 }
 
 impl Default for Prefs {
@@ -27,6 +30,7 @@ impl Default for Prefs {
             side_width: 236.0,
             panel_open: true,
             panel_width: 390.0,
+            hints: Hints::default(),
         }
     }
 }
@@ -54,6 +58,8 @@ impl Prefs {
                 "panel_ancho" => number(&mut p.panel_width, 300.0, 16_000.0),
                 "barra_abierta" => p.sidebar_open = value != "no",
                 "panel_abierto" => p.panel_open = value != "no",
+                "pistas" => p.hints.on = value != "no",
+                "pistas_vistas" => p.hints.set_learned(value),
                 _ => {}
             }
         }
@@ -69,7 +75,7 @@ impl Prefs {
     fn text(&self) -> String {
         let yes = |b| if b { "sí" } else { "no" };
         format!(
-            "ancho = {}\nalto = {}\nzoom = {}\nbarra_abierta = {}\nbarra_ancho = {}\npanel_abierto = {}\npanel_ancho = {}\n",
+            "ancho = {}\nalto = {}\nzoom = {}\nbarra_abierta = {}\nbarra_ancho = {}\npanel_abierto = {}\npanel_ancho = {}\npistas = {}\npistas_vistas = {}\n",
             self.width.round(),
             self.height.round(),
             self.zoom,
@@ -77,6 +83,8 @@ impl Prefs {
             self.side_width.round(),
             yes(self.panel_open),
             self.panel_width.round(),
+            yes(self.hints.on),
+            self.hints.learned(),
         )
     }
 }
@@ -87,7 +95,11 @@ mod tests {
 
     #[test]
     fn ida_y_vuelta() {
+        let mut hints = Hints::default();
+        hints.learn(crate::hints::Hint::Copies);
+        hints.on = false;
         let p = Prefs {
+            hints,
             width: 900.0,
             zoom: 1.25,
             sidebar_open: false,

@@ -1,6 +1,6 @@
 import { ListView } from "std-widgets.slint";
 import { Theme, Icons } from "theme.slint";
-import { Button, ButtonKind, Icon, StatusPage, KeyScroll } from "widgets.slint";
+import { Button, ButtonKind, Icon, Spinner, HintBar, StatusPage, KeyScroll } from "widgets.slint";
 
 // Estado de una fuente frente al gestor de descargas.
 export enum Fetch { none, active, stopped, done, external }
@@ -10,6 +10,8 @@ export struct Row {
     head: bool,
     title: string,
     source: string,
+    // Lo que dice la sinopsis, si salió por ella.
+    snippet: string,
     warning: string,
     more: int,
     expanded: bool,
@@ -73,6 +75,12 @@ component ResultRow inherits VerticalLayout {
                     font-size: Theme.small-size;
                     overflow: elide;
                 }
+                if root.item.head && root.item.snippet != "": Text {
+                    text: root.item.snippet;
+                    color: Theme.window-fg;
+                    font-size: Theme.small-size;
+                    wrap: word-wrap;
+                }
                 if root.item.warning != "": Text {
                     text: root.item.warning;
                     color: Theme.warning;
@@ -129,6 +137,16 @@ export component SearchView inherits VerticalLayout {
     in property <bool> can-show-all;
     in property <string> empty-title;
     in property <string> empty-detail;
+    // Cambia cuando la lista es otra: hay que verla desde arriba.
+    in property <int> epoch;
+    // Ayuda del modelo de lenguaje.
+    in property <string> advice;
+    in property <string> advice-action;
+    in property <bool> advice-busy;
+    in property <string> hint;
+    callback ask-model();
+    callback close-hint();
+    callback load-more();
     callback get(Row);
     callback toggle(int);
     callback show-all();
@@ -156,8 +174,50 @@ export component SearchView inherits VerticalLayout {
         }
         if root.can-show-all: Button { text: "Ver más"; clicked => { root.show-all(); } }
     }
+    if root.hint != "" && root.advice == "": HintBar {
+        text: root.hint;
+        closed => { root.close-hint(); }
+    }
+    if root.advice != "": Rectangle {
+        border-radius: Theme.radius-large;
+        background: Theme.flat-hover;
+        HorizontalLayout {
+            padding: 8px;
+            padding-left: 14px;
+            spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                if root.advice-busy: Spinner { }
+                if !root.advice-busy: Icon { source: Icons.chat; color: Theme.dim-fg; }
+            }
+            Text {
+                text: root.advice;
+                color: Theme.window-fg;
+                font-size: Theme.small-size;
+                vertical-alignment: center;
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+                min-height: 34px;
+            }
+            if root.advice-action != "": VerticalLayout {
+                alignment: center;
+                Button {
+                    text: root.advice-action;
+                    tooltip: "Envía solo esta frase, por Hermes (Intro)";
+                    clicked => { root.ask-model(); }
+                }
+            }
+        }
+    }
     if root.rows.length > 0: Rectangle {
         vertical-stretch: 1;
+        property <int> epoch: root.epoch;
+        changed epoch => { list.content-y = 0; }
+        // Un par de pantallas antes de llegar al final se pide lo siguiente.
+        property <bool> near-end: list.content-height + list.content-y < 3 * list.visible-height;
+        property <int> loaded: root.rows.length;
+        changed near-end => { if self.near-end { root.load-more(); } }
+        changed loaded => { if self.near-end { root.load-more(); } }
         KeyScroll {
             content-y <=> list.content-y;
             content-height: list.content-height;

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Model, Timer};
-use tdownloader::{App, Fetch, Options, Phase, Stage, View};
+use tdownloader::{App, Fetch, Hermes, Options, Phase, Stage, View};
 
 async fn sleep(ms: u64) {
     #[derive(Default)]
@@ -166,8 +166,16 @@ async fn layout(app: &App, out: &Path) {
     click(app, w - 25.0, 26.0);
     sleep(300).await;
     save(app, out, "14-menu");
+    click(app, w - 180.0, 246.0);
+    sleep(300).await;
+    save(app, out, "14b-acerca-de");
+    click(app, 20.0, 700.0);
+    sleep(100).await;
+    click(app, w - 25.0, 26.0);
     // Fuera del menú, para cerrarlo.
     click(app, 600.0, 600.0);
+    app.invoke_set_hints(false);
+    assert_eq!(app.get_hint(), "");
     app.invoke_show_toast("No se pudo abrir «/una/carpeta»: no existe".into());
     sleep(200).await;
     save(app, out, "15-aviso");
@@ -182,6 +190,96 @@ async fn layout(app: &App, out: &Path) {
         "el panel no cede sitio en una ventana estrecha"
     );
     app.set_panel_width(390.0);
+}
+
+/// Sin escribir nada sale todo, y se va cargando al bajar.
+async fn catalogue(app: &App, out: &Path) {
+    clear(app);
+    until(app, "catálogo", || {
+        app.get_note().contains("de la A a la Z") && app.get_rows().row_count() > 200
+    })
+    .await;
+    sleep(200).await;
+    assert!(!app.get_hint().is_empty(), "sin pista en el buscador");
+    save(app, out, "5b-catalogo");
+    let first = app.get_rows().row_count();
+    let position = LogicalPosition::new(500.0, 400.0);
+    until(app, "carga más al bajar", || {
+        app.window().dispatch_event(WindowEvent::PointerScrolled {
+            position,
+            delta_x: 0.0,
+            delta_y: -4000.0,
+        });
+        app.get_rows().row_count() > first
+    })
+    .await;
+    save(app, out, "5c-catalogo-abajo");
+
+    let picks = app.get_picks();
+    let note = app.get_note();
+    app.invoke_pick(picks.row_data(0).unwrap().key);
+    until(app, "catálogo de un chat", || app.get_note() != note).await;
+    let title = picks.row_data(0).unwrap().title;
+    let rows: Vec<_> = app.get_rows().iter().collect();
+    assert!(!rows.is_empty() && rows.iter().all(|r| r.source.contains(title.as_str())));
+    let one = app.get_note();
+    app.invoke_pick(picks.row_data(1).unwrap().key);
+    until(app, "catálogo de dos chats", || app.get_note() != one).await;
+    app.invoke_pick_none();
+    until(app, "catálogo entero otra vez", || app.get_note() == note).await;
+}
+
+/// Una descripción que no comparte palabras con la sinopsis, y el modelo.
+async fn model(app: &App, out: &Path) {
+    clear(app);
+    write(app, "héroe volador criado por comunistas rusos");
+    until(app, "ofrece el modelo", || {
+        app.get_advice_action() == "Preguntar"
+    })
+    .await;
+    save(app, out, "6c-ofrece-el-modelo");
+    write(app, "\n");
+    until(app, "el modelo lo encuentra", || {
+        app.get_advice().contains("Según")
+            && app
+                .get_rows()
+                .row_data(0)
+                .is_some_and(|r| r.title.contains("Hijo Rojo"))
+    })
+    .await;
+    save(app, out, "6d-modelo");
+    app.invoke_focus_search();
+    clear(app);
+    until(app, "retira la ayuda", || app.get_advice().is_empty()).await;
+}
+
+/// Hace de proxy de Hermes: contesta siempre lo mismo.
+fn fake_hermes(home: &Path) -> Hermes {
+    use std::io::{Read, Write};
+    std::fs::write(home.join("proxy_token"), "clave").unwrap();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let body = r#"{"choices":[{"message":{"content":"{\"titulos\":[\"Superman: Hijo Rojo\",\"Superman: Red Son\"],\"palabras\":[]}"}}]}"#;
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            let mut stream = stream.unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            let mut buf = [0; 8192];
+            while stream.read(&mut buf).is_ok_and(|n| n > 0) {}
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    Hermes {
+        command: "/no/existe".into(),
+        home: home.into(),
+        port,
+    }
 }
 
 fn save(app: &App, folder: &Path, name: &str) {
@@ -227,10 +325,24 @@ async fn tour(app: App, out: PathBuf) {
     .await;
     sleep(200).await;
     save(&app, &out, "3-recomendados");
-    for c in app.get_chats().iter().filter(|c| c.recommended) {
-        app.invoke_select_chat(c.key, true);
-    }
+    assert!(!app.get_chats_hint().is_empty(), "sin pista en los chats");
+    let first = app.get_chats().row_data(0).unwrap().key;
+    app.invoke_select_chat(first, true);
+    let total = app.get_chats().row_count() as i32;
+    let left = format!("Seleccionar todos ({})", total - 1);
+    assert_eq!(app.get_all_action(), left);
+    app.invoke_select_all_chats();
+    assert_eq!(app.get_selected_count(), total);
+    app.invoke_select_all_chats();
+    assert_eq!(
+        app.get_selected_count(),
+        1,
+        "deshacer quita de más o de menos"
+    );
+    app.invoke_select_all_chats();
     app.invoke_set_chats_all(true);
+    assert_eq!(app.get_selected_count(), total);
+    assert!(app.get_all_action().starts_with("Seleccionar todos ("));
     sleep(300).await;
     save(&app, &out, "4-todos-los-chats");
     // «Buscar», en la barra lateral.
@@ -245,7 +357,8 @@ async fn tour(app: App, out: PathBuf) {
     .await;
     write(&app, "batm");
     until(&app, "busca mientras indexa", || {
-        app.get_rows().row_count() > 0
+        let rows = app.get_rows();
+        rows.row_count() > 0 && rows.iter().all(|r| !r.head || r.title.contains("Batman"))
     })
     .await;
     sleep(300).await;
@@ -255,7 +368,7 @@ async fn tour(app: App, out: PathBuf) {
     })
     .await;
 
-    clear(&app);
+    catalogue(&app, &out).await;
     write(&app, "batman 5");
     until(&app, "un único resultado", || {
         app.get_rows().row_count() == 1
@@ -272,7 +385,8 @@ async fn tour(app: App, out: PathBuf) {
             .is_some_and(|r| r.title.contains("Hijo Rojo"))
     })
     .await;
-    clear(&app);
+    save(&app, &out, "6b-sinopsis");
+    model(&app, &out).await;
     write(&app, "akira");
     until(&app, "en partes", || {
         app.get_rows()
@@ -328,6 +442,7 @@ fn main() {
     let options = Options {
         data: data.path().into(),
         downloads: data.path().join("descargas"),
+        hermes: fake_hermes(data.path()),
     };
     let running = tdownloader::open(options).expect("la aplicación no abre");
     assert_eq!(running.app.get_panel_width(), 401.0);
@@ -344,7 +459,7 @@ fn main() {
     running.save_layout().unwrap();
     let saved = std::fs::read_to_string(layout).unwrap();
     assert!(
-        saved.contains("ancho = 1180\n") && saved.contains("panel_ancho = 390\n"),
+        saved.contains("ancho = 1180\n") && saved.contains("panel_ancho = 390\npistas = no\n"),
         "{saved}"
     );
     println!("recorrido completo");

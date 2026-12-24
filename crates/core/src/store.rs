@@ -7,10 +7,10 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::parser::{self, ParsedName, Range};
-use crate::text::index_tokens;
+use crate::text::{index_tokens, stem};
 use crate::{Error, Result, links};
 
-const SCHEMA: i64 = 1;
+const SCHEMA: i64 = 2;
 
 /// Hasta dónde llega el texto que encabeza una tanda de archivos.
 const HEADER_WINDOW: i64 = 120;
@@ -125,6 +125,26 @@ impl Store {
                  INSERT INTO texts(texts, rank) VALUES('rank', 'bm25(1.0, 0.0)');
                  CREATE VIRTUAL TABLE vocab USING fts5vocab('names', 'row');",
             )?;
+            tx.pragma_update(None, "user_version", 1)?;
+            tx.commit()?;
+        }
+        if version < 2 {
+            // Los textos pasan a indexarse por raíces, y el catálogo se recorre
+            // por título sin salir del índice.
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "DROP INDEX items_title;
+                 CREATE INDEX items_title ON items(title_key, num, chat_id);
+                 CREATE VIRTUAL TABLE text_vocab USING fts5vocab('texts', 'row');
+                 INSERT INTO texts(texts) VALUES('delete-all');",
+            )?;
+            {
+                let mut all = tx.prepare("SELECT id, chat_id, text FROM messages")?;
+                let mut rows = all.query([])?;
+                while let Some(r) = rows.next()? {
+                    index_text(&tx, r.get(0)?, r.get(1)?, &r.get::<_, String>(2)?)?;
+                }
+            }
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
         }
@@ -209,10 +229,20 @@ fn write_text(tx: &Transaction, chat: i64, m: &Message) -> Result<()> {
                 "INSERT INTO messages(chat_id, msg_id, date, album, has_file, text) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
             )?
             .insert(params![chat, m.id, m.date, m.album, m.file.is_some(), text])?;
-        tx.prepare_cached("INSERT INTO texts(rowid, text, chat) VALUES(?1, ?2, ?3)")?
-            .execute(params![id, index_tokens(text).join(" "), chat_token(chat)])?;
+        index_text(tx, id, chat, text)?;
     }
     Ok(())
+}
+
+fn index_text(tx: &Transaction, id: i64, chat: i64, text: &str) -> Result<()> {
+    tx.prepare_cached("INSERT INTO texts(rowid, text, chat) VALUES(?1, ?2, ?3)")?
+        .execute(params![id, text_tokens(text).join(" "), chat_token(chat)])?;
+    Ok(())
+}
+
+/// Raíces de las palabras de un texto, tal como se indexan.
+pub(crate) fn text_tokens(text: &str) -> Vec<String> {
+    index_tokens(text).iter().map(|w| stem(w)).collect()
 }
 
 fn drop_text(tx: &Transaction, chat: i64, msg: i64) -> Result<()> {

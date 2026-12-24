@@ -341,6 +341,35 @@ fn main() -> tdl_core::Result<()> {
             );
         }
     }
+    for (label, filter) in [
+        ("todo", Filter::default()),
+        (
+            "1 chat",
+            Filter {
+                chats: vec![-1003],
+                limit: 0,
+            },
+        ),
+    ] {
+        let t = Instant::now();
+        let n = searcher.count(&filter)?;
+        let counted = t.elapsed().as_secs_f64() * 1e3;
+        let (mut next, mut times) = (None, Vec::new());
+        for _ in 0..100 {
+            let t = Instant::now();
+            let page = searcher.browse(&filter, next.as_ref(), 300)?;
+            times.push(t.elapsed().as_secs_f64() * 1e3);
+            next = page.next;
+            if next.is_none() {
+                break;
+            }
+        }
+        let worst = times.iter().copied().fold(0.0, f64::max);
+        println!(
+            "Catálogo ({label}, {n}): contar {counted:.1} ms, primer tramo {:.1}, peor {worst:.1}",
+            times[0]
+        );
+    }
     println!(
         "\nMemoria del proceso: {:.0} MB antes de abrir, {:.0} MB tras buscar",
         before,

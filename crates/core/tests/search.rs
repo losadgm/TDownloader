@@ -380,3 +380,71 @@ fn entradas_raras_no_fallan() {
             .unwrap_or_else(|e| panic!("«{q}»: {e}"));
     }
 }
+
+#[test]
+fn catalogo_completo() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let mut store = Store::open(&path).unwrap();
+    for (chat, names) in [
+        (1, ["Zeta 1.cbr", "Akira 10.cbz", "Akira 2.cbz"].as_slice()),
+        (2, &["Akira 2.cbr", "Bone.pdf"]),
+        (3, &["Maus.cbr"]),
+    ] {
+        store.add_chat(chat, "Chat").unwrap();
+        let messages: Vec<Message> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| Message {
+                id: i as i64 + 1,
+                file: Some(FileInfo {
+                    name: n.to_string(),
+                    size: 1,
+                }),
+                ..Default::default()
+            })
+            .collect();
+        store.upsert(chat, &messages).unwrap();
+    }
+    let s = Searcher::open(&path).unwrap();
+    let all = |chats: &[i64], rows: usize| {
+        let filter = Filter {
+            chats: chats.to_vec(),
+            limit: 0,
+        };
+        let (mut out, mut next) = (Vec::new(), None);
+        loop {
+            let page = s.browse(&filter, next.as_ref(), rows).unwrap();
+            for g in page.results {
+                let n = g.info.number().map_or(0, |n| n.start);
+                out.push((g.info.title.clone(), n, g.sources.len()));
+            }
+            next = page.next;
+            if next.is_none() {
+                return out;
+            }
+        }
+    };
+    let expected = [
+        ("Akira", 2, 2),
+        ("Akira", 10, 1),
+        ("Bone", 0, 1),
+        ("Maus", 0, 1),
+        ("Zeta", 1, 1),
+    ]
+    .map(|(t, n, c)| (t.to_owned(), n, c));
+    // Da igual por dónde se corte: ni repite, ni se salta, ni parte un cómic.
+    for rows in 1..8 {
+        assert_eq!(all(&[], rows), expected, "tramos de {rows}");
+    }
+    assert_eq!(all(&[3], 5), expected[3..4]);
+    let two = all(&[1, 3], 2);
+    assert_eq!(two.len(), 4);
+    assert_eq!(two[0], ("Akira".to_owned(), 2, 1));
+    let filter = Filter {
+        chats: vec![1, 3],
+        limit: 0,
+    };
+    assert_eq!(s.count(&filter).unwrap(), 4);
+    assert_eq!(s.count(&Filter::default()).unwrap(), 6);
+}
