@@ -57,6 +57,7 @@ cargo run -p tdl-metadata --example ficha -- "Hijo Rojo" Blacksad
 ## Partes
 
 - `crates/core`: interpreta nombres de archivo, mantiene el índice y busca. Sin red.
+- `crates/metadata`: completa las fichas preguntando a fuentes públicas.
 - `crates/telegram`: acceso, ingesta, descargas y el Telegram simulado.
 - `crates/app`: la ventana, en Slint. Comparte diseño con YT-MPV: `ui/theme.slint`,
   `ui/widgets.slint` y `src/theme` vienen de allí, y conviene llevar los retoques
