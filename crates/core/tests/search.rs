@@ -1,6 +1,6 @@
 //! Consultas de referencia sobre un corpus pequeño con las trampas habituales.
 
-use tdl_core::{FileInfo, Filter, Link, Message, Outcome, Searcher, Store, Tier};
+use tdl_core::{FileInfo, Filter, Link, Message, Outcome, Picture, Searcher, Store, Tier};
 use tempfile::TempDir;
 
 struct Corpus {
@@ -447,4 +447,66 @@ fn catalogo_completo() {
     };
     assert_eq!(s.count(&filter).unwrap(), 4);
     assert_eq!(s.count(&Filter::default()).unwrap(), 6);
+}
+
+/// Qué foto le toca a cada archivo, y si es solo suya.
+#[test]
+fn la_foto_con_la_que_se_publico() {
+    let photo = |id, album| Message {
+        album,
+        picture: Some(Picture::Photo),
+        ..text(id, "")
+    };
+    let in_album = |id, name| Message {
+        album: Some(5),
+        ..file(id, name)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let mut store = Store::open(&path).unwrap();
+    store.add_chat(1, "Cómics").unwrap();
+    let link = |id, word: &str| Message {
+        picture: Some(Picture::Preview),
+        ..text(id, &format!("{word}\nhttps://mega.nz/file/abc{id}"))
+    };
+    let all = [
+        file(1, "Sin foto 01.cbr"),
+        // Una foto con su sinopsis y su archivo, y otro que abre un texto.
+        photo(10, None),
+        text(11, "Un detective gato"),
+        file(12, "Blacksad 01.cbr"),
+        text(13, "Ahora, otra cosa"),
+        file(14, "Corto Maltés 01.cbr"),
+        // Una para toda la serie.
+        photo(20, None),
+        file(21, "Saga 01.cbr"),
+        file(22, "Saga 02.cbr"),
+        // En el mismo álbum; la primera es la portada.
+        photo(30, Some(5)),
+        photo(31, Some(5)),
+        in_album(32, "Pluto 03.cbz"),
+        file(33, "Monster 01.cbz"),
+        // La vista previa de un enlace es solo del enlace.
+        link(40, "Akira"),
+        file(41, "Nausicaä 01.cbz"),
+    ];
+    store.upsert(1, &all).unwrap();
+    let searcher = Searcher::open(&path).unwrap();
+    let shot = |q: &str| {
+        let o = searcher.search(q, &Filter::default()).unwrap();
+        let s = &o.results[0].sources[0];
+        let shot = searcher.picture(&[s.parts[0].item]).unwrap();
+        shot.map(|s| (s.msg, s.exact))
+    };
+    assert_eq!(shot("sin foto"), None);
+    assert_eq!(shot("blacksad"), Some((10, true)));
+    assert_eq!(shot("corto maltes"), None);
+    assert_eq!(shot("saga 2"), Some((20, false)));
+    assert_eq!(shot("pluto"), Some((30, true)));
+    assert_eq!(shot("monster"), None);
+    assert_eq!(shot("akira"), Some((40, true)));
+    assert_eq!(shot("nausicaa"), None);
+    store.delete(1, &[10]).unwrap();
+    assert_eq!(shot("blacksad"), None);
+    store.remove_chat(1).unwrap();
 }

@@ -16,7 +16,7 @@ pub use files::write_private;
 pub use issues::{Edition, Issue, Wanted};
 pub use parser::{ParsedName, Range};
 pub use search::{Cursor, Filter, Ideas, Outcome, Page, Part, ResultGroup, Searcher, Source, Tier};
-pub use store::{FileInfo, Link, Message, Store};
+pub use store::{FileInfo, Link, Message, Picture, Shot, Store};
 
 #[derive(Debug)]
 pub enum Error {

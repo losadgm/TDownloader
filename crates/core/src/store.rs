@@ -10,7 +10,7 @@ use crate::parser::{self, ParsedName, Range};
 use crate::text::{index_tokens, stem};
 use crate::{Error, Result, links};
 
-const SCHEMA: i64 = 4;
+const SCHEMA: i64 = 5;
 
 /// Hasta dónde llega el texto que encabeza una tanda de archivos.
 const HEADER_WINDOW: i64 = 120;
@@ -35,6 +35,24 @@ pub struct Link {
     pub url: String,
 }
 
+/// La imagen que lleva un mensaje.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Picture {
+    /// Una foto: puede ser la portada de los archivos que la siguen.
+    Photo,
+    /// La vista previa de un enlace o la miniatura de un archivo: solo suya.
+    Preview,
+}
+
+/// La imagen de Telegram que corresponde a un archivo o enlace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shot {
+    pub chat: i64,
+    pub msg: i64,
+    /// Es de ese cómic y de ningún otro. Si no, encabeza varios números.
+    pub exact: bool,
+}
+
 /// Mensaje tal como lo entrega la ingesta.
 #[derive(Debug, Clone, Default)]
 pub struct Message {
@@ -47,6 +65,7 @@ pub struct Message {
     pub file: Option<FileInfo>,
     /// Enlaces con etiqueta; los escritos en `text` se detectan solos.
     pub links: Vec<Link>,
+    pub picture: Option<Picture>,
 }
 
 pub struct Store {
@@ -162,6 +181,17 @@ impl Store {
             }
             tx.execute_batch(crate::cards::TABLES)?;
             tx.execute_batch(crate::issues::TABLES)?;
+            tx.pragma_update(None, "user_version", 4)?;
+            tx.commit()?;
+        }
+        if version < 5 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE pictures(
+                   chat_id INTEGER NOT NULL REFERENCES chats(id), msg_id INTEGER NOT NULL,
+                   date INTEGER NOT NULL, album INTEGER, photo INTEGER NOT NULL,
+                   PRIMARY KEY(chat_id, msg_id)) WITHOUT ROWID;",
+            )?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
         }
@@ -189,6 +219,7 @@ impl Store {
         )?;
         tx.execute("DELETE FROM items WHERE chat_id = ?1", [id])?;
         tx.execute("DELETE FROM messages WHERE chat_id = ?1", [id])?;
+        tx.execute("DELETE FROM pictures WHERE chat_id = ?1", [id])?;
         tx.execute("DELETE FROM chats WHERE id = ?1", [id])?;
         Ok(tx.commit()?)
     }
@@ -200,6 +231,7 @@ impl Store {
         for m in messages {
             write_text(&tx, chat, m)?;
             write_items(&tx, chat, m)?;
+            write_picture(&tx, chat, m)?;
         }
         Ok(tx.commit()?)
     }
@@ -209,6 +241,7 @@ impl Store {
         for &id in msg_ids {
             drop_items(&tx, chat, id)?;
             drop_text(&tx, chat, id)?;
+            drop_picture(&tx, chat, id)?;
         }
         Ok(tx.commit()?)
     }
@@ -324,6 +357,109 @@ fn write_items(tx: &Transaction, chat: i64, m: &Message) -> Result<()> {
         ])?;
     }
     Ok(())
+}
+
+fn write_picture(tx: &Transaction, chat: i64, m: &Message) -> Result<()> {
+    let Some(p) = m.picture else {
+        return drop_picture(tx, chat, m.id);
+    };
+    tx.prepare_cached("INSERT OR REPLACE INTO pictures VALUES(?1, ?2, ?3, ?4, ?5)")?
+        .execute(params![chat, m.id, m.date, m.album, p == Picture::Photo])?;
+    Ok(())
+}
+
+fn drop_picture(tx: &Transaction, chat: i64, msg: i64) -> Result<()> {
+    tx.prepare_cached("DELETE FROM pictures WHERE chat_id = ?1 AND msg_id = ?2")?
+        .execute([chat, msg])?;
+    Ok(())
+}
+
+/// La imagen con la que se publicó algo: la de su mensaje, la foto de su álbum o
+/// la que encabeza su tanda.
+pub(crate) fn picture(conn: &Connection, item: i64) -> Result<Option<Shot>> {
+    let (chat, msg, date, album): (i64, i64, i64, Option<i64>) = conn
+        .prepare_cached("SELECT chat_id, msg_id, date, album FROM items WHERE id = ?1")?
+        .query_row([item], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    let one = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Result<Option<i64>> {
+        Ok(conn.prepare_cached(sql)?.query_row(args, |r| r.get(0))?)
+    };
+    // La foto elegida y los mensajes a los que acompaña.
+    let first_of = |album: Option<i64>, near: i64| {
+        one(
+            "SELECT min(msg_id) FROM pictures WHERE chat_id = ?1 AND album = ?2 AND photo
+             AND msg_id BETWEEN ?3 - ?4 AND ?3 + ?4",
+            &[&chat, &album, &near, &ALBUM_SPAN],
+        )
+    };
+    let own = one(
+        "SELECT max(msg_id) FROM pictures WHERE chat_id = ?1 AND msg_id = ?2",
+        &[&chat, &msg],
+    )?;
+    let (shot, from, to, only) = if let Some(own) = own {
+        (own, msg, msg, None)
+    } else if let Some(first) = first_of(album, msg)? {
+        (first, msg - ALBUM_SPAN, msg + ALBUM_SPAN, album)
+    } else {
+        let above: Option<(i64, Option<i64>)> = conn
+            .prepare_cached(
+                "SELECT msg_id, album FROM pictures WHERE chat_id = ?1 AND photo
+                 AND msg_id < ?2 AND msg_id >= ?2 - ?3 AND date >= ?4 ORDER BY msg_id DESC LIMIT 1",
+            )?
+            .query_row([chat, msg, HEADER_WINDOW, date - HEADER_SECONDS], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let Some((last, group)) = above else {
+            return Ok(None);
+        };
+        let first = first_of(group, last)?.unwrap_or(last);
+        // Si ya iba con algo en su propio mensaje o álbum, no es de lo siguiente.
+        let taken = one(
+            "SELECT max(msg_id) FROM items WHERE chat_id = ?1
+             AND (msg_id = ?2 OR (album = ?3 AND msg_id BETWEEN ?2 - ?4 AND ?2 + ?4))",
+            &[&chat, &last, &group, &ALBUM_SPAN],
+        )?;
+        if taken.is_some() {
+            return Ok(None);
+        }
+        // Puede seguirla su sinopsis, pero un texto tras el primer archivo abre otra tanda.
+        let end = one(
+            &format!(
+                "SELECT min(msg_id) FROM messages WHERE chat_id = ?1 AND has_file = 0
+                 AND length(text) >= {MIN_HEADER} AND msg_id >
+                 (SELECT min(msg_id) FROM items WHERE chat_id = ?1 AND msg_id > ?2)"
+            ),
+            &[&chat, &last],
+        )?;
+        let next = one(
+            "SELECT min(msg_id) FROM pictures WHERE chat_id = ?1 AND photo AND msg_id > ?2",
+            &[&chat, &last],
+        )?;
+        let most = last + HEADER_WINDOW;
+        let to = [end, next]
+            .into_iter()
+            .flatten()
+            .map(|m| m - 1)
+            .fold(most, i64::min);
+        if msg > to {
+            return Ok(None);
+        }
+        (first, last + 1, to, None)
+    };
+    let kinds: i64 = conn
+        .prepare_cached(
+            "SELECT count(*) FROM (SELECT DISTINCT title_key, num FROM items
+             WHERE chat_id = ?1 AND msg_id BETWEEN ?2 AND ?3 AND (?4 IS NULL OR album = ?4) LIMIT 2)",
+        )?
+        .query_row(
+            params![chat, from, to, only],
+            |r| r.get(0),
+        )?;
+    Ok(Some(Shot {
+        chat,
+        msg: shot,
+        exact: kinds <= 1,
+    }))
 }
 
 fn drop_items(tx: &Transaction, chat: i64, msg: i64) -> Result<()> {

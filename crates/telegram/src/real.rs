@@ -16,7 +16,7 @@ use grammers_client::{Client, SignInError, tl};
 use grammers_session::Session as _;
 use grammers_session::types::{PeerId, PeerInfo, PeerRef};
 use grammers_session::updates::UpdatesLike;
-use tdl_core::{FileInfo, Link, Message};
+use tdl_core::{FileInfo, Link, Message, Picture};
 use tl::enums::{InputPeer, MessageMedia};
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use tokio::task::JoinHandle;
@@ -335,11 +335,13 @@ impl Conn {
         known().await?.ok_or(ApiError::Gone)
     }
 
-    async fn message(&self, chat: i64, msg: i64) -> ApiResult<tl::types::Message> {
+    async fn messages(&self, chat: i64, msgs: &[i64]) -> ApiResult<(PeerRef, Batch)> {
         let peer = self.peer(chat).await?;
-        let id = vec![tl::enums::InputMessage::Id(tl::types::InputMessageId {
-            id: i32::try_from(msg).map_err(|_| ApiError::Gone)?,
-        })];
+        let id: Vec<_> = msgs
+            .iter()
+            .filter_map(|&m| i32::try_from(m).ok())
+            .map(|id| tl::types::InputMessageId { id }.into())
+            .collect();
         let answer = if crate::api::is_channel(chat) {
             let channel = peer.into();
             self.call(&tl::functions::channels::GetMessages { channel, id })
@@ -348,7 +350,11 @@ impl Conn {
             self.call(&tl::functions::messages::GetMessages { id })
                 .await?
         };
-        let found = batch(answer);
+        Ok((peer, batch(answer)))
+    }
+
+    async fn message(&self, chat: i64, msg: i64) -> ApiResult<tl::types::Message> {
+        let (peer, found) = self.messages(chat, &[msg]).await?;
         if found.protected.contains(&peer.id) {
             return Err(protected());
         }
@@ -494,6 +500,7 @@ fn convert(m: tl::enums::Message) -> Message {
         text: String::new(),
         file: None,
         links: Vec::new(),
+        picture: None,
     };
     match m {
         tl::enums::Message::Empty(m) => blank(m.id, 0),
@@ -502,10 +509,71 @@ fn convert(m: tl::enums::Message) -> Message {
             album: m.grouped_id,
             file: m.media.as_ref().and_then(document).and_then(file_info),
             links: links(&m),
+            picture: m.media.as_ref().and_then(picture).map(|p| p.kind),
             text: m.message,
             ..blank(m.id, m.date)
         },
     }
+}
+
+/// Dónde está la imagen de un mensaje.
+struct Shot {
+    kind: Picture,
+    location: tl::enums::InputFileLocation,
+    dc: i32,
+}
+
+fn picture(media: &MessageMedia) -> Option<Shot> {
+    let of_photo = |photo: &tl::enums::Photo, kind| {
+        let tl::enums::Photo::Photo(p) = photo else {
+            return None;
+        };
+        let location = tl::types::InputPhotoFileLocation {
+            id: p.id,
+            access_hash: p.access_hash,
+            file_reference: p.file_reference.clone(),
+            thumb_size: fitting(&p.sizes)?,
+        };
+        Some(Shot {
+            kind,
+            location: location.into(),
+            dc: p.dc_id,
+        })
+    };
+    match media {
+        MessageMedia::Photo(m) => of_photo(m.photo.as_ref()?, Picture::Photo),
+        MessageMedia::WebPage(m) => match &m.webpage {
+            tl::enums::WebPage::Page(p) => of_photo(p.photo.as_ref()?, Picture::Preview),
+            _ => None,
+        },
+        _ => {
+            let d = document(media)?;
+            file_info(d)?;
+            let location = tl::types::InputDocumentFileLocation {
+                id: d.id,
+                access_hash: d.access_hash,
+                file_reference: d.file_reference.clone(),
+                thumb_size: fitting(d.thumbs.as_deref()?)?,
+            };
+            Some(Shot {
+                kind: Picture::Preview,
+                location: location.into(),
+                dc: d.dc_id,
+            })
+        }
+    }
+}
+
+/// El menor tamaño que llena la ficha o, si ninguno llega, el mayor.
+fn fitting(sizes: &[tl::enums::PhotoSize]) -> Option<String> {
+    use tl::enums::PhotoSize as P;
+    let real = sizes.iter().filter_map(|s| match s {
+        P::Size(s) => Some((s.h, &s.r#type)),
+        P::Progressive(s) => Some((s.h, &s.r#type)),
+        _ => None,
+    });
+    let best = real.min_by_key(|(h, _)| if *h >= 400 { (0, *h) } else { (1, -h) });
+    best.map(|(_, kind)| kind.clone())
 }
 
 fn document(media: &MessageMedia) -> Option<&tl::types::Document> {
@@ -845,6 +913,33 @@ impl Telegram for Real {
         Ok(page(batch(answer)))
     }
 
+    async fn pictures(&self, chat: i64, msgs: &[i64]) -> ApiResult<Vec<(i64, Vec<u8>)>> {
+        let conn = self.conn().await?;
+        let (_, found) = conn.messages(chat, msgs).await?;
+        let mut coming = Vec::new();
+        for m in found.messages {
+            let tl::enums::Message::Message(m) = m else {
+                continue;
+            };
+            if let Some(shot) = m.media.as_ref().and_then(picture) {
+                let get = RealDownload::part(conn.clone(), shot.dc, shot.location, 0);
+                coming.push((i64::from(m.id), tokio::spawn(get)));
+            }
+        }
+        let mut out = Vec::new();
+        for (id, get) in coming {
+            match get.await {
+                Ok(Ok(bytes)) => out.push((id, bytes)),
+                // Una que falle no estropea las demás; esperar sí vale para todas.
+                Ok(Err(e @ (ApiError::Flood(_) | ApiError::Network(_) | ApiError::Expired))) => {
+                    return Err(e);
+                }
+                Ok(Err(_)) | Err(_) => {}
+            }
+        }
+        Ok(out)
+    }
+
     async fn next_update(&self) -> ApiResult<Update> {
         let conn = self.conn().await?;
         let mut news_ = conn.news.lock().await;
@@ -917,22 +1012,33 @@ pub struct RealDownload {
 
 impl RealDownload {
     fn ask(&self, offset: u64) -> JoinHandle<ApiResult<Vec<u8>>> {
-        let (conn, dc) = (self.conn.clone(), self.dc);
+        tokio::spawn(Self::part(
+            self.conn.clone(),
+            self.dc,
+            self.location.clone(),
+            offset,
+        ))
+    }
+
+    async fn part(
+        conn: Arc<Conn>,
+        dc: i32,
+        location: tl::enums::InputFileLocation,
+        offset: u64,
+    ) -> ApiResult<Vec<u8>> {
         let request = tl::functions::upload::GetFile {
             precise: false,
             cdn_supported: false,
-            location: self.location.clone(),
+            location,
             offset: offset as i64,
             limit: CHUNK as i32,
         };
-        tokio::spawn(async move {
-            match conn.call_in(dc, &request).await? {
-                tl::enums::upload::File::File(f) => Ok(f.bytes),
-                tl::enums::upload::File::CdnRedirect(_) => Err(ApiError::Rejected(
-                    "Telegram lo sirve desde otra red que no se admite.".into(),
-                )),
-            }
-        })
+        match conn.call_in(dc, &request).await? {
+            tl::enums::upload::File::File(f) => Ok(f.bytes),
+            tl::enums::upload::File::CdnRedirect(_) => Err(ApiError::Rejected(
+                "Telegram lo sirve desde otra red que no se admite.".into(),
+            )),
+        }
     }
 }
 
@@ -1060,6 +1166,51 @@ mod tests {
             e.length = 400;
         }
         assert_eq!(convert(m.into()).links[0].label, "");
+    }
+
+    #[test]
+    fn imagenes() {
+        let size = |kind: &str, h| {
+            let size = tl::types::PhotoSize {
+                r#type: kind.into(),
+                w: h * 2 / 3,
+                h,
+                size: 1,
+            };
+            tl::enums::PhotoSize::from(size)
+        };
+        let all = [
+            size("s", 90),
+            size("m", 320),
+            size("x", 800),
+            size("y", 1280),
+        ];
+        assert_eq!(fitting(&all).as_deref(), Some("x"));
+        assert_eq!(fitting(&all[..2]).as_deref(), Some("m"));
+        assert_eq!(fitting(&[]), None);
+        let photo = tl::types::Photo {
+            has_stickers: false,
+            id: 1,
+            access_hash: 2,
+            file_reference: vec![3],
+            date: 0,
+            sizes: all.to_vec(),
+            video_sizes: None,
+            dc_id: 2,
+        };
+        let media = tl::types::MessageMediaPhoto {
+            spoiler: false,
+            live_photo: false,
+            photo: Some(photo.into()),
+            ttl_seconds: None,
+            video: None,
+        };
+        let m = tl::types::Message {
+            media: Some(media.into()),
+            ..text(4, "Blacksad")
+        };
+        assert_eq!(convert(m.into()).picture, Some(Picture::Photo));
+        assert_eq!(convert(text(4, "Blacksad").into()).picture, None);
     }
 
     #[test]

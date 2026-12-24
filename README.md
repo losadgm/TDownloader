@@ -58,6 +58,10 @@ la puede leer tu usuario.
 
 ## Fichas y portadas
 
+La portada es la imagen del propio mensaje de Telegram: la foto, la vista previa del
+enlace, la miniatura del archivo, la foto de su álbum o la que lo encabeza. Si no
+hay, o si una misma foto encabeza varios números, se usa la del catálogo.
+
 Al pulsar un cómic se ve qué número es exactamente, con su portada, fecha, páginas,
 autores y personajes. Lo da [Grand Comics Database](https://www.comics.org/), que
 cataloga más de dos millones y medio de números de todo el mundo; para el manga se

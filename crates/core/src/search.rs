@@ -10,7 +10,9 @@ use rusqlite::{Connection, OptionalExtension, params_from_iter};
 use crate::cards::{self, Card};
 use crate::issues::{self, Edition, Issue, Wanted};
 use crate::parser::{self, ParsedName, Range};
-use crate::store::{chat_token, context, items_near, open_connection, set_key, text_tokens};
+use crate::store::{
+    Shot, chat_token, context, items_near, open_connection, picture, set_key, text_tokens,
+};
 use crate::text::{fold, index_tokens, is_stopword, is_vague, key, key_of, stem, words};
 use crate::vocab::Vocab;
 use crate::{Result, links};
@@ -192,6 +194,19 @@ impl Searcher {
     pub fn refresh(&mut self) -> Result<()> {
         self.vocab = Vocab::load(&self.conn)?;
         Ok(())
+    }
+
+    /// La imagen con la que se publicaron estos archivos en Telegram, mejor si es
+    /// solo suya.
+    pub fn picture(&self, items: &[i64]) -> Result<Option<Shot>> {
+        let mut shared = None;
+        for &i in items {
+            match picture(&self.conn, i)? {
+                Some(s) if s.exact => return Ok(Some(s)),
+                other => shared = shared.or(other),
+            }
+        }
+        Ok(shared)
     }
 
     /// Texto que acompaña a un archivo en su chat: título, sinopsis…

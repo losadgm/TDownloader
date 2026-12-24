@@ -15,7 +15,7 @@ use slint::{
 };
 use tdl_core::parser::{is_comic_ext, split_extension};
 use tdl_core::text::{fold, is_vague, words};
-use tdl_core::{Filter, Ideas, Outcome, ResultGroup, Source, Tier, Wanted};
+use tdl_core::{Filter, Ideas, Outcome, ResultGroup, Shot, Source, Tier, Wanted};
 use tdl_metadata::catalog::{Ask as Catalog, Event as Told};
 use tdl_metadata::covers::Pixels;
 use tdl_metadata::{Ask as Cards, Failure as Refused};
@@ -27,7 +27,7 @@ use tdl_telegram::{
 
 use crate::account;
 use crate::assistant::{self, Answer, Trouble};
-use crate::finder::{Ask, Details, Found, Request};
+use crate::finder::{Ask, Cover, Details, Found, Request, Subject};
 use crate::format::{bytes, count, duration, tidy};
 use crate::hints::{Hint, Hints};
 use crate::prefs::{MIN_HEIGHT, MIN_WIDTH, Prefs};
@@ -131,11 +131,15 @@ pub(crate) struct Ui {
     catalog: Option<Sender<Catalog>>,
     token_file: PathBuf,
     /// El cómic cuya ficha se está viendo.
-    seen: Option<Wanted>,
+    seen: Option<Subject>,
     details: Details,
     quest: Quest,
-    /// Portadas de la lista. `None`: se ha mirado y todavía no la hay.
-    thumbs: HashMap<Wanted, Option<Image>>,
+    /// Portadas de la lista que ya se han mirado, las haya o no.
+    thumbs: HashMap<Wanted, Thumb>,
+    /// Imágenes de Telegram ya pedidas: chat y mensaje. No se repiten.
+    asked: HashSet<(i64, i64)>,
+    /// De ellas, las que han llegado o no existen.
+    arrived: HashSet<(i64, i64)>,
     /// Primera fila que se ve y cuántas caben.
     view: (usize, usize),
     /// Al pasar deprisa por la lista no se pide nada.
@@ -163,6 +167,26 @@ enum Quest {
     Over,
     /// No se puede preguntar hasta entonces.
     Until(Instant),
+}
+
+/// La portada de una fila.
+#[derive(Default)]
+struct Thumb {
+    image: Option<Image>,
+    items: Vec<i64>,
+    /// La de Telegram, si falta por bajar.
+    shot: Option<Shot>,
+    settled: bool,
+    /// Es justo la que se publicó con él.
+    posted: bool,
+}
+
+fn subject(r: &ResultGroup) -> Subject {
+    let parts = r.sources.iter().flat_map(|s| &s.parts);
+    Subject {
+        wanted: Wanted::of(&r.info),
+        items: parts.map(|p| p.item).take(50).collect(),
+    }
 }
 
 /// Portadas pequeñas que se guardan en memoria: unos 25 kB cada una.
@@ -230,6 +254,8 @@ impl Ui {
             details: Details::default(),
             quest: Quest::default(),
             thumbs: HashMap::new(),
+            asked: HashSet::new(),
+            arrived: HashSet::new(),
             view: (0, 10),
             settle: Timer::default(),
             fetch: Timer::default(),
@@ -477,9 +503,11 @@ impl Ui {
             Event::Sync(s) => self.sync(&s),
             Event::Changed => {
                 let _ = self.finder.send(Ask::Changed);
+                self.look_again();
                 self.tell_cards(Cards::Look);
                 self.tell_catalog(Catalog::Look);
             }
+            Event::Pictures(all) => self.pictures(all),
             Event::Downloads(v) => {
                 let before: Vec<_> = self
                     .downloads
@@ -572,9 +600,12 @@ impl Ui {
         };
         let found = match found {
             Found::Card(w, details) => {
-                if self.seen.as_ref() == Some(&w) {
+                if self.is_seen(&w) {
                     self.details = *details;
                     self.show_card();
+                    if self.details.cover.shot.is_some() {
+                        self.show_missing();
+                    }
                 }
                 return;
             }
@@ -1013,7 +1044,7 @@ impl Ui {
         }
         source.retain(|s| !s.is_empty());
         let cover = (index == 0)
-            .then(|| self.thumbs.get(&Wanted::of(&r.info))?.clone())
+            .then(|| self.thumbs.get(&Wanted::of(&r.info))?.image.clone())
             .flatten();
         Row {
             head: index == 0,
@@ -1210,13 +1241,16 @@ impl Ui {
         match e {
             Told::Cover(w) => {
                 self.ask_card(&w);
-                if self.thumbs.contains_key(&w) {
-                    let _ = self.finder.send(Ask::Covers(vec![w]));
+                if let Some(t) = self.thumbs.get(&w) {
+                    let items = t.items.clone();
+                    let _ = self
+                        .finder
+                        .send(Ask::Covers(vec![Subject { wanted: w, items }]));
                 }
             }
             Told::Issue(w) => self.ask_card(&w),
             Told::Done(w) => {
-                if self.seen.as_ref() == Some(&w) {
+                if self.is_seen(&w) {
                     self.quest = Quest::Over;
                     self.show_card();
                 }
@@ -1277,8 +1311,8 @@ impl Ui {
 
     /// Hay algo nuevo de una serie, o se ha descartado lo que tenía.
     pub(crate) fn card_changed(&mut self, series: &str) {
-        if let Some(w) = self.seen.clone().filter(|w| w.series == series) {
-            self.ask_card(&w);
+        if let Some(s) = self.seen.clone().filter(|s| s.wanted.series == series) {
+            self.ask_card(&s.wanted);
         }
         // El catálogo no depende de las fichas; lo que se busca, sí.
         if !self.query.trim().is_empty() {
@@ -1288,17 +1322,22 @@ impl Ui {
 
     /// Vuelve a leer la ficha, si es la que se ve.
     fn ask_card(&self, w: &Wanted) {
-        if self.seen.as_ref() == Some(w) {
-            let _ = self.finder.send(Ask::Card(w.clone()));
+        if let Some(s) = self.seen.as_ref().filter(|s| s.wanted == *w) {
+            let _ = self.finder.send(Ask::Card(s.clone()));
         }
+    }
+
+    fn is_seen(&self, w: &Wanted) -> bool {
+        self.seen.as_ref().is_some_and(|s| s.wanted == *w)
     }
 
     fn open_card(&mut self, result: usize) {
         let Some(r) = self.outcome.results.get(result) else {
             return;
         };
-        let w = Wanted::of(&r.info);
-        self.seen = Some(w.clone());
+        let of = subject(r);
+        let w = of.wanted.clone();
+        self.seen = Some(of);
         self.details = Details::default();
         self.quest = Quest::Going;
         self.ask_card(&w);
@@ -1308,11 +1347,15 @@ impl Ui {
 
     /// Lo que se ve no es ese cómic: se busca otra edición.
     fn reject_card(&mut self) {
-        let Some(w) = self.seen.clone() else { return };
+        let Some(Subject { wanted: w, .. }) = self.seen.clone() else {
+            return;
+        };
         if let Some(e) = &self.details.edition {
             self.quest = Quest::Going;
             // Sin portada hasta que llegue la de la otra edición.
-            self.thumbs.insert(w.clone(), None);
+            if let Some(t) = self.thumbs.get_mut(&w).filter(|t| !t.posted) {
+                (t.image, t.settled) = (None, false);
+            }
             self.tell_catalog(Catalog::Reject(w, e.id));
             self.show_results();
         } else if let Some(card) = &self.details.card {
@@ -1333,39 +1376,79 @@ impl Ui {
     }
 
     /// Los cómics que hay ahora en pantalla.
-    fn in_view(&self) -> Vec<Wanted> {
+    fn in_view(&self) -> Vec<Subject> {
         let (top, fit) = self.view;
         let rows = (top..top + fit).map_while(|i| self.rows.row_data(i));
         let heads = rows.filter(|r| r.head);
         heads
             .filter_map(|r| self.outcome.results.get(r.result as usize))
-            .map(|r| Wanted::of(&r.info))
+            .map(subject)
             .collect()
     }
 
     fn read_covers(&mut self) {
         let seen = self.in_view();
         if self.thumbs.len() > THUMBS {
-            self.thumbs.retain(|w, _| seen.contains(w));
+            self.thumbs
+                .retain(|w, _| seen.iter().any(|s| s.wanted == *w));
         }
-        let new: Vec<Wanted> = seen
+        let new: Vec<Subject> = seen
             .into_iter()
-            .filter(|w| !self.thumbs.contains_key(w))
+            .filter(|s| !self.thumbs.contains_key(&s.wanted))
             .collect();
         if new.is_empty() {
             return self.show_missing();
         }
-        for w in &new {
-            self.thumbs.insert(w.clone(), None);
+        for s in &new {
+            self.thumbs.insert(s.wanted.clone(), Thumb::default());
         }
         let _ = self.finder.send(Ask::Covers(new));
     }
 
-    fn covers_read(&mut self, all: Vec<(Wanted, Option<Pixels>)>) {
+    /// Lo que no tenía portada puede tenerla ya: se vuelve a mirar.
+    fn look_again(&mut self) {
+        self.thumbs.retain(|_, t| t.image.is_some());
+        if !self.settle.running() {
+            self.want_covers();
+        }
+    }
+
+    /// Han llegado imágenes de Telegram, o se sabe que no las hay.
+    fn pictures(&mut self, all: Vec<(i64, i64, Option<Vec<u8>>)>) {
+        let mut keep = Vec::new();
+        for (chat, msg, bytes) in all {
+            self.arrived.insert((chat, msg));
+            keep.extend(bytes.map(|b| (chat, msg, b)));
+        }
+        let here = |s: &Shot| keep.iter().any(|k| (k.0, k.1) == (s.chat, s.msg));
+        let waiting = self.thumbs.iter();
+        let again: Vec<Subject> = waiting
+            .filter(|(_, t)| t.shot.as_ref().is_some_and(here))
+            .map(|(w, t)| Subject {
+                wanted: w.clone(),
+                items: t.items.clone(),
+            })
+            .collect();
+        let card = self.details.cover.shot.as_ref().is_some_and(here);
+        let _ = self.finder.send(Ask::Keep(keep));
+        let _ = self.finder.send(Ask::Covers(again));
+        if card && let Some(s) = &self.seen {
+            let _ = self.finder.send(Ask::Card(s.clone()));
+        }
+    }
+
+    fn covers_read(&mut self, all: Vec<(Subject, Cover)>) {
         let mut any = false;
-        for (w, p) in all {
-            any |= p.is_some();
-            self.thumbs.insert(w, p.as_ref().map(picture));
+        for (of, c) in all {
+            any |= c.pixels.is_some();
+            let new = Thumb {
+                image: c.pixels.as_ref().map(picture),
+                items: of.items,
+                shot: c.shot,
+                settled: c.settled,
+                posted: c.posted,
+            };
+            self.thumbs.insert(of.wanted, new);
         }
         if any {
             for i in 0..self.rows.row_count() {
@@ -1377,20 +1460,23 @@ impl Ui {
 
     /// Pone a una fila su portada, si ya se tiene.
     fn dress(&self, i: usize) {
-        let Some(mut row) = self.rows.row_data(i).filter(|r| r.head && !r.has_cover) else {
+        let Some(mut row) = self.rows.row_data(i).filter(|r| r.head) else {
             return;
         };
         let Some(r) = self.outcome.results.get(row.result as usize) else {
             return;
         };
-        if let Some(Some(image)) = self.thumbs.get(&Wanted::of(&r.info)) {
+        let known = self.thumbs.get(&Wanted::of(&r.info));
+        if let Some(image) = known.and_then(|t| t.image.as_ref())
+            && (!row.has_cover || row.cover != *image)
+        {
             row.cover = image.clone();
             row.has_cover = true;
             self.rows.set_row_data(i, row);
         }
     }
 
-    /// Dice al catálogo qué portadas de las que se ven faltan.
+    /// Pide a Telegram y al catálogo las portadas que faltan de lo que se ve.
     fn show_missing(&self) {
         let wait = Duration::from_millis(700);
         self.fetch.start(TimerMode::SingleShot, wait, || {
@@ -1398,11 +1484,31 @@ impl Ui {
         });
     }
 
-    fn fetch_missing(&self) {
-        let mut seen = self.in_view();
-        seen.retain(|w| matches!(self.thumbs.get(w), Some(None)));
+    fn fetch_missing(&mut self) {
+        let seen = self.in_view();
+        let shown = seen.iter().filter_map(|s| self.thumbs.get(&s.wanted));
+        let shots = shown.filter_map(|t| t.shot).chain(self.details.cover.shot);
+        let mut wanted: Vec<(i64, i64)> = shots.map(|s| (s.chat, s.msg)).collect();
+        wanted.retain(|s| !self.arrived.contains(s));
+        wanted.sort_unstable();
+        wanted.dedup();
+        if let Some(e) = self.engine.get()
+            && (!wanted.is_empty() || self.asked != self.arrived)
+        {
+            self.asked.clone_from(&self.arrived);
+            self.asked.extend(&wanted);
+            e.pictures(wanted);
+        }
+        // La del catálogo sobra si va a llegar una que es justo la suya.
+        let open = |s: &Subject| {
+            self.thumbs.get(&s.wanted).is_some_and(|t| {
+                let coming = |s: Shot| s.exact && !self.arrived.contains(&(s.chat, s.msg));
+                !t.settled && !t.shot.is_some_and(coming)
+            })
+        };
+        let all = seen.iter().filter(|s| open(s));
         self.tell_catalog(Catalog::Show {
-            all: seen,
+            all: all.map(|s| s.wanted.clone()).collect(),
             browsing: self.query.trim().is_empty(),
         });
     }
@@ -1415,17 +1521,19 @@ impl Ui {
     }
 
     fn show_card(&self) {
-        let Some(w) = &self.seen else { return };
+        let Some(Subject { wanted: w, .. }) = &self.seen else {
+            return;
+        };
         let d = &self.details;
         let mut card = Card {
             title: w.title.as_str().into(),
             ..Card::default()
         };
-        if let Some(p) = &d.cover {
+        if let Some(p) = &d.cover.pixels {
             card.cover = picture(p);
             card.has_cover = true;
         }
-        let known = d.edition.is_some() || d.card.is_some() || d.cover.is_some();
+        let known = d.edition.is_some() || d.card.is_some() || d.cover.pixels.is_some();
         let progress = match &self.quest {
             _ if !self.cards_on => String::new(),
             Quest::Going => "Buscándolo en el catálogo…".into(),
@@ -1452,7 +1560,7 @@ impl Ui {
                 progress.into()
             };
         } else {
-            let whole = d.issue.as_ref().is_some_and(|i| i.detailed) && d.cover.is_some();
+            let whole = d.issue.as_ref().is_some_and(|i| i.detailed) && d.cover.pixels.is_some();
             if whole {
                 card.offer = false;
             } else {
@@ -1689,6 +1797,7 @@ impl Ui {
     }
 
     fn sync(&mut self, s: &SyncStatus) {
+        self.look_again();
         if s.indexed != self.indexed {
             let first = self.indexed == 0 || s.indexed == 0;
             self.indexed = s.indexed;

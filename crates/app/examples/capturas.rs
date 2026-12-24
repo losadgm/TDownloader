@@ -414,6 +414,34 @@ async fn updates(app: &App, out: &Path) {
     assert!(!app.get_restart());
 }
 
+/// Lo que se publicó con imagen la enseña, sin pasar por el catálogo.
+async fn posted(app: &App, out: &Path) {
+    clear(app);
+    app.invoke_set_cards(false);
+    write(app, "corto maltes balada");
+    until(app, "la imagen del enlace", || {
+        let first = app.get_rows().row_data(0);
+        first.is_some_and(|r| r.title.contains("balada") && r.has_cover)
+    })
+    .await;
+    app.invoke_show_card(0);
+    until(app, "también en su ficha", || {
+        app.get_card_open() && app.get_card().has_cover
+    })
+    .await;
+    clear(app);
+    write(app, "blacksad");
+    until(app, "la foto que encabeza la serie", || {
+        let rows: Vec<_> = app.get_rows().iter().filter(|r| r.head).collect();
+        rows.len() >= 3 && rows.iter().take(3).all(|r| r.has_cover)
+    })
+    .await;
+    sleep(200).await;
+    save(app, out, "6k-imagen-de-telegram");
+    app.invoke_close_card();
+    app.invoke_set_cards(true);
+}
+
 /// La ficha de una serie: se busca por otro título, se abre y se descarta.
 async fn card(app: &App, out: &Path) {
     clear(app);
@@ -692,6 +720,7 @@ async fn tour(app: App, out: PathBuf) {
     })
     .await;
     save(&app, &out, "6b-sinopsis");
+    posted(&app, &out).await;
     card(&app, &out).await;
     model(&app, &out).await;
     write(&app, "akira");

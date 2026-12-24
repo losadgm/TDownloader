@@ -115,6 +115,13 @@ pub trait Telegram: Send + Sync + 'static {
         before: Option<i64>,
         limit: usize,
     ) -> impl Future<Output = ApiResult<Page>> + Send;
+    /// Las imágenes que llevan esos mensajes, en tamaño de portada. Falta la de
+    /// quien no tenga.
+    fn pictures(
+        &self,
+        chat: i64,
+        msgs: &[i64],
+    ) -> impl Future<Output = ApiResult<Vec<(i64, Vec<u8>)>>> + Send;
     fn next_update(&self) -> impl Future<Output = ApiResult<Update>> + Send;
     /// Contenido del archivo de un mensaje desde `offset`, múltiplo de [`CHUNK`].
     fn download(

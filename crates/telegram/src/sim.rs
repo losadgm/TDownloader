@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use tdl_core::{FileInfo, Message};
+use tdl_core::{FileInfo, Message, Picture};
 
 use crate::api::{
     ApiError, ApiResult, CHUNK, ChatInfo, ChatKind, Chunks, History, Page, SignIn, Telegram,
@@ -256,6 +256,16 @@ impl Telegram for Sim {
         })
     }
 
+    async fn pictures(&self, chat: i64, msgs: &[i64]) -> ApiResult<Vec<(i64, Vec<u8>)>> {
+        self.request().await?;
+        let chats = lock(&self.chats);
+        let c = chats.iter().find(|c| c.info.id == chat);
+        let c = c.ok_or(ApiError::Gone)?;
+        let with = c.messages.iter().filter(|m| m.picture.is_some());
+        let asked = with.filter(|m| msgs.contains(&m.id));
+        Ok(asked.map(|m| (m.id, poster(m.id))).collect())
+    }
+
     async fn next_update(&self) -> ApiResult<Update> {
         let mut waited = Duration::ZERO;
         let step = Duration::from_millis(100);
@@ -324,6 +334,27 @@ pub fn text(id: i64, date: i64, text: &str) -> Message {
 
 const DEMO_NEWS: i64 = -1001;
 
+/// Una portada distinta para cada mensaje: franjas de un color.
+fn poster(msg: i64) -> Vec<u8> {
+    let (w, h) = (120_u32, 180_u32);
+    let base = [
+        60 + msg * 37 % 180,
+        60 + msg * 71 % 180,
+        60 + msg * 113 % 180,
+    ];
+    let pixels: Vec<u8> = (0..h)
+        .flat_map(|y| std::iter::repeat_n(if y / 20 % 2 == 0 { 2 } else { 3 }, w as usize))
+        .flat_map(|d| base.map(|c| (c * 2 / d) as u8))
+        .collect();
+    let mut out = Vec::new();
+    let mut png = png::Encoder::new(&mut out, w, h);
+    png.set_color(png::ColorType::Rgb);
+    if let Ok(mut to) = png.write_header() {
+        let _ = to.write_image_data(&pixels);
+    }
+    out
+}
+
 /// Una cuenta verosímil: canales de cómics mezclados con la vida normal.
 fn demo_chats() -> Vec<(ChatInfo, Vec<Message>)> {
     use ChatKind::{Channel, Group, Private};
@@ -374,7 +405,7 @@ fn demo_chats() -> Vec<(ChatInfo, Vec<Message>)> {
     }
     b.text("Superman: Hijo Rojo\n¿Y si la nave de Kal-El hubiera caído en la Unión Soviética en lugar de en Kansas?");
     b.file("Superman - Hijo Rojo 01-03 (Completo) [Español].cbr");
-    b.text("Watchmen\nEn 1985, alguien asesina a un superhéroe retirado y sus antiguos compañeros investigan.");
+    b.photo("Watchmen\nEn 1985, alguien asesina a un superhéroe retirado y sus antiguos compañeros investigan.");
     b.file("Watchmen (Completo) [Español].cbz");
     b.file("Batman - Año Uno (Completo) [Español].cbr");
     add(DEMO_NEWS, "Cómics DC en español", Channel, b);
@@ -421,14 +452,14 @@ fn demo_chats() -> Vec<(ChatInfo, Vec<Message>)> {
     {
         b.file(&format!("Astérix - {:02} - {title}.pdf", n + 1));
     }
-    b.text("Blacksad\nUn detective gato investiga crímenes en unos Estados Unidos de los años cincuenta poblados por animales.");
+    b.photo("Blacksad\nUn detective gato investiga crímenes en unos Estados Unidos de los años cincuenta poblados por animales.");
     for (n, title) in ["Un lugar entre las sombras", "Arctic-Nation", "Alma roja"]
         .iter()
         .enumerate()
     {
         b.file(&format!("Blacksad {:02} {title}.cbr", n + 1));
     }
-    b.text("Corto Maltés, la balada del mar salado\nhttps://mega.nz/file/demostracion");
+    b.photo("Corto Maltés, la balada del mar salado\nhttps://mega.nz/file/demostracion");
     for n in 1..=29 {
         b.file(&format!("Corto Maltés - {n:02}.cbr"));
     }
@@ -504,6 +535,12 @@ impl Builder {
     fn text(&mut self, t: &str) {
         let (id, date) = self.next();
         self.messages.push(text(id, date, t));
+    }
+    fn photo(&mut self, t: &str) {
+        self.text(t);
+        if let Some(m) = self.messages.last_mut() {
+            m.picture = Some(Picture::Photo);
+        }
     }
     fn file(&mut self, name: &str) {
         let (id, date) = self.next();

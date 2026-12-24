@@ -15,6 +15,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chacha20poly1305 = "0.11"
 keyring-core = "1"
+# Para las imágenes de la demostración; ya venía con las portadas.
+png = "0.18"
 
 # El llavero de cada sistema, donde queda la clave de la sesión.
 [target.'cfg(target_os = "linux")'.dependencies]

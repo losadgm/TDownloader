@@ -21,6 +21,8 @@ use crate::{lock, recommend};
 /// Archivos recientes que se miran para recomendar un chat.
 const SAMPLE: usize = 50;
 /// Descanso entre chat y chat al recomendar: una cuenta puede tener cientos.
+/// Imágenes que se piden de una vez.
+const SHOTS: usize = 8;
 const BREATH: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -61,6 +63,9 @@ pub enum Event {
     /// Llegaron mensajes nuevos: conviene repetir la búsqueda visible.
     Changed,
     Downloads(Vec<DownloadView>),
+    /// Imágenes pedidas con [`Engine::pictures`]: chat, mensaje y contenido, o
+    /// `None` si no la tiene.
+    Pictures(Vec<(i64, i64, Option<Vec<u8>>)>),
     Error(String),
 }
 
@@ -76,6 +81,9 @@ struct Inner<T: Telegram> {
     sync: Arc<Sync<T>>,
     chats: Mutex<Vec<ChatRow>>,
     analysing: AtomicBool,
+    /// Imágenes por pedir: chat y mensaje.
+    shots: Mutex<Vec<(i64, i64)>>,
+    look: Notify,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     sink: Sink,
 }
@@ -136,6 +144,8 @@ impl<T: Telegram> Engine<T> {
                 sync,
                 chats: Mutex::default(),
                 analysing: AtomicBool::new(false),
+                shots: Mutex::default(),
+                look: Notify::new(),
                 tasks: Mutex::default(),
                 sink,
             }),
@@ -237,9 +247,11 @@ impl<T: Telegram> Engine<T> {
             self.inner.sync.clone(),
         );
         let (sink, me) = (self.inner.sink.clone(), self.clone());
+        let looker = self.clone();
         let tasks = vec![
             self.rt.spawn(async move { e.load_chats().await }),
             self.rt.spawn(sync.run()),
+            self.rt.spawn(async move { looker.look().await }),
             self.rt.spawn(async move {
                 let why = follow.follow(|| sink(Event::Changed)).await;
                 me.lost(&why);
@@ -378,6 +390,37 @@ impl<T: Telegram> Engine<T> {
                 "No se pudo cambiar el chat «{}»: {err}",
                 info.title
             )));
+        }
+    }
+
+    /// Pide las imágenes de estos mensajes. Sustituye a lo que se hubiera pedido
+    /// antes y aún esperase: lo que ya no se ve no hace falta.
+    pub fn pictures(&self, all: Vec<(i64, i64)>) {
+        *lock(&self.inner.shots) = all;
+        self.inner.look.notify_one();
+    }
+
+    async fn look(&self) {
+        loop {
+            let batch: Vec<(i64, i64)> = {
+                let shots = lock(&self.inner.shots);
+                let chat = shots.first().map(|s| s.0);
+                let same = shots.iter().filter(|s| Some(s.0) == chat);
+                same.take(SHOTS).copied().collect()
+            };
+            let Some(&(chat, _)) = batch.first() else {
+                self.inner.look.notified().await;
+                continue;
+            };
+            let msgs: Vec<i64> = batch.iter().map(|s| s.1).collect();
+            let got = patiently(|| self.inner.client.pictures(chat, &msgs), |_| {}).await;
+            if got == Err(ApiError::Expired) {
+                return;
+            }
+            let mut got: HashMap<i64, Vec<u8>> = got.unwrap_or_default().into_iter().collect();
+            lock(&self.inner.shots).retain(|s| !batch.contains(s));
+            let answer = msgs.into_iter().map(|m| (chat, m, got.remove(&m)));
+            self.emit(Event::Pictures(answer.collect()));
         }
     }
 

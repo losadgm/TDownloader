@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-use tdl_core::{Card, Cursor, Edition, Filter, Ideas, Issue, Outcome, Page, Searcher, Wanted};
+use tdl_core::{
+    Card, Cursor, Edition, Filter, Ideas, Issue, Outcome, Page, Searcher, Shot, Wanted,
+};
 use tdl_metadata::covers::{self, Pixels};
 
 pub enum Ask {
@@ -15,11 +17,32 @@ pub enum Ask {
     /// El siguiente tramo del catálogo.
     More,
     /// Lo que se sabe de un cómic.
-    Card(Wanted),
+    Card(Subject),
     /// Portadas pequeñas, para la lista.
-    Covers(Vec<Wanted>),
+    Covers(Vec<Subject>),
+    /// Imágenes recién llegadas de Telegram: chat, mensaje y contenido.
+    Keep(Vec<(i64, i64, Vec<u8>)>),
     /// Hay contenido nuevo: conviene repetir la última consulta.
     Changed,
+}
+
+/// Un cómic y los archivos o enlaces que se tienen de él.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Subject {
+    pub wanted: Wanted,
+    pub items: Vec<i64>,
+}
+
+/// La portada de un cómic, venga de donde venga.
+#[derive(Default)]
+pub struct Cover {
+    pub pixels: Option<Pixels>,
+    /// Imagen de Telegram que aún no se ha bajado.
+    pub shot: Option<Shot>,
+    /// No la hay mejor en el catálogo.
+    pub settled: bool,
+    /// Es la de Telegram, y solo de este cómic.
+    pub posted: bool,
 }
 
 /// Sin texto se pide el catálogo.
@@ -38,7 +61,7 @@ pub struct Details {
     pub issue: Option<Issue>,
     /// Lo que dicen otras fuentes de la serie.
     pub card: Option<Card>,
-    pub cover: Option<Pixels>,
+    pub cover: Cover,
 }
 
 impl Details {
@@ -57,8 +80,7 @@ impl Details {
 pub enum Found {
     Results(Outcome),
     Card(Wanted, Box<Details>),
-    /// Las que ya se tienen, y `None` en las que no.
-    Covers(Vec<(Wanted, Option<Pixels>)>),
+    Covers(Vec<(Subject, Cover)>),
     Catalogue {
         page: Page,
         /// Va a continuación de lo ya enviado; si no, lo sustituye.
@@ -134,18 +156,29 @@ fn run(rx: &Receiver<Ask>, folder: &Path, answer: &dyn Fn(String, Result<Found, 
                     asked = true;
                 }
                 Ask::More => more = true,
-                Ask::Card(w) => {
+                Ask::Card(of) => {
                     if let Some(s) = &searcher {
-                        let known = details(s, folder, &w).map_err(|e| e.to_string());
-                        answer(String::new(), known.map(|d| Found::Card(w, Box::new(d))));
+                        let known = details(s, folder, &of).map_err(|e| e.to_string());
+                        let card = known.map(|d| Found::Card(of.wanted, Box::new(d)));
+                        answer(String::new(), card);
                     }
                 }
                 Ask::Covers(all) => {
-                    let read = all.into_iter().map(|w| {
-                        let cover = covers::load(&covers::path(folder, &w), Some(THUMB));
-                        (w, cover)
+                    let read = all.into_iter().map(|of| {
+                        let cover = cover(searcher.as_ref(), folder, &of, Some(THUMB));
+                        (of, cover)
                     });
                     answer(String::new(), Ok(Found::Covers(read.collect())));
+                }
+                Ask::Keep(all) => {
+                    for (chat, msg, bytes) in all {
+                        let to = covers::posted(folder, chat, msg);
+                        let kept = std::fs::create_dir_all(folder)
+                            .and_then(|()| covers::save(&to, &bytes));
+                        if let Err(e) = kept {
+                            answer(String::new(), Err(e.to_string()));
+                        }
+                    }
                 }
                 Ask::Changed => changed = true,
             }
@@ -178,13 +211,42 @@ fn run(rx: &Receiver<Ask>, folder: &Path, answer: &dyn Fn(String, Result<Found, 
     }
 }
 
-fn details(s: &Searcher, folder: &Path, w: &Wanted) -> tdl_core::Result<Details> {
+/// Primero la imagen con que se publicó, si es solo de ese cómic; luego la del
+/// catálogo, y si no, la que encabeza varios números.
+fn cover(s: Option<&Searcher>, folder: &Path, of: &Subject, most: Option<(u32, u32)>) -> Cover {
+    let shot = s.and_then(|s| s.picture(&of.items).unwrap_or_default());
+    let posted = shot.map(|s| covers::posted(folder, s.chat, s.msg));
+    let own = || covers::load(posted.as_deref()?, most);
+    let known = || covers::load(&covers::path(folder, &of.wanted), most);
+    let missing = shot.filter(|_| posted.as_ref().is_some_and(|p| !p.exists()));
+    let exact = shot.is_some_and(|s| s.exact);
+    if exact && let Some(pixels) = own() {
+        return Cover {
+            pixels: Some(pixels),
+            shot: None,
+            settled: true,
+            posted: true,
+        };
+    }
+    let known = known();
+    let settled = known.is_some();
+    Cover {
+        pixels: known.or_else(own),
+        // Con la del catálogo, la compartida ya no hace falta.
+        shot: missing.filter(|_| exact || !settled),
+        settled,
+        posted: false,
+    }
+}
+
+fn details(s: &Searcher, folder: &Path, of: &Subject) -> tdl_core::Result<Details> {
+    let w = &of.wanted;
     let (edition, issue) = s.issue(w)?.unzip();
     Ok(Details {
         edition,
         issue: issue.flatten(),
         card: s.card(&w.series)?,
-        cover: covers::load(&covers::path(folder, w), None),
+        cover: cover(Some(s), folder, of, None),
     })
 }
 

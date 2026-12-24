@@ -6,6 +6,8 @@
   La sesión se guarda cifrada, con la clave en el llavero del sistema.
 - Lee tus chats, recomienda los que tienen cómics y descarga de ellos. Se puede buscar
   sin conexión en lo ya recogido.
+- La portada es la imagen con la que se publicó el cómic o el enlace; si no tiene, la del
+  catálogo.
 - La demostración sigue disponible con `--demostracion`.
 
 ## 0.2.0

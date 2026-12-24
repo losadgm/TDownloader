@@ -5578,6 +5578,7 @@ dependencies = [
  "grammers-client",
  "grammers-session",
  "keyring-core",
+ "png",
  "rusqlite",
  "serde",
  "serde_json",

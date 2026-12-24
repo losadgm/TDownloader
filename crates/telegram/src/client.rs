@@ -62,6 +62,9 @@ impl Telegram for Client {
     ) -> ApiResult<Page> {
         either!(self, c => c.history(chat, kind, before, limit))
     }
+    async fn pictures(&self, chat: i64, msgs: &[i64]) -> ApiResult<Vec<(i64, Vec<u8>)>> {
+        either!(self, c => c.pictures(chat, msgs))
+    }
     async fn next_update(&self) -> ApiResult<Update> {
         either!(self, c => c.next_update())
     }

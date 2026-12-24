@@ -24,8 +24,13 @@ pub fn path(folder: &Path, w: &Wanted) -> PathBuf {
     folder.join(format!("{hash:016x}.jpg"))
 }
 
+/// Dónde va la imagen con la que se publicó un mensaje.
+pub fn posted(folder: &Path, chat: i64, msg: i64) -> PathBuf {
+    folder.join(format!("t{chat}_{msg}.jpg"))
+}
+
 /// Guarda una imagen recién bajada. Falso si no es una imagen.
-pub(crate) fn save(to: &Path, bytes: &[u8]) -> std::io::Result<bool> {
+pub fn save(to: &Path, bytes: &[u8]) -> std::io::Result<bool> {
     let Some(small) = shrink(bytes) else {
         return Ok(false);
     };
