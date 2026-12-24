@@ -3,6 +3,8 @@
 
 mod finder;
 mod format;
+mod prefs;
+mod theme;
 mod ui;
 
 use std::ffi::OsString;
@@ -14,6 +16,7 @@ use tdl_telegram::engine::index_path;
 use tdl_telegram::sim::SimOptions;
 use tdl_telegram::{Engine, Sim};
 
+use prefs::Prefs;
 pub use ui::*;
 
 pub type Failure = Box<dyn std::error::Error + Send + Sync>;
@@ -64,17 +67,44 @@ impl Options {
 pub fn run(options: Options) -> Result<(), Failure> {
     let running = open(options)?;
     running.app.run()?;
+    if let Err(e) = running.save_layout() {
+        eprintln!("TDownloader: no se pudo guardar la disposición de la ventana: {e}");
+    }
     Ok(())
 }
 
 /// La aplicación en marcha. Al soltarla se detiene todo.
 pub struct Running {
     pub app: App,
+    layout: PathBuf,
     _runtime: tokio::runtime::Runtime,
 }
 
+impl Running {
+    /// Recuerda para la próxima vez el tamaño de la ventana y de sus paneles.
+    pub fn save_layout(&self) -> std::io::Result<()> {
+        let mut now = Prefs::default();
+        ui::with(|ui| now = ui.prefs(&self.app));
+        now.save(&self.layout)
+    }
+}
+
 pub fn open(options: Options) -> Result<Running, Failure> {
+    let layout = options.data.join("ventana.conf");
+    let prefs = Prefs::load(&layout);
+    // Leer el tema del escritorio cuesta unos 50 ms: mientras, se va creando la ventana.
+    let theme = theme::Loader::start();
+    // Con él, el escritorio encuentra el icono y agrupa las ventanas.
+    let _ = slint::set_xdg_app_id("tdownloader");
+
     let app = App::new()?;
+    theme.finish(&app);
+    app.set_sidebar_open(prefs.sidebar_open);
+    app.set_side_width(prefs.side_width);
+    app.set_panel_open(prefs.panel_open);
+    app.set_panel_width(prefs.panel_width);
+    app.window()
+        .set_size(slint::LogicalSize::new(prefs.width, prefs.height));
     app.set_version(env!("CARGO_PKG_VERSION").into());
     app.set_banner("Modo demostración: los chats y los archivos son inventados.".into());
     app.set_login_help(
@@ -91,8 +121,11 @@ pub fn open(options: Options) -> Result<Running, Failure> {
 
     let finder = finder::start(|text, found| on_ui(move |ui| ui.found(&text, found)));
     let slot = Arc::new(std::sync::OnceLock::new());
-    Ui::install(&app, slot.clone(), finder.clone());
+    Ui::install(&app, slot.clone(), finder.clone(), &prefs);
     app.show()?;
+    slint::Timer::single_shot(std::time::Duration::ZERO, || {
+        ui::with(|ui| ui.check_scale())
+    });
 
     let handle = runtime.handle().clone();
     runtime.spawn_blocking(move || {
@@ -111,6 +144,7 @@ pub fn open(options: Options) -> Result<Running, Failure> {
     });
     Ok(Running {
         app,
+        layout,
         _runtime: runtime,
     })
 }

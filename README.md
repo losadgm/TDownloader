@@ -19,7 +19,9 @@ En la demostración vale cualquier teléfono, el código es `12345` y la contras
 
 - `crates/core`: interpreta nombres de archivo, mantiene el índice y busca. Sin red.
 - `crates/telegram`: acceso, ingesta, descargas y el Telegram simulado.
-- `crates/app`: la ventana, en Slint.
+- `crates/app`: la ventana, en Slint. Comparte diseño con YT-MPV: `ui/theme.slint`,
+  `ui/widgets.slint` y `src/theme` vienen de allí, y conviene llevar los retoques
+  de uno a otro.
 
 ## Herramientas
 
@@ -30,7 +32,12 @@ cargo run --release -p tdl-core --example probar -- nombres.txt "batman 5"
 # Rendimiento con 500.000 archivos (cerca de 1 min)
 cargo run --release -p tdl-core --example bench -- 500000
 # Recorrido automático de la aplicación con capturas
-xvfb-run cargo run -p tdownloader --example capturas -- CARPETA
+xvfb-run cargo run --profile medir -p tdownloader --example capturas -- CARPETA
 ```
 
 La interfaz se dibuja con la CPU. Con `--features gpu` usa OpenGL.
+
+Atajos: Ctrl+F o Ctrl+L van al buscador; Ctrl con +, - y 0 cambia el tamaño.
+
+Los iconos de `crates/app/ui/icons` son de adwaita-icon-theme, del proyecto GNOME
+(CC-BY-SA-3.0 o LGPL-3).

@@ -1,57 +1,116 @@
-import { Theme, Label, Muted, Action, Bar } from "common.slint";
+import { Palette, AboutSlint } from "std-widgets.slint";
+import { Theme, Icons } from "theme.slint";
+import { Button, ButtonKind, Entry, Icon, Separator, Popover, PanelGrip, ScrollKeys, ScrollArea, ScrollZone } from "widgets.slint";
 import { Login, Stage } from "login.slint";
-import { SearchView, Row, Pick, Fetch } from "search.slint";
-import { DownloadsView, Download, Phase } from "downloads.slint";
+import { SearchView, Row, Fetch } from "search.slint";
+import { DownloadsPanel, Download, Phase } from "panel.slint";
 import { ChatsView, Chat } from "chats.slint";
-import { SettingsView } from "settings.slint";
+import { Sidebar, Pick } from "sidebar.slint";
 
-export { Row, Pick, Fetch, Download, Phase, Chat, Stage }
+export { Theme, Icons, Row, Pick, Fetch, Download, Phase, Chat, Stage }
 
-export enum View { search, downloads, chats, settings }
+export enum View { search, chats }
 
-component Nav inherits Rectangle {
+component MenuRow inherits Rectangle {
     in property <string> text;
-    in property <string> badge;
-    in property <bool> current;
-    callback clicked();
-
-    height: 38px;
+    in property <image> icon;
+    callback activated();
+    height: max(36px, label.preferred-height + 12px);
     border-radius: 6px;
-    background: current ? Theme.card : touch.has-hover ? Theme.hover : transparent;
-    border-width: focus.has-focus ? 2px : 0px;
-    border-color: Theme.accent;
-    accessible-role: tab;
+    background: ta.has-hover ? Theme.flat-hover : #ffffff00;
+    accessible-role: button;
     accessible-label: root.text;
-    accessible-item-selected: root.current;
-    accessible-action-default => { root.clicked(); }
-
-    focus := FocusScope {
-        focus-on-click: false;
-        key-pressed(e) => {
-            if (e.text == Key.Return || e.text == " ") {
-                root.clicked();
-                return accept;
-            }
-            reject
+    accessible-action-default => { root.activated(); }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Icon { source: root.icon; }
+        }
+        label := Text {
+            text: root.text;
+            color: Theme.window-fg;
+            font-size: Theme.font-size;
+            vertical-alignment: center;
+            overflow: elide;
         }
     }
-    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.activated(); }
+    }
+}
+
+// Fila del menú con «−  valor  +».
+component StepperRow inherits Rectangle {
+    in property <string> text;
+    in property <string> value;
+    callback step(int);
+    callback reset();
+    height: max(40px, label.preferred-height + 14px);
     HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
-        Label { text: root.text; font-weight: root.current ? 600 : 400; horizontal-stretch: 1; }
-        if root.badge != "": Muted { text: root.badge; }
+        padding-left: 10px;
+        padding-right: 4px;
+        spacing: 2px;
+        label := Text {
+            text: root.text;
+            color: Theme.window-fg;
+            font-size: Theme.font-size;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        VerticalLayout {
+            alignment: center;
+            Button {
+                kind: ButtonKind.flat;
+                circular: true;
+                show-icon: true;
+                icon: Icons.minus;
+                tooltip: "Reducir";
+                clicked => { root.step(-1); }
+            }
+        }
+        Rectangle {
+            width: 52px;
+            Text {
+                text: root.value;
+                color: Theme.window-fg;
+                font-size: Theme.small-size;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.reset(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Button {
+                kind: ButtonKind.flat;
+                circular: true;
+                show-icon: true;
+                icon: Icons.plus;
+                tooltip: "Ampliar";
+                clicked => { root.step(1); }
+            }
+        }
     }
 }
 
 export component App inherits Window {
     title: "TDownloader";
-    preferred-width: 1000px;
-    preferred-height: 680px;
-    min-width: 720px;
-    min-height: 460px;
-    background: Theme.window;
-    default-font-size: 14px;
+    icon: @image-url("tdownloader.svg");
+    preferred-width: 1180px;
+    preferred-height: 720px;
+    min-width: 640px;
+    min-height: 400px;
+    background: Theme.window-bg;
+    default-font-family: Theme.font-family;
+    default-font-size: Theme.font-size;
 
     in-out property <View> view: View.search;
 
@@ -65,6 +124,7 @@ export component App inherits Window {
 
     // Búsqueda
     in property <[Row]> rows;
+    in property <bool> single;
     in property <[Pick]> picks;
     in property <bool> any-picked;
     in property <string> note;
@@ -85,6 +145,7 @@ export component App inherits Window {
     in property <bool> can-pause;
     in property <bool> can-resume;
     in property <bool> can-clear;
+    in property <string> download-folder;
     callback pause(int);
     callback resume(int);
     callback remove(int);
@@ -93,6 +154,8 @@ export component App inherits Window {
     callback pause-all();
     callback resume-all();
     callback clear-done();
+    callback choose-folder();
+    callback open-folder();
 
     // Chats
     in property <[Chat]> chats;
@@ -103,102 +166,378 @@ export component App inherits Window {
     callback filter-chats(string);
     callback select-chat(string, bool);
 
-    // Ajustes
-    in property <string> download-folder;
+    // Menú
     in property <int> parallel: 3;
     in property <int> max-parallel: 8;
     in property <string> account;
     in property <string> version;
-    callback set-folder(string);
-    callback choose-folder();
     callback set-parallel(int);
     callback sign-out();
+    property <bool> about-open;
 
-    // Barra lateral
+    // Avance de la ingesta
     in property <string> sync-text;
     in property <string> sync-detail;
     in property <float> sync-progress: -1;
     in property <string> banner;
-    in-out property <string> error;
 
+    // Disposición: la recuerda la aplicación entre sesiones.
+    in-out property <bool> sidebar-open: true;
+    in-out property <float> side-width: 236;
+    in-out property <bool> panel-open: true;
+    in-out property <float> panel-width: 390;
+    in property <float> zoom: 1;
+    callback change-zoom(int);
+
+    // Cambia con la escala de la ventana (otra pantalla, por ejemplo).
+    property <float> scale: 1px / 1phx;
+    changed scale => { root.scale-changed(); }
+    callback scale-changed();
+
+    // El sistema manda sobre los colores solo donde no hay un tema que leer.
+    in property <bool> follow-system;
+    out property <bool> system-dark: root.follow-system && Palette.color-scheme == ColorScheme.dark;
+    changed system-dark => { root.system-dark-changed(root.system-dark); }
+    callback system-dark-changed(bool);
+    property <bool> theme-dark: Theme.dark;
+    changed theme-dark => { root.sync-palette(); }
+    function sync-palette() {
+        if !root.follow-system {
+            Palette.color-scheme = root.theme-dark ? ColorScheme.dark : ColorScheme.light;
+        }
+    }
+    init => {
+        root.sync-palette();
+        root.system-dark-changed(root.system-dark);
+    }
+
+    // --- Avisos ---------------------------------------------------------------
+    out property <string> toast-text;
+    public function show-toast(text: string) {
+        root.toast-text = text;
+        toast-timer.running = false;
+        toast-timer.running = true;
+    }
+    toast-timer := Timer {
+        interval: 5s;
+        running: false;
+        triggered => {
+            root.toast-text = "";
+            self.running = false;
+        }
+    }
+
+    public function focus-search() {
+        field.focus();
+        field.select-all();
+    }
     changed stage => {
-        if (root.stage == Stage.inside && root.view == View.search) { search-view.focus-field(); }
+        if (root.stage == Stage.inside && root.view == View.search) { field.focus(); }
     }
     changed view => {
-        if (root.view == View.search) { search-view.focus-field(); }
+        if (root.view == View.search) { field.focus(); } else { keys.focus(); }
     }
 
-    HorizontalLayout {
+    property <length> panel-w: max(300px, root.panel-width * 1px);
+    // Al estrechar la ventana el panel cede sitio al contenido.
+    changed width => {
+        root.panel-width = max(300, min(root.panel-width, root.width / 1px - 320));
+    }
+
+    function scroll-key(key: string) -> bool {
+        if ScrollKeys.delta(key, 1px) == 0px {
+            return false;
+        }
+        ScrollKeys.send(ScrollKeys.hovered, key);
+        true
+    }
+
+    keys := FocusScope {
         visible: root.stage == Stage.inside;
-        Rectangle {
-            width: 208px;
-            background: Theme.side;
-            VerticalLayout {
-                padding: 12px;
-                spacing: 4px;
-                Text {
-                    text: "TDownloader";
-                    color: Theme.text;
-                    font-size: 16px;
-                    font-weight: 700;
-                    height: 40px;
-                    vertical-alignment: center;
+        // Estas teclas no hacen nada en un campo de una línea: desplazan la
+        // lista aunque el campo tenga el foco.
+        capture-key-pressed(e) => {
+            if !e.modifiers.control && !e.modifiers.alt
+                && (e.text == Key.PageUp || e.text == Key.PageDown || e.text == Key.UpArrow || e.text == Key.DownArrow)
+                && root.scroll-key(e.text) {
+                return accept;
+            }
+            reject
+        }
+        key-pressed(e) => {
+            if e.modifiers.control && (e.text == "l" || e.text == "L" || e.text == "f" || e.text == "F") {
+                root.focus-search();
+                return accept;
+            }
+            if e.modifiers.control && (e.text == "+" || e.text == "=") {
+                root.change-zoom(1);
+                return accept;
+            }
+            if e.modifiers.control && e.text == "-" {
+                root.change-zoom(-1);
+                return accept;
+            }
+            if e.modifiers.control && e.text == "0" {
+                root.change-zoom(0);
+                return accept;
+            }
+            if !e.modifiers.control && !e.modifiers.alt && root.scroll-key(e.text) {
+                return accept;
+            }
+            reject
+        }
+
+        VerticalLayout {
+            // --- Barra de cabecera ------------------------------------------
+            Rectangle {
+                height: 52px;
+                background: Theme.headerbar-bg;
+                HorizontalLayout {
+                    padding: 8px;
+                    padding-left: 10px;
+                    spacing: 6px;
+                    Button {
+                        // Sin sitio, la barra está plegada en cualquier caso.
+                        enabled: sidebar.fits;
+                        kind: ButtonKind.flat;
+                        show-icon: true;
+                        icon: Icons.sidebar;
+                        tooltip: root.sidebar-open ? "Plegar la barra lateral" : "Desplegar la barra lateral";
+                        clicked => { root.sidebar-open = !root.sidebar-open; }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                    }
+                    field := Entry {
+                        max-width: 760px;
+                        horizontal-stretch: 6;
+                        clearable: true;
+                        cleared => {
+                            self.focus();
+                            root.search("");
+                        }
+                        placeholder: "Título, serie y número, o algo de su sinopsis…";
+                        show-icon: true;
+                        icon: Icons.search;
+                        // Tras Intro, las teclas recorren los resultados.
+                        accepted(t) => {
+                            root.view = View.search;
+                            root.search(t);
+                            keys.focus();
+                        }
+                        edited(t) => {
+                            root.view = View.search;
+                            root.search(t);
+                        }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                    }
+                    Rectangle {
+                        width: 34px;
+                        Button {
+                            width: 100%;
+                            height: 100%;
+                            kind: ButtonKind.flat;
+                            show-icon: true;
+                            icon: Icons.download;
+                            checked: root.panel-open;
+                            tooltip: root.downloads-badge != "" ? "Descargas (" + root.downloads-badge + " pendientes)" : "Descargas";
+                            clicked => { root.panel-open = !root.panel-open; }
+                        }
+                        if root.downloads-badge != "": Rectangle {
+                            x: parent.width - self.width + 3px;
+                            y: -2px;
+                            height: 16px;
+                            width: max(16px, count.preferred-width + 8px);
+                            border-radius: 8px;
+                            background: Theme.accent-bg;
+                            count := Text {
+                                text: root.downloads-badge;
+                                color: Theme.accent-fg;
+                                font-size: 10px;
+                                font-weight: 700;
+                                accessible-role: none;
+                            }
+                        }
+                    }
+                    Button {
+                        kind: ButtonKind.flat;
+                        show-icon: true;
+                        icon: Icons.menu;
+                        tooltip: "Menú principal";
+                        clicked => { menu.show(); }
+                    }
                 }
-                Nav { text: "Buscar"; current: root.view == View.search; clicked => { root.view = View.search; } }
-                Nav { text: "Descargas"; badge: root.downloads-badge; current: root.view == View.downloads; clicked => { root.view = View.downloads; } }
-                Nav { text: "Chats"; badge: root.selected-count > 0 ? root.selected-count : ""; current: root.view == View.chats; clicked => { root.view = View.chats; } }
-                Nav { text: "Ajustes"; current: root.view == View.settings; clicked => { root.view = View.settings; } }
-                Rectangle { vertical-stretch: 1; }
-                Muted { text: root.sync-text; }
-                if root.sync-progress >= 0: Bar { value: root.sync-progress; }
-                Muted { text: root.sync-detail; }
-                if root.banner != "": Rectangle {
-                    background: Theme.notice;
-                    border-radius: 6px;
-                    VerticalLayout {
-                        padding: 8px;
-                        Text { text: root.banner; color: Theme.text; font-size: 12px; wrap: word-wrap; }
+                Separator { y: parent.height - 1px; }
+
+                menu := PopupWindow {
+                    x: parent.width - self.width - 10px;
+                    y: parent.height - 2px;
+                    // Más ancho con letra grande (sin salirse de la ventana).
+                    width: min(parent.width - 20px, max(290px, Theme.font-size * 19.5));
+                    // Los botones de «−» y «+» se pulsan varias veces seguidas.
+                    close-policy: PopupClosePolicy.close-on-click-outside;
+                    Popover {
+                        VerticalLayout {
+                            padding: 6px;
+                            HorizontalLayout {
+                                padding: 8px;
+                                padding-left: 10px;
+                                spacing: 10px;
+                                Rectangle {
+                                    width: 32px;
+                                    height: 32px;
+                                    border-radius: 16px;
+                                    background: Theme.button-bg;
+                                    Icon { source: Icons.avatar; color: Theme.faint-fg; }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Text {
+                                        text: root.account;
+                                        color: Theme.window-fg;
+                                        font-size: Theme.font-size;
+                                        font-weight: 600;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: "Sesión iniciada";
+                                        color: Theme.dim-fg;
+                                        font-size: Theme.caption-size;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Button {
+                                        text: "Salir";
+                                        kind: ButtonKind.flat;
+                                        tooltip: "Cerrar la sesión (el índice y las descargas se conservan)";
+                                        clicked => {
+                                            menu.close();
+                                            root.sign-out();
+                                        }
+                                    }
+                                }
+                            }
+                            Separator { }
+                            StepperRow {
+                                text: "Texto e iconos";
+                                value: round(root.zoom * 100) + " %";
+                                step(d) => { root.change-zoom(d); }
+                                reset => { root.change-zoom(0); }
+                            }
+                            StepperRow {
+                                text: "Descargas a la vez";
+                                value: root.parallel;
+                                step(d) => { root.set-parallel(clamp(root.parallel + d, 1, root.max-parallel)); }
+                                reset => { root.set-parallel(3); }
+                            }
+                            Separator { }
+                            MenuRow {
+                                text: "Acerca de TDownloader";
+                                icon: Icons.info;
+                                activated => {
+                                    menu.close();
+                                    root.about-open = true;
+                                }
+                            }
+                        }
                     }
                 }
             }
-        }
-        VerticalLayout {
-            horizontal-stretch: 1;
-            if root.error != "": Rectangle {
-                background: Theme.notice;
-                HorizontalLayout {
-                    padding: 10px;
-                    padding-left: 20px;
-                    spacing: 10px;
-                    Text { text: root.error; color: Theme.bad; font-size: 13px; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
-                    Action { text: "Cerrar"; clicked => { root.error = ""; } }
-                }
-            }
-            Rectangle {
+
+            // --- Contenido ---------------------------------------------------
+            HorizontalLayout {
                 vertical-stretch: 1;
-                search-view := SearchView {
-                    visible: root.view == View.search;
-                    width: 100%;
-                    height: 100%;
-                    rows: root.rows;
-                    chats: root.picks;
-                    any-chat-checked: root.any-picked;
-                    note: root.note;
-                    can-show-all: root.can-show-all;
-                    empty-title: root.empty-title;
-                    empty-detail: root.empty-detail;
-                    search(t) => { root.search(t); }
-                    get(r) => { root.get(r); }
-                    toggle(i) => { root.toggle(i); }
-                    show-all => { root.show-all(); }
-                    filter(k) => { root.pick(k); }
-                    filter-none => { root.pick-none(); }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    sidebar := Sidebar {
+                        x: 0;
+                        y: 0;
+                        height: parent.height;
+                        // Con poco sitio, plegada.
+                        fits: parent.width >= 720px;
+                        expanded: root.sidebar-open && self.fits;
+                        open-width: root.side-width * 1px;
+                        section: root.view == View.search ? 0 : 1;
+                        picks: root.picks;
+                        any-picked: root.any-picked;
+                        sync-text: root.sync-text;
+                        sync-detail: root.sync-detail;
+                        sync-progress: root.sync-progress;
+                        notice: root.banner;
+                        section-selected(i) => { root.view = i == 0 ? View.search : View.chats; }
+                        pick(k) => {
+                            root.view = View.search;
+                            root.pick(k);
+                        }
+                        pick-none => {
+                            root.view = View.search;
+                            root.pick-none();
+                        }
+                    }
+                    ScrollZone {
+                        x: sidebar.width;
+                        y: 0;
+                        width: parent.width - sidebar.width;
+                        height: parent.height;
+                        area: ScrollArea.main;
+                        clicked => { keys.focus(); }
+                        if root.view == View.search: SearchView {
+                            width: 100%;
+                            height: 100%;
+                            rows: root.rows;
+                            single: root.single;
+                            any-picked: root.any-picked;
+                            note: root.note;
+                            can-show-all: root.can-show-all;
+                            empty-title: root.empty-title;
+                            empty-detail: root.empty-detail;
+                            get(r) => { root.get(r); }
+                            toggle(i) => { root.toggle(i); }
+                            show-all => { root.show-all(); }
+                            pick-none => { root.pick-none(); }
+                        }
+                        if root.view == View.chats: ChatsView {
+                            width: 100%;
+                            height: 100%;
+                            chats: root.chats;
+                            show-all: root.chats-all;
+                            analysing: root.analysing;
+                            selected-count: root.selected-count;
+                            set-show-all(b) => { root.set-chats-all(b); }
+                            filter(t) => { root.filter-chats(t); }
+                            select(k, b) => { root.select-chat(k, b); }
+                            done => { root.view = View.search; }
+                        }
+                    }
+                    // Tirador de la barra lateral: estrecharla del todo la pliega.
+                    if sidebar.fits: PanelGrip {
+                        x: sidebar.width - self.width / 2;
+                        y: 0;
+                        height: parent.height;
+                        dragged(x) => {
+                            root.sidebar-open = x > 150px;
+                            if root.sidebar-open {
+                                root.side-width = max(190, min(400, x / 1px));
+                            }
+                        }
+                        reset => { root.side-width = 236; }
+                    }
                 }
-                if root.view == View.downloads: DownloadsView {
-                    width: 100%;
-                    height: 100%;
+                if root.panel-open: Rectangle {
+                    width: 1px;
+                    background: Theme.separator;
+                }
+                if root.panel-open: DownloadsPanel {
+                    width: root.panel-w;
                     items: root.downloads;
                     summary: root.downloads-summary;
+                    folder-path: root.download-folder;
                     can-pause: root.can-pause;
                     can-resume: root.can-resume;
                     can-clear: root.can-clear;
@@ -210,34 +549,31 @@ export component App inherits Window {
                     pause-all => { root.pause-all(); }
                     resume-all => { root.resume-all(); }
                     clear-done => { root.clear-done(); }
-                }
-                if root.view == View.chats: ChatsView {
-                    width: 100%;
-                    height: 100%;
-                    chats: root.chats;
-                    show-all: root.chats-all;
-                    analysing: root.analysing;
-                    selected-count: root.selected-count;
-                    set-show-all(b) => { root.set-chats-all(b); }
-                    filter(t) => { root.filter-chats(t); }
-                    select(k, b) => { root.select-chat(k, b); }
-                    done => { root.view = View.search; }
-                }
-                if root.view == View.settings: SettingsView {
-                    width: 100%;
-                    height: 100%;
-                    folder: root.download-folder;
-                    parallel: root.parallel;
-                    max-parallel: root.max-parallel;
-                    account: root.account;
-                    version: root.version;
-                    set-folder(t) => { root.set-folder(t); }
                     choose-folder => { root.choose-folder(); }
-                    set-parallel(n) => { root.set-parallel(n); }
-                    sign-out => { root.sign-out(); }
+                    open-folder => { root.open-folder(); }
                 }
             }
         }
+    }
+
+    // --- Tirador del panel derecho ---------------------------------------------
+    // Arrastrarlo cambia el ancho del panel; llevarlo hasta el borde lo cierra.
+    // Con el panel cerrado queda una pestaña para volver a sacarlo.
+    PanelGrip {
+        visible: root.stage == Stage.inside;
+        open: root.panel-open;
+        height: self.open ? root.height - 52px : 64px;
+        x: self.open ? root.width - root.panel-w - 8px : root.width - self.width;
+        y: self.open ? 52px : 52px + (root.height - 52px - self.height) / 2;
+        dragged(x) => {
+            let w = (root.width - x) / 1px;
+            root.panel-open = w > 170;
+            if w > 170 {
+                root.panel-width = max(300, min(root.width / 1px - 320, w));
+            }
+        }
+        clicked => { root.panel-open = true; }
+        reset => { root.panel-width = 390; }
     }
 
     if root.stage != Stage.inside: Login {
@@ -249,5 +585,97 @@ export component App inherits Window {
         demo-help: root.login-help;
         busy <=> root.login-busy;
         submit(s, t) => { root.login-submit(s, t); }
+    }
+
+    // --- Aviso emergente ------------------------------------------------------
+    if root.toast-text != "": Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - self.height - 24px;
+        width: min(parent.width - 48px, min(640px, toast-label.preferred-width + 40px));
+        height: max(42px, toast-label.preferred-height + 22px);
+        border-radius: 21px;
+        background: Theme.dark ? #3d3d42f2 : #2e2e33f2;
+        drop-shadow-blur: 12px;
+        drop-shadow-color: #00000060;
+        accessible-role: text;
+        accessible-label: root.toast-text;
+        toast-label := Text {
+            text: root.toast-text;
+            color: #ffffff;
+            font-size: Theme.font-size;
+            wrap: word-wrap;
+            vertical-alignment: center;
+            width: parent.width - 40px;
+            horizontal-alignment: center;
+            accessible-role: none;
+        }
+        TouchArea {
+            clicked => { root.toast-text = ""; }
+        }
+    }
+
+    // --- Acerca de ------------------------------------------------------------
+    if root.about-open: Rectangle {
+        background: #00000080;
+        TouchArea {
+            clicked => { root.about-open = false; }
+        }
+        Rectangle {
+            width: 380px;
+            height: about.preferred-height;
+            border-radius: 16px;
+            background: Theme.popover-bg;
+            border-width: 1px;
+            border-color: Theme.border;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000080;
+            TouchArea { }
+            about := VerticalLayout {
+                padding: 28px;
+                spacing: 10px;
+                HorizontalLayout {
+                    alignment: center;
+                    Image {
+                        source: @image-url("tdownloader.svg");
+                        width: 96px;
+                        height: 96px;
+                    }
+                }
+                Text {
+                    text: "TDownloader";
+                    color: Theme.window-fg;
+                    font-size: Theme.large-title-size;
+                    font-weight: 800;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: "Versión " + root.version;
+                    color: Theme.accent;
+                    font-size: Theme.small-size;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: "Buscador y descargador ligero para tus chats de Telegram.\nCliente no oficial: no pertenece a Telegram.\nProyecto personal sin ánimo de lucro.";
+                    color: Theme.dim-fg;
+                    font-size: Theme.small-size;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                Separator { }
+                HorizontalLayout {
+                    alignment: center;
+                    AboutSlint { }
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    padding-top: 6px;
+                    Button {
+                        text: "Cerrar";
+                        pill: true;
+                        clicked => { root.about-open = false; }
+                    }
+                }
+            }
+        }
     }
 }

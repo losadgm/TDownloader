@@ -1,0 +1,262 @@
+// Barra lateral: las secciones y, debajo, los chats del buscador, que al
+// pulsarlos limitan la búsqueda. Plegada, solo las secciones con su icono.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Icons } from "theme.slint";
+import { Icon, Separator, ProgressBar, KeyScroll, ScrollArea, ScrollZone } from "widgets.slint";
+
+export struct Pick { key: string, title: string, initial: string, checked: bool }
+
+component SectionRow inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> selected;
+    in property <bool> compact;
+    callback clicked();
+
+    height: root.compact ? 62px : 40px;
+    border-radius: Theme.radius-large;
+    background: root.selected ? Theme.flat-active : ta.has-hover ? Theme.flat-hover : transparent;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    if !root.compact: HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 20px;
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                source: root.icon;
+                width: 18px;
+                height: 18px;
+            }
+        }
+        Text {
+            text: root.text;
+            vertical-alignment: center;
+            color: Theme.window-fg;
+            font-size: Theme.font-size;
+            font-weight: root.selected ? 700 : 400;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+    }
+    if root.compact: VerticalLayout {
+        alignment: center;
+        spacing: 6px;
+        HorizontalLayout {
+            alignment: center;
+            Icon {
+                source: root.icon;
+                width: 20px;
+                height: 20px;
+            }
+        }
+        Text {
+            text: root.text;
+            horizontal-alignment: center;
+            color: Theme.window-fg;
+            font-size: 10px;
+            font-weight: root.selected ? 700 : 400;
+            overflow: elide;
+        }
+    }
+}
+
+// Chat que limita la búsqueda; sin `initial`, la fila de «Todos».
+component PickRow inherits Rectangle {
+    in property <string> text;
+    in property <string> initial;
+    in property <bool> checked;
+    callback clicked();
+
+    height: 38px;
+    border-radius: Theme.radius-large;
+    background: ta.has-hover ? Theme.flat-hover : transparent;
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.clicked(); }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 16px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 24px;
+                height: 24px;
+                border-radius: 12px;
+                background: root.checked ? Theme.accent-bg : Theme.button-bg;
+                if root.initial != "": Text {
+                    text: root.initial;
+                    color: root.checked ? Theme.accent-fg : Theme.dim-fg;
+                    font-size: Theme.caption-size;
+                    font-weight: 700;
+                }
+                if root.initial == "": Icon {
+                    source: Icons.search;
+                    width: 12px;
+                    height: 12px;
+                    color: root.checked ? Theme.accent-fg : Theme.dim-fg;
+                }
+            }
+        }
+        Text {
+            text: root.text;
+            vertical-alignment: center;
+            color: Theme.window-fg;
+            font-size: Theme.font-size;
+            font-weight: root.checked ? 700 : 400;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+    }
+}
+
+export component Sidebar inherits Rectangle {
+    // Hay sitio para tenerla desplegada.
+    in property <bool> fits: true;
+    in property <bool> expanded: true;
+    // 0 buscar · 1 chats
+    in property <int> section;
+    in property <[Pick]> picks;
+    in property <bool> any-picked;
+    in property <string> sync-text;
+    in property <string> sync-detail;
+    in property <float> sync-progress: -1;
+    in property <string> notice;
+    callback section-selected(int);
+    callback pick(string);
+    callback pick-none();
+
+    // Ancho desplegada.
+    in property <length> open-width: 236px;
+
+    width: root.expanded ? root.open-width : 92px;
+    background: Theme.window-bg;
+
+    ScrollZone {
+        area: ScrollArea.sidebar;
+        VerticalLayout {
+            padding-left: root.expanded ? 12px : 10px;
+            padding-right: self.padding-left;
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing: 2px;
+
+            SectionRow {
+                text: "Buscar";
+                icon: Icons.search;
+                selected: root.section == 0;
+                compact: !root.expanded;
+                clicked => { root.section-selected(0); }
+            }
+            SectionRow {
+                text: "Chats";
+                icon: Icons.chat;
+                selected: root.section == 1;
+                compact: !root.expanded;
+                clicked => { root.section-selected(1); }
+            }
+
+            if root.expanded && root.picks.length > 0: VerticalLayout {
+                vertical-stretch: 1;
+                spacing: 8px;
+                padding-top: 10px;
+                Separator { }
+                HorizontalLayout {
+                    padding-left: 12px;
+                    Text {
+                        text: "Buscar en";
+                        color: Theme.window-fg;
+                        font-size: Theme.font-size;
+                        font-weight: 700;
+                    }
+                }
+                VerticalLayout {
+                    vertical-stretch: 1;
+                    PickRow {
+                        text: "Todos los chats";
+                        checked: !root.any-picked;
+                        clicked => { root.pick-none(); }
+                    }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 38px;
+                        KeyScroll {
+                            area: ScrollArea.sidebar;
+                            content-y <=> list.content-y;
+                            content-height: list.content-height;
+                            visible-height: list.visible-height;
+                        }
+                        list := ListView {
+                            for c in root.picks: PickRow {
+                                text: c.title;
+                                initial: c.initial;
+                                checked: c.checked;
+                                clicked => { root.pick(c.key); }
+                            }
+                        }
+                    }
+                }
+            }
+            if !(root.expanded && root.picks.length > 0): Rectangle {
+                vertical-stretch: 1;
+            }
+
+            if root.sync-progress >= 0: VerticalLayout {
+                padding-bottom: 4px;
+                ProgressBar { progress: root.sync-progress; }
+            }
+            if root.expanded && root.sync-text != "": Text {
+                text: root.sync-text;
+                color: Theme.window-fg;
+                font-size: Theme.small-size;
+                overflow: elide;
+            }
+            if root.expanded && root.sync-detail != "": Text {
+                text: root.sync-detail;
+                color: Theme.dim-fg;
+                font-size: Theme.caption-size;
+                overflow: elide;
+            }
+            if root.expanded && root.notice != "": VerticalLayout {
+                padding-top: 8px;
+                Rectangle {
+                    border-radius: Theme.radius-large;
+                    background: Theme.warning.with-alpha(0.14);
+                    border-width: 1px;
+                    border-color: Theme.warning.with-alpha(0.35);
+                    VerticalLayout {
+                        padding: 10px;
+                        Text {
+                            text: root.notice;
+                            color: Theme.window-fg;
+                            font-size: Theme.caption-size;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Límite con el contenido.
+    Rectangle {
+        x: parent.width - self.width;
+        width: 1px;
+        background: Theme.separator;
+    }
+}

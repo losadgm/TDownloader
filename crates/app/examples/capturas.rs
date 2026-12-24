@@ -39,6 +39,23 @@ async fn sleep(ms: u64) {
     .await;
 }
 
+/// Segundos de procesador gastados hasta ahora; cero si el sistema no lo dice.
+fn cpu() -> f32 {
+    std::fs::read_to_string("/proc/self/stat")
+        .ok()
+        .and_then(|s| {
+            let after = s.rsplit_once(')')?.1;
+            let n: Vec<f32> = after
+                .split_whitespace()
+                .skip(11)
+                .take(2)
+                .filter_map(|x| x.parse().ok())
+                .collect();
+            Some(n.iter().sum::<f32>() / 100.0)
+        })
+        .unwrap_or_default()
+}
+
 async fn until(app: &App, what: &str, ok: impl Fn() -> bool) {
     let start = Instant::now();
     while !ok() {
@@ -79,6 +96,92 @@ fn click(app: &App, x: f32, y: f32) {
         .dispatch_event(WindowEvent::PointerPressed { position, button });
     app.window()
         .dispatch_event(WindowEvent::PointerReleased { position, button });
+}
+
+/// Arrastra de un punto a otro, como quien mueve un tirador.
+async fn drag(app: &App, from: (f32, f32), to: (f32, f32)) {
+    let button = PointerEventButton::Left;
+    let at =
+        |t: f32| LogicalPosition::new(from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+    let w = app.window();
+    w.dispatch_event(WindowEvent::PointerMoved { position: at(0.0) });
+    w.dispatch_event(WindowEvent::PointerPressed {
+        position: at(0.0),
+        button,
+    });
+    for i in 1..=10 {
+        w.dispatch_event(WindowEvent::PointerMoved {
+            position: at(i as f32 / 10.0),
+        });
+        sleep(20).await;
+    }
+    w.dispatch_event(WindowEvent::PointerReleased {
+        position: at(1.0),
+        button,
+    });
+    sleep(200).await;
+}
+
+/// Tiradores, plegado de los paneles, ampliación y menú.
+async fn layout(app: &App, out: &Path) {
+    let (w, h) = (1180.0, 720.0);
+    let middle = 52.0 + (h - 52.0) / 2.0;
+    drag(app, (236.0, middle), (300.0, middle)).await;
+    assert_eq!(
+        app.get_side_width(),
+        300.0,
+        "el tirador izquierdo no ensancha"
+    );
+    drag(app, (300.0, middle), (80.0, middle)).await;
+    assert!(!app.get_sidebar_open(), "el tirador izquierdo no pliega");
+    save(app, out, "11-barra-plegada");
+    drag(app, (92.0, middle), (236.0, middle)).await;
+    assert!(app.get_sidebar_open(), "el tirador izquierdo no despliega");
+    app.set_side_width(236.0);
+
+    drag(app, (w - 391.0, middle), (w - 500.0, middle)).await;
+    assert_eq!(
+        app.get_panel_width(),
+        500.0,
+        "el tirador derecho no ensancha"
+    );
+    drag(app, (w - 501.0, middle), (w - 60.0, middle)).await;
+    assert!(!app.get_panel_open(), "el tirador derecho no cierra");
+    save(app, out, "12-panel-cerrado");
+    click(app, w - 5.0, middle);
+    sleep(200).await;
+    assert!(app.get_panel_open(), "la pestaña no abre el panel");
+    app.set_panel_width(390.0);
+
+    app.invoke_change_zoom(1);
+    sleep(300).await;
+    assert_eq!(app.get_zoom(), 1.1);
+    app.invoke_change_zoom(1);
+    sleep(300).await;
+    save(app, out, "13-ampliada");
+    app.invoke_change_zoom(0);
+    sleep(300).await;
+    assert_eq!(app.window().scale_factor(), 1.0);
+
+    click(app, w - 25.0, 26.0);
+    sleep(300).await;
+    save(app, out, "14-menu");
+    // Fuera del menú, para cerrarlo.
+    click(app, 600.0, 600.0);
+    app.invoke_show_toast("No se pudo abrir «/una/carpeta»: no existe".into());
+    sleep(200).await;
+    save(app, out, "15-aviso");
+
+    app.window().set_size(slint::LogicalSize::new(640.0, 400.0));
+    sleep(500).await;
+    save(app, out, "16-minima");
+    app.window().set_size(slint::LogicalSize::new(w, h));
+    sleep(500).await;
+    assert!(
+        app.get_panel_width() < 390.0,
+        "el panel no cede sitio en una ventana estrecha"
+    );
+    app.set_panel_width(390.0);
 }
 
 fn save(app: &App, folder: &Path, name: &str) {
@@ -131,7 +234,7 @@ async fn tour(app: App, out: PathBuf) {
     sleep(300).await;
     save(&app, &out, "4-todos-los-chats");
     // «Buscar», en la barra lateral.
-    click(&app, 60.0, 70.0);
+    click(&app, 60.0, 84.0);
     assert!(
         app.get_view() == View::Search,
         "la barra lateral no responde"
@@ -191,8 +294,9 @@ async fn tour(app: App, out: PathBuf) {
     })
     .await;
     save(&app, &out, "7-serie");
-    app.set_view(View::Downloads);
+    let before = cpu();
     sleep(2500).await;
+    println!("CPU descargando: {:.0} %", (cpu() - before) / 2.5 * 100.0);
     let id = app.get_downloads().row_data(1).unwrap().id;
     app.invoke_pause(id);
     sleep(1200).await;
@@ -203,9 +307,14 @@ async fn tour(app: App, out: PathBuf) {
     })
     .await;
     save(&app, &out, "9-terminadas");
-    app.set_view(View::Settings);
+    let picks = app.get_picks();
+    assert!(picks.row_count() > 1);
+    app.invoke_pick(picks.row_data(0).unwrap().key);
     sleep(300).await;
-    save(&app, &out, "10-ajustes");
+    assert!(app.get_any_picked());
+    save(&app, &out, "10-filtro");
+    app.invoke_pick_none();
+    layout(&app, &out).await;
     slint::quit_event_loop().unwrap();
 }
 
@@ -213,11 +322,16 @@ fn main() {
     let out = PathBuf::from(std::env::args().nth(1).expect("falta la carpeta de salida"));
     std::fs::create_dir_all(&out).expect("carpeta de salida");
     let data = tempfile::tempdir().expect("carpeta temporal");
+    // Restos de una sesión anterior: se abre con ellos.
+    let layout = data.path().join("ventana.conf");
+    std::fs::write(&layout, "barra_ancho = 236\npanel_ancho = 401\n").unwrap();
     let options = Options {
         data: data.path().into(),
         downloads: data.path().join("descargas"),
     };
     let running = tdownloader::open(options).expect("la aplicación no abre");
+    assert_eq!(running.app.get_panel_width(), 401.0);
+    running.app.set_panel_width(390.0);
     let finished = Rc::new(std::cell::Cell::new(false));
     let (app, f) = (running.app.clone_strong(), finished.clone());
     slint::spawn_local(async move {
@@ -227,5 +341,11 @@ fn main() {
     .unwrap();
     slint::run_event_loop().unwrap();
     assert!(finished.get(), "el recorrido no terminó");
+    running.save_layout().unwrap();
+    let saved = std::fs::read_to_string(layout).unwrap();
+    assert!(
+        saved.contains("ancho = 1180\n") && saved.contains("panel_ancho = 390\n"),
+        "{saved}"
+    );
     println!("recorrido completo");
 }

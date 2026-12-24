@@ -12,3 +12,10 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Optimizado pero rápido de compilar: para las capturas y para medir.
+[profile.medir]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true

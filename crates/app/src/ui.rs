@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
 
+use slint::platform::WindowEvent;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 use tdl_core::parser::{is_comic_ext, split_extension};
 use tdl_core::text::fold;
@@ -18,7 +19,8 @@ use tdl_telegram::{
 };
 
 use crate::finder::Ask;
-use crate::format::{bytes, count, duration};
+use crate::format::{bytes, count, duration, tidy};
+use crate::prefs::{MIN_HEIGHT, MIN_WIDTH, Prefs};
 
 slint::include_modules!();
 
@@ -34,7 +36,7 @@ pub(crate) fn on_ui(f: impl FnOnce(&mut Ui) + Send + 'static) {
     let _ = slint::invoke_from_event_loop(move || with(f));
 }
 
-fn with(f: impl FnOnce(&mut Ui)) {
+pub(crate) fn with(f: impl FnOnce(&mut Ui)) {
     UI.with_borrow_mut(|ui| {
         if let Some(ui) = ui {
             f(ui);
@@ -66,10 +68,16 @@ pub(crate) struct Ui {
     /// Ya se decidió con qué vista empezar.
     settled: bool,
     indexed: u64,
+
+    zoom: f32,
+    /// Escala que pide el escritorio, sin nuestra ampliación.
+    system_scale: f32,
+    /// La última que se puso; si la ventana tiene otra, la cambió el escritorio.
+    window_scale: f32,
 }
 
 impl Ui {
-    pub(crate) fn install(app: &App, engine: Slot, finder: Sender<Ask>) {
+    pub(crate) fn install(app: &App, engine: Slot, finder: Sender<Ask>, prefs: &Prefs) {
         let ui = Ui {
             app: app.as_weak(),
             engine,
@@ -89,6 +97,9 @@ impl Ui {
             picks: Rc::default(),
             settled: false,
             indexed: 0,
+            zoom: prefs.zoom,
+            system_scale: 1.0,
+            window_scale: 0.0,
         };
         app.set_rows(ModelRc::from(ui.rows.clone()));
         app.set_downloads(ModelRc::from(ui.download_rows.clone()));
@@ -147,6 +158,7 @@ impl Ui {
         app.on_clear_done(|| with(|ui| ui.queue(|q| q.clear_done())));
         app.on_open(|i| with(|ui| ui.open(i, false)));
         app.on_folder(|i| with(|ui| ui.open(i, true)));
+        app.on_open_folder(|| with(|ui| ui.open_folder()));
 
         app.on_set_chats_all(|b| {
             with(|ui| {
@@ -163,7 +175,6 @@ impl Ui {
         });
         app.on_select_chat(|k, on| with(|ui| ui.select(&k, on)));
 
-        app.on_set_folder(|t| with(|ui| ui.set_folder(Path::new(t.trim()))));
         app.on_choose_folder(choose_folder);
         app.on_set_parallel(|n| {
             with(|ui| {
@@ -177,6 +188,8 @@ impl Ui {
                 }
             });
         });
+        app.on_change_zoom(|step| with(|ui| ui.change_zoom(step)));
+        app.on_scale_changed(|| with(|ui| ui.check_scale()));
         app.on_sign_out(|| {
             with(|ui| {
                 if let Some(e) = ui.engine.get() {
@@ -231,7 +244,7 @@ impl Ui {
                     self.show_results();
                 }
             }
-            Event::Error(e) => self.app(|a| a.set_error(e.into())),
+            Event::Error(e) => self.app(|a| a.invoke_show_toast(e.into())),
         }
     }
 
@@ -304,7 +317,7 @@ impl Ui {
                 self.outcome = o;
                 self.show_results();
             }
-            Err(e) => self.app(|a| a.set_error(format!("Falló la búsqueda: {e}").into())),
+            Err(e) => self.app(|a| a.invoke_show_toast(format!("Falló la búsqueda: {e}").into())),
         }
     }
 
@@ -335,7 +348,7 @@ impl Ui {
         let (title, detail) = if self.indexed == 0 {
             (
                 "Aún no hay nada que buscar",
-                "Elige en «Chats» de dónde sacar los cómics.",
+                "Elige en «Chats» dónde buscar los cómics.",
             )
         } else if blank {
             (
@@ -349,6 +362,7 @@ impl Ui {
             )
         };
         self.app(|a| {
+            a.set_single(shown == 1);
             a.set_note(note.into());
             a.set_can_show_all(only_first && hidden > 0);
             a.set_empty_title(title.into());
@@ -379,10 +393,11 @@ impl Ui {
         let chat = self.chats.iter().find(|c| c.info.id == s.chat_id);
         let external = s.parts.iter().any(|p| p.url.is_some());
         let size: u64 = s.parts.iter().map(|p| p.size).sum();
-        let mut source = vec![
+        let mut source = if index == 0 { detail } else { Vec::new() };
+        source.push(
             chat.map_or("Chat sin nombre", |c| c.info.title.as_str())
                 .to_owned(),
-        ];
+        );
         source.push(if external {
             s.ext.clone()
         } else {
@@ -398,10 +413,9 @@ impl Ui {
         Row {
             head: index == 0,
             title: title.into(),
-            detail: detail.join(" · ").into(),
             source: source.join(" · ").into(),
             warning: if s.incomplete {
-                "faltan partes".into()
+                "Faltan partes".into()
             } else {
                 SharedString::new()
             },
@@ -451,7 +465,9 @@ impl Ui {
         };
         if let Some(url) = s.parts.iter().find_map(|p| p.url.as_ref()) {
             if let Err(err) = opener::open_browser(url) {
-                self.app(|a| a.set_error(format!("No se pudo abrir el navegador: {err}").into()));
+                self.app(|a| {
+                    a.invoke_show_toast(format!("No se pudo abrir el navegador: {err}").into())
+                });
             }
             return;
         }
@@ -527,7 +543,22 @@ impl Ui {
             &d.path
         };
         if let Err(e) = opener::open(path) {
-            self.app(|a| a.set_error(format!("No se pudo abrir «{}»: {e}", path.display()).into()));
+            self.app(|a| {
+                a.invoke_show_toast(format!("No se pudo abrir «{}»: {e}", path.display()).into())
+            });
+        }
+    }
+
+    fn open_folder(&self) {
+        let Some(e) = self.engine.get() else { return };
+        let folder = e.settings().folder;
+        let opened = std::fs::create_dir_all(&folder)
+            .map_err(|e| e.to_string())
+            .and_then(|()| opener::open(&folder).map_err(|e| e.to_string()));
+        if let Err(e) = opened {
+            self.app(|a| {
+                a.invoke_show_toast(format!("No se pudo abrir «{}»: {e}", folder.display()).into())
+            });
         }
     }
 
@@ -583,6 +614,7 @@ impl Ui {
         let picks = selected.iter().map(|c| Pick {
             key: c.info.id.to_string().into(),
             title: c.info.title.as_str().into(),
+            initial: initial(&c.info.title),
             checked: self.picked.contains(&c.info.id),
         });
         sync_model(&self.picks, picks.collect());
@@ -632,30 +664,99 @@ impl Ui {
         });
     }
 
+    // ---- Tamaño de la interfaz.
+
+    /// Amplía o reduce toda la interfaz (texto, iconos y márgenes) cambiando la
+    /// escala de la ventana, como el zoom de un navegador.
+    fn apply_zoom(&mut self) {
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        let window = app.window();
+        let scale = self.system_scale * self.zoom;
+        app.set_zoom(self.zoom);
+        if (window.scale_factor() - scale).abs() > 0.001 {
+            let size = window.size();
+            window.dispatch_event(WindowEvent::ScaleFactorChanged {
+                scale_factor: scale,
+            });
+            window.dispatch_event(WindowEvent::Resized {
+                size: size.to_logical(scale),
+            });
+            window.request_redraw();
+        }
+        self.window_scale = scale;
+    }
+
+    /// `step`: +1 amplía, -1 reduce, 0 vuelve al tamaño normal.
+    fn change_zoom(&mut self, step: i32) {
+        const LEVELS: [f32; 11] = [0.7, 0.8, 0.9, 1.0, 1.1, 1.25, 1.4, 1.6, 1.8, 2.0, 2.4];
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        // Sin pasar de lo que cabe en la ventana con su tamaño mínimo.
+        let size = app.window().size();
+        let max = (size.width as f32 / MIN_WIDTH).min(size.height as f32 / MIN_HEIGHT)
+            / self.system_scale;
+        let zoom = self.zoom;
+        let new = match step.signum() {
+            0 => Some(1.0),
+            1 => LEVELS.into_iter().find(|l| *l > zoom + 0.01 && *l <= max),
+            _ => LEVELS.into_iter().rev().find(|l| *l < zoom - 0.01),
+        };
+        if let Some(new) = new {
+            self.zoom = new;
+            self.apply_zoom();
+        }
+    }
+
+    /// Si el escritorio ha puesto otra escala (al abrir la ventana o cambiar de
+    /// pantalla) se le vuelve a sumar la nuestra.
+    pub(crate) fn check_scale(&mut self) {
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        let current = app.window().scale_factor();
+        if (current - self.window_scale).abs() > 0.001 {
+            self.system_scale = current;
+            self.apply_zoom();
+        }
+    }
+
+    /// La disposición actual, para la próxima vez.
+    pub(crate) fn prefs(&self, app: &App) -> Prefs {
+        let size = app.window().size().to_logical(self.system_scale);
+        Prefs {
+            width: size.width,
+            height: size.height,
+            zoom: self.zoom,
+            sidebar_open: app.get_sidebar_open(),
+            side_width: app.get_side_width(),
+            panel_open: app.get_panel_open(),
+            panel_width: app.get_panel_width(),
+        }
+    }
+
     // ---- Ajustes.
 
     pub(crate) fn settings(&mut self, s: &Settings) {
         self.app(|a| {
-            a.set_download_folder(s.folder.to_string_lossy().as_ref().into());
+            a.set_download_folder(tidy(&s.folder).into());
             a.set_parallel(s.parallel as i32);
         });
     }
 
     fn set_folder(&mut self, folder: &Path) {
         let Some(e) = self.engine.get() else { return };
-        if !folder.is_absolute() {
-            return self.app(|a| a.set_error("Escribe la ruta completa de la carpeta.".into()));
-        }
         if let Err(err) = std::fs::create_dir_all(folder) {
             let text = format!("No se puede usar «{}»: {err}", folder.display());
-            return self.app(|a| a.set_error(text.into()));
+            return self.app(|a| a.invoke_show_toast(text.into()));
         }
         let s = Settings {
             folder: folder.to_owned(),
             ..e.settings()
         };
         e.set_settings(s.clone());
-        self.app(|a| a.set_error("".into()));
         self.settings(&s);
     }
 }
@@ -672,6 +773,14 @@ fn choose_folder() {
             with(|ui| ui.set_folder(f.path()));
         }
     });
+}
+
+/// Lo que se ve en el redondel de un chat: su primera letra o cifra.
+fn initial(title: &str) -> SharedString {
+    title
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map_or("·".into(), |c| c.to_uppercase().to_string().into())
 }
 
 fn titles(o: &Outcome) -> Vec<(&str, Option<tdl_core::Range>)> {

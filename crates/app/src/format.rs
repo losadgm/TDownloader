@@ -1,5 +1,7 @@
 //! Cantidades en español para la interfaz.
 
+use std::path::Path;
+
 pub fn bytes(n: u64) -> String {
     const UNITS: &[&str] = &["B", "kB", "MB", "GB", "TB"];
     let mut value = n as f64;
@@ -34,6 +36,16 @@ pub fn duration(secs: u64) -> String {
         60..=3599 => format!("{} min", secs.div_ceil(60)),
         _ => format!("{} h {} min", secs / 3600, secs % 3600 / 60),
     }
+}
+
+/// Ruta con la carpeta personal abreviada, como en el gestor de archivos.
+pub fn tidy(path: &Path) -> String {
+    directories::UserDirs::new()
+        .and_then(|u| {
+            let rest = path.strip_prefix(u.home_dir()).ok()?;
+            Some(Path::new("~").join(rest).to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]

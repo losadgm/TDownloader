@@ -1,0 +1,223 @@
+// Panel derecho: la cola de descargas y su carpeta.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Icons } from "theme.slint";
+import { Button, ButtonKind, Icon, ProgressBar, StatusPage, KeyScroll, ScrollArea, ScrollZone } from "widgets.slint";
+
+export enum Phase { queued, running, paused, done, failed }
+
+export struct Download {
+    id: int,
+    name: string,
+    status: string,
+    progress: float,
+    phase: Phase,
+    openable: bool,
+}
+
+component RoundButton inherits Button {
+    kind: ButtonKind.flat;
+    circular: true;
+    show-icon: true;
+}
+
+component DownloadCard inherits VerticalLayout {
+    in property <Download> item;
+    callback pause();
+    callback resume();
+    callback remove();
+    callback open();
+    callback folder();
+
+    padding-bottom: 8px;
+    Rectangle {
+        border-radius: Theme.radius-large;
+        background: Theme.card-bg;
+        border-width: 1px;
+        border-color: Theme.card-border;
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    alignment: center;
+                    Icon {
+                        source: root.item.phase == Phase.done ? Icons.check : root.item.phase == Phase.failed ? Icons.error : Icons.comic;
+                        color: root.item.phase == Phase.done ? Theme.success : root.item.phase == Phase.failed ? Theme.error : Theme.dim-fg;
+                    }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                    text: root.item.name;
+                    color: Theme.window-fg;
+                    font-size: Theme.font-size;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+                if root.item.phase == Phase.queued || root.item.phase == Phase.running: RoundButton {
+                    icon: Icons.pause;
+                    tooltip: "Pausar";
+                    clicked => { root.pause(); }
+                }
+                if root.item.phase == Phase.paused || root.item.phase == Phase.failed: RoundButton {
+                    icon: root.item.phase == Phase.failed ? Icons.refresh : Icons.play;
+                    tooltip: root.item.phase == Phase.failed ? "Reintentar" : "Reanudar";
+                    clicked => { root.resume(); }
+                }
+                if root.item.phase == Phase.done && root.item.openable: RoundButton {
+                    icon: Icons.open;
+                    tooltip: "Abrir";
+                    clicked => { root.open(); }
+                }
+                if root.item.phase == Phase.done: RoundButton {
+                    icon: Icons.folder-open;
+                    tooltip: "Abrir su carpeta";
+                    clicked => { root.folder(); }
+                }
+                RoundButton {
+                    icon: root.item.phase == Phase.done ? Icons.close : Icons.stop;
+                    tooltip: root.item.phase == Phase.done ? "Quitar de la lista" : "Cancelar";
+                    clicked => { root.remove(); }
+                }
+            }
+            if root.item.phase != Phase.done && root.item.phase != Phase.failed: ProgressBar {
+                progress: root.item.progress;
+                color: root.item.phase == Phase.running ? Theme.accent-bg : Theme.faint-fg;
+            }
+            Text {
+                text: root.item.status;
+                color: root.item.phase == Phase.failed ? Theme.error : Theme.dim-fg;
+                font-size: Theme.caption-size;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+export component DownloadsPanel inherits Rectangle {
+    in property <[Download]> items;
+    in property <string> summary;
+    in property <string> folder-path;
+    in property <bool> can-pause;
+    in property <bool> can-resume;
+    in property <bool> can-clear;
+    callback pause(int);
+    callback resume(int);
+    callback remove(int);
+    callback open(int);
+    callback folder(int);
+    callback pause-all();
+    callback resume-all();
+    callback clear-done();
+    callback choose-folder();
+    callback open-folder();
+
+    background: Theme.window-bg;
+
+    ScrollZone {
+        area: ScrollArea.downloads;
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+            HorizontalLayout {
+                height: 34px;
+                spacing: 8px;
+                Text {
+                    text: "Descargas";
+                    color: Theme.window-fg;
+                    font-size: Theme.title-size;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.summary;
+                    color: Theme.dim-fg;
+                    font-size: Theme.small-size;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                if root.can-resume: RoundButton {
+                    icon: Icons.play;
+                    tooltip: "Reanudar todo";
+                    clicked => { root.resume-all(); }
+                }
+                if root.can-pause: RoundButton {
+                    icon: Icons.pause;
+                    tooltip: "Pausar todo";
+                    clicked => { root.pause-all(); }
+                }
+            }
+            if root.items.length == 0: StatusPage {
+                vertical-stretch: 1;
+                icon: Icons.download;
+                icon-size: 56px;
+                title: "Sin descargas";
+                text: "Lo que descargues desde la búsqueda aparecerá aquí.";
+            }
+            if root.items.length > 0: Rectangle {
+                vertical-stretch: 1;
+                KeyScroll {
+                    area: ScrollArea.downloads;
+                    content-y <=> list.content-y;
+                    content-height: list.content-height;
+                    visible-height: list.visible-height;
+                }
+                list := ListView {
+                    for d in root.items: DownloadCard {
+                        item: d;
+                        pause => { root.pause(d.id); }
+                        resume => { root.resume(d.id); }
+                        remove => { root.remove(d.id); }
+                        open => { root.open(d.id); }
+                        folder => { root.folder(d.id); }
+                    }
+                }
+            }
+            if root.can-clear: HorizontalLayout {
+                alignment: center;
+                Button {
+                    text: "Limpiar terminadas";
+                    kind: ButtonKind.flat;
+                    show-icon: true;
+                    icon: Icons.trash;
+                    clicked => { root.clear-done(); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    Icon {
+                        source: Icons.folder;
+                        color: Theme.dim-fg;
+                    }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    Text {
+                        width: 100%;
+                        text: root.folder-path;
+                        color: Theme.dim-fg;
+                        font-size: Theme.small-size;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        accessible-role: button;
+                        accessible-label: "Abrir la carpeta de descargas";
+                        clicked => { root.open-folder(); }
+                    }
+                }
+                Button {
+                    text: "Cambiar…";
+                    kind: ButtonKind.flat;
+                    clicked => { root.choose-folder(); }
+                }
+            }
+        }
+    }
+}
