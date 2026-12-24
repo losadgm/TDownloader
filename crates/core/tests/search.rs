@@ -317,6 +317,24 @@ fn el_texto_puede_llegar_despues_que_los_archivos() {
 }
 
 #[test]
+fn cada_sinopsis_con_su_comic() {
+    let mut c = corpus();
+    c.store
+        .upsert(
+            EUROPA,
+            &[
+                text(210, "Un submarino perdido en el Ártico"),
+                file(211, "uno.cbr"),
+                text(212, "Una panadera resuelve crímenes"),
+                file(213, "dos.cbr"),
+            ],
+        )
+        .unwrap();
+    assert_eq!(c.first("submarino ártico"), "uno.cbr");
+    assert_eq!(c.first("panadera crímenes"), "dos.cbr");
+}
+
+#[test]
 fn enlaces_externos() {
     let mut c = corpus();
     let m = Message {

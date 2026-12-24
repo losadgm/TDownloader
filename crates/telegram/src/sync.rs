@@ -1,0 +1,280 @@
+//! Ingesta de los chats elegidos. Primero lo nuevo, luego todos los archivos y
+//! al final el texto que los acompaña, para poder buscar cuanto antes.
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
+use tdl_core::{Message, Store};
+use tokio::sync::Notify;
+
+use crate::api::{ApiError, History, Telegram, Update, patiently};
+use crate::lock;
+use crate::state::{Progress, State};
+
+const PAGE: usize = 100;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SyncStatus {
+    /// Título del chat en curso; vacío si está todo al día.
+    pub chat: String,
+    pub seen: u64,
+    pub total: u64,
+    /// Aún se recogen archivos (si no, ya solo queda el texto).
+    pub files: bool,
+    pub indexed: u64,
+    /// Por qué está parada: límite de Telegram o fallo de red.
+    pub waiting: String,
+}
+
+pub struct Sync<T> {
+    pub client: Arc<T>,
+    pub store: Arc<Mutex<Store>>,
+    pub state: Arc<Mutex<State>>,
+    /// Se avisa al cambiar la selección de chats.
+    pub wake: Arc<Notify>,
+    pub notify: Box<dyn Fn(SyncStatus) + Send + std::marker::Sync>,
+    /// Chats al día en esta sesión: sus novedades llegan solas.
+    pub live: Mutex<HashSet<i64>>,
+}
+
+#[derive(Debug)]
+enum Stop {
+    /// El chat se quitó de la selección.
+    Unselected,
+    Api(ApiError),
+    Local(String),
+}
+
+impl From<ApiError> for Stop {
+    fn from(e: ApiError) -> Self {
+        Self::Api(e)
+    }
+}
+impl From<rusqlite::Error> for Stop {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Local(e.to_string())
+    }
+}
+impl From<tdl_core::Error> for Stop {
+    fn from(e: tdl_core::Error) -> Self {
+        Self::Local(e.to_string())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    New,
+    Files,
+    All,
+}
+
+impl<T: Telegram> Sync<T> {
+    /// Recoge lo pendiente y espera a que cambie la selección. No termina.
+    pub async fn run(self: Arc<Self>) {
+        loop {
+            // Se registra antes de mirar, para no perder un aviso intermedio.
+            let woken = self.wake.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            self.pass().await;
+            woken.await;
+        }
+    }
+
+    /// Una vuelta completa por todos los chats.
+    pub async fn pass(&self) {
+        let mut failed = HashSet::new();
+        for stage in [Stage::New, Stage::Files, Stage::All] {
+            // La lista se relee: puede haber cambiado durante la etapa anterior.
+            let chats = lock(&self.state).selected().unwrap_or_default();
+            for (chat, title) in chats {
+                if failed.contains(&chat) {
+                    continue;
+                }
+                match self.stage(stage, chat, &title).await {
+                    Ok(()) | Err(Stop::Unselected) => {}
+                    Err(Stop::Api(e)) => {
+                        eprintln!("no se pudo sincronizar «{title}»: {e}");
+                        failed.insert(chat);
+                    }
+                    Err(Stop::Local(e)) => {
+                        eprintln!("no se pudo guardar «{title}»: {e}");
+                        failed.insert(chat);
+                    }
+                }
+            }
+        }
+        self.report(SyncStatus::default());
+    }
+
+    fn report(&self, mut s: SyncStatus) {
+        s.indexed = lock(&self.store).item_count().unwrap_or(0);
+        (self.notify)(s);
+    }
+
+    async fn page(
+        &self,
+        chat: i64,
+        kind: History,
+        before: Option<i64>,
+        limit: usize,
+        status: &SyncStatus,
+    ) -> Result<crate::api::Page, Stop> {
+        let page = patiently(
+            || self.client.history(chat, kind, before, limit),
+            |e| {
+                self.report(SyncStatus {
+                    waiting: e.to_string(),
+                    ..status.clone()
+                })
+            },
+        );
+        Ok(page.await?)
+    }
+
+    fn progress(&self, chat: i64) -> Result<Progress, Stop> {
+        lock(&self.state).progress(chat)?.ok_or(Stop::Unselected)
+    }
+
+    /// Guarda en el índice si el chat sigue elegido.
+    fn write(&self, chat: i64, messages: &[Message]) -> Result<(), Stop> {
+        // El orden de los cerrojos es siempre índice y luego estado.
+        let mut store = lock(&self.store);
+        if !lock(&self.state).is_selected(chat)? {
+            return Err(Stop::Unselected);
+        }
+        // SQLite escribe unos milisegundos; no compensa cambiar de hilo.
+        Ok(store.upsert(chat, messages)?)
+    }
+
+    async fn stage(&self, stage: Stage, chat: i64, title: &str) -> Result<(), Stop> {
+        if stage == Stage::New {
+            return self.catch_up(chat, title).await;
+        }
+        let kind = if stage == Stage::Files {
+            History::Files
+        } else {
+            History::All
+        };
+        loop {
+            let mut p = self.progress(chat)?;
+            let (before, done) = match kind {
+                History::Files => (p.files_before, p.files_done),
+                History::All => (p.all_before, p.all_done),
+            };
+            if done {
+                return Ok(());
+            }
+            if before.is_none() {
+                (p.seen, p.total) = (0, 0);
+            }
+            // Lo posterior a `newest` ya lo recoge la puesta al día.
+            let from = before.unwrap_or(p.newest + 1);
+            let status = SyncStatus {
+                chat: title.to_owned(),
+                seen: p.seen,
+                total: p.total,
+                files: kind == History::Files,
+                ..Default::default()
+            };
+            let page = self.page(chat, kind, Some(from), PAGE, &status).await?;
+            self.write(chat, &page.messages)?;
+            p.seen += page.messages.len() as u64;
+            p.total = page.total.max(p.seen);
+            match kind {
+                History::Files => {
+                    (p.files_before, p.files_done) = (page.next.or(Some(from)), page.next.is_none())
+                }
+                History::All => {
+                    (p.all_before, p.all_done) = (page.next.or(Some(from)), page.next.is_none())
+                }
+            }
+            // Solo tras guardar los mensajes: un corte repite la página, no la pierde.
+            lock(&self.state).save_progress(chat, &p)?;
+            self.report(SyncStatus {
+                seen: p.seen,
+                total: p.total,
+                ..status
+            });
+        }
+    }
+
+    /// Recoge lo publicado desde la última vez.
+    async fn catch_up(&self, chat: i64, title: &str) -> Result<(), Stop> {
+        if lock(&self.live).contains(&chat) {
+            return Ok(());
+        }
+        let known = self.progress(chat)?.newest;
+        let status = SyncStatus {
+            chat: title.to_owned(),
+            files: true,
+            ..Default::default()
+        };
+        let mut newest = known;
+        let mut before = None;
+        loop {
+            let limit = if known == 0 { 1 } else { PAGE };
+            let page = self
+                .page(chat, History::All, before, limit, &status)
+                .await?;
+            let fresh: Vec<Message> = page
+                .messages
+                .iter()
+                .filter(|m| m.id > known)
+                .cloned()
+                .collect();
+            newest = newest.max(fresh.iter().map(|m| m.id).max().unwrap_or(0));
+            let reached = fresh.len() < page.messages.len();
+            self.write(chat, &fresh)?;
+            // La primera vez basta con saber dónde empieza: el resto es la pasada normal.
+            if known == 0 || reached || page.next.is_none() {
+                break;
+            }
+            before = page.next;
+        }
+        let mut p = self.progress(chat)?;
+        p.newest = newest;
+        lock(&self.state).save_progress(chat, &p)?;
+        lock(&self.live).insert(chat);
+        Ok(())
+    }
+
+    /// Aplica las novedades según llegan. `changed` avisa de que hay algo nuevo
+    /// que buscar. Termina si se pierde la sesión.
+    pub async fn follow(&self, changed: impl Fn()) {
+        loop {
+            let update = match patiently(|| self.client.next_update(), |_| {}).await {
+                Ok(u) => u,
+                Err(e) => {
+                    eprintln!("se dejaron de recibir novedades: {e}");
+                    return;
+                }
+            };
+            if let Err(Stop::Local(e)) = self.apply(update) {
+                eprintln!("no se pudo guardar una novedad: {e}");
+            }
+            changed();
+        }
+    }
+
+    fn apply(&self, update: Update) -> Result<(), Stop> {
+        match update {
+            Update::Message { chat, message } => {
+                let id = message.id;
+                self.write(chat, &[message])?;
+                // Si el chat no está al día, `newest` no se mueve: habría un hueco.
+                if lock(&self.live).contains(&chat) {
+                    let state = lock(&self.state);
+                    if let Some(mut p) = state.progress(chat)?
+                        && id > p.newest
+                    {
+                        p.newest = id;
+                        state.save_progress(chat, &p)?;
+                    }
+                }
+            }
+            Update::Deleted { chat, ids } => lock(&self.store).delete(chat, &ids)?,
+        }
+        Ok(())
+    }
+}

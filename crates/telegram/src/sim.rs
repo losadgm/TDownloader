@@ -1,0 +1,503 @@
+//! Un Telegram de mentira: chats, retardos, límites, cortes y novedades.
+//! Sirve para las pruebas y para usar la aplicación en modo demostración.
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use tdl_core::{FileInfo, Message};
+
+use crate::api::{
+    ApiError, ApiResult, CHUNK, ChatInfo, ChatKind, Chunks, History, Page, SignIn, Telegram, Update,
+};
+use crate::lock;
+
+pub const CODE: &str = "12345";
+pub const PASSWORD: &str = "demo";
+const NAME: &str = "Cuenta de demostración";
+
+#[derive(Debug, Clone)]
+pub struct SimOptions {
+    /// Retardo de cada petición.
+    pub latency: Duration,
+    /// Tiempo por trozo de descarga de 512 KiB.
+    pub chunk_time: Duration,
+    /// Cada cuántas peticiones falla una; 0, nunca.
+    pub fail_every: u64,
+    /// Cada cuánto llega un mensaje nuevo; cero, nunca.
+    pub news_every: Duration,
+    /// Archivo que recuerda la sesión; sin él, se entra directamente.
+    pub session: Option<PathBuf>,
+}
+
+impl SimOptions {
+    /// Inmediato y sin fallos, para pruebas.
+    pub fn instant() -> Self {
+        Self {
+            latency: Duration::ZERO,
+            chunk_time: Duration::ZERO,
+            fail_every: 0,
+            news_every: Duration::ZERO,
+            session: None,
+        }
+    }
+    /// Parecido a una conexión normal.
+    pub fn demo(session: PathBuf) -> Self {
+        Self {
+            latency: Duration::from_millis(60),
+            chunk_time: Duration::from_millis(120),
+            fail_every: 40,
+            news_every: Duration::from_secs(20),
+            session: Some(session),
+        }
+    }
+}
+
+struct Chat {
+    info: ChatInfo,
+    /// De más antiguo a más nuevo.
+    messages: Vec<Message>,
+}
+
+pub struct Sim {
+    options: SimOptions,
+    chats: Mutex<Vec<Chat>>,
+    /// Peticiones hechas; las pruebas lo consultan.
+    pub calls: AtomicU64,
+    pending: Mutex<Vec<Update>>,
+    news: AtomicU64,
+}
+
+/// Contenido previsible: cada byte depende del mensaje y de su posición.
+pub fn content(msg: i64, offset: u64, len: usize) -> Vec<u8> {
+    (offset..offset + len as u64)
+        .map(|i| (i / 7 + i / 4096 + msg as u64) as u8)
+        .collect()
+}
+
+impl Sim {
+    pub fn new(options: SimOptions, chats: Vec<(ChatInfo, Vec<Message>)>) -> Self {
+        let chats = chats
+            .into_iter()
+            .map(|(info, messages)| Chat { info, messages })
+            .collect();
+        Self {
+            options,
+            chats: Mutex::new(chats),
+            calls: AtomicU64::new(0),
+            pending: Mutex::default(),
+            news: AtomicU64::new(0),
+        }
+    }
+
+    pub fn demo(options: SimOptions) -> Self {
+        Self::new(options, demo_chats())
+    }
+
+    async fn request(&self) -> ApiResult<()> {
+        tokio::time::sleep(self.options.latency).await;
+        let n = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+        match self.options.fail_every {
+            0 => Ok(()),
+            e if n.is_multiple_of(e * 3) => Err(ApiError::Flood(Duration::from_secs(3))),
+            e if n.is_multiple_of(e) => Err(ApiError::Network("conexión interrumpida".into())),
+            _ => Ok(()),
+        }
+    }
+
+    /// Publica un mensaje como si lo enviara otra persona.
+    pub fn post(&self, chat: i64, message: Message) {
+        let mut chats = lock(&self.chats);
+        let Some(c) = chats.iter_mut().find(|c| c.info.id == chat) else {
+            return;
+        };
+        match c.messages.binary_search_by_key(&message.id, |m| m.id) {
+            Ok(i) => c.messages[i] = message.clone(),
+            Err(i) => c.messages.insert(i, message.clone()),
+        }
+        lock(&self.pending).push(Update::Message { chat, message });
+    }
+
+    pub fn delete(&self, chat: i64, ids: &[i64]) {
+        if let Some(c) = lock(&self.chats).iter_mut().find(|c| c.info.id == chat) {
+            c.messages.retain(|m| !ids.contains(&m.id));
+        }
+        lock(&self.pending).push(Update::Deleted {
+            chat,
+            ids: ids.to_vec(),
+        });
+    }
+
+    fn publish_news(&self) {
+        let n = self.news.fetch_add(1, Ordering::Relaxed);
+        let last = lock(&self.chats)
+            .iter()
+            .find(|c| c.info.id == DEMO_NEWS)
+            .and_then(|c| c.messages.last())
+            .map(|m| (m.id, m.date));
+        if let Some((id, date)) = last {
+            let name = format!("Novedades semanales {:03} [Español].cbr", n + 1);
+            self.post(DEMO_NEWS, file(id + 1, date + 60, &name, 6_000_000));
+        }
+    }
+}
+
+pub struct SimDownload {
+    msg: i64,
+    offset: u64,
+    size: u64,
+    chunk_time: Duration,
+    /// Trozos hasta que se corta la conexión.
+    fails_in: Option<u64>,
+}
+
+impl Chunks for SimDownload {
+    async fn next(&mut self) -> ApiResult<Option<Vec<u8>>> {
+        if self.offset >= self.size {
+            return Ok(None);
+        }
+        if let Some(n) = &mut self.fails_in {
+            if *n == 0 {
+                return Err(ApiError::Network("conexión interrumpida".into()));
+            }
+            *n -= 1;
+        }
+        tokio::time::sleep(self.chunk_time).await;
+        let len = CHUNK.min(self.size - self.offset);
+        let bytes = content(self.msg, self.offset, len as usize);
+        self.offset += len;
+        Ok(Some(bytes))
+    }
+}
+
+impl Telegram for Sim {
+    type Download = SimDownload;
+
+    async fn account(&self) -> ApiResult<Option<String>> {
+        let inside = self.options.session.as_ref().is_none_or(|p| p.exists());
+        Ok(inside.then(|| NAME.to_owned()))
+    }
+
+    async fn request_code(&self, phone: &str) -> ApiResult<()> {
+        tokio::time::sleep(self.options.latency).await;
+        if phone.chars().filter(char::is_ascii_digit).count() < 7 {
+            return Err(ApiError::Rejected(
+                "El número de teléfono no es válido.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn sign_in(&self, code: &str) -> ApiResult<SignIn> {
+        tokio::time::sleep(self.options.latency).await;
+        if code.trim() != CODE {
+            return Err(ApiError::Rejected("El código no es correcto.".into()));
+        }
+        Ok(SignIn::PasswordNeeded {
+            hint: "es «demo»".into(),
+        })
+    }
+
+    async fn check_password(&self, password: &str) -> ApiResult<String> {
+        tokio::time::sleep(self.options.latency).await;
+        if password != PASSWORD {
+            return Err(ApiError::Rejected("La contraseña no es correcta.".into()));
+        }
+        if let Some(p) = &self.options.session {
+            std::fs::write(p, "demo").map_err(|e| ApiError::Rejected(e.to_string()))?;
+        }
+        Ok(NAME.to_owned())
+    }
+
+    async fn sign_out(&self) -> ApiResult<()> {
+        if let Some(p) = &self.options.session {
+            let _ = std::fs::remove_file(p);
+        }
+        Ok(())
+    }
+
+    async fn chats(&self) -> ApiResult<Vec<ChatInfo>> {
+        self.request().await?;
+        Ok(lock(&self.chats).iter().map(|c| c.info.clone()).collect())
+    }
+
+    async fn history(
+        &self,
+        chat: i64,
+        kind: History,
+        before: Option<i64>,
+        limit: usize,
+    ) -> ApiResult<Page> {
+        self.request().await?;
+        let chats = lock(&self.chats);
+        let c = chats
+            .iter()
+            .find(|c| c.info.id == chat)
+            .ok_or(ApiError::Gone)?;
+        let wanted = |m: &&Message| kind == History::All || m.file.is_some();
+        let total = c.messages.iter().filter(wanted).count() as u64;
+        let below = |m: &&Message| before.is_none_or(|b| m.id < b);
+        let mut found = c.messages.iter().rev().filter(below).filter(wanted);
+        let messages: Vec<Message> = found.by_ref().take(limit).cloned().collect();
+        let next = found.next().and(messages.last()).map(|m| m.id);
+        Ok(Page {
+            messages,
+            next,
+            total,
+        })
+    }
+
+    async fn next_update(&self) -> ApiResult<Update> {
+        let mut waited = Duration::ZERO;
+        let step = Duration::from_millis(100);
+        loop {
+            {
+                let mut pending = lock(&self.pending);
+                if !pending.is_empty() {
+                    return Ok(pending.remove(0));
+                }
+            }
+            tokio::time::sleep(step).await;
+            waited += step;
+            if !self.options.news_every.is_zero() && waited >= self.options.news_every {
+                waited = Duration::ZERO;
+                self.publish_news();
+            }
+        }
+    }
+
+    async fn download(&self, chat: i64, msg: i64, offset: u64) -> ApiResult<SimDownload> {
+        self.request().await?;
+        let chats = lock(&self.chats);
+        let size = chats
+            .iter()
+            .find(|c| c.info.id == chat)
+            .and_then(|c| c.messages.iter().find(|m| m.id == msg))
+            .and_then(|m| m.file.as_ref())
+            .map(|f| f.size)
+            .ok_or(ApiError::Gone)?;
+        let n = self.calls.load(Ordering::Relaxed);
+        let fails = self.options.fail_every > 0 && n.is_multiple_of(5);
+        let chunk_time = self.options.chunk_time;
+        Ok(SimDownload {
+            msg,
+            offset,
+            size,
+            chunk_time,
+            fails_in: fails.then_some(6),
+        })
+    }
+}
+
+pub fn file(id: i64, date: i64, name: &str, size: u64) -> Message {
+    Message {
+        id,
+        date,
+        file: Some(FileInfo {
+            name: name.into(),
+            size,
+        }),
+        ..Default::default()
+    }
+}
+
+pub fn text(id: i64, date: i64, text: &str) -> Message {
+    Message {
+        id,
+        date,
+        text: text.into(),
+        ..Default::default()
+    }
+}
+
+const DEMO_NEWS: i64 = -1001;
+
+/// Una cuenta verosímil: canales de cómics mezclados con la vida normal.
+fn demo_chats() -> Vec<(ChatInfo, Vec<Message>)> {
+    use ChatKind::{Channel, Group, Private};
+    let mut out = Vec::new();
+    let mut add = |id, title: &str, kind, b: Builder| {
+        out.push((
+            ChatInfo {
+                id,
+                title: title.into(),
+                kind,
+            },
+            b.messages,
+        ));
+    };
+
+    let mut b = Builder::default();
+    for (title, synopsis, count) in [
+        (
+            "Batman",
+            "El caballero oscuro protege Gotham de sus peores criminales.",
+            120,
+        ),
+        (
+            "Superman",
+            "El último hijo de Krypton, criado en una granja de Kansas.",
+            90,
+        ),
+        (
+            "Liga de la Justicia",
+            "Los mayores héroes del planeta unen fuerzas.",
+            60,
+        ),
+        (
+            "Green Lantern",
+            "Un anillo de poder escoge a un piloto de pruebas.",
+            45,
+        ),
+        (
+            "Wonder Woman",
+            "Una princesa amazona llega al mundo de los hombres.",
+            40,
+        ),
+    ] {
+        b.text(&format!("{title}\n{synopsis}"));
+        for n in 1..=count {
+            b.file(&format!("{title} {n:03} (2011) [Español].cbr"));
+        }
+    }
+    b.text("Superman: Hijo Rojo\n¿Y si la nave de Kal-El hubiera caído en la Unión Soviética en lugar de en Kansas?");
+    b.file("Superman - Hijo Rojo 01-03 (Completo) [Español].cbr");
+    b.text("Watchmen\nEn 1985, alguien asesina a un superhéroe retirado y sus antiguos compañeros investigan.");
+    b.file("Watchmen (Completo) [Español].cbz");
+    b.file("Batman - Año Uno (Completo) [Español].cbr");
+    add(DEMO_NEWS, "Cómics DC en español", Channel, b);
+
+    let mut b = Builder::default();
+    for (title, synopsis, count) in [
+        (
+            "The Amazing Spider-Man",
+            "Una araña radiactiva cambia la vida de Peter Parker.",
+            150,
+        ),
+        ("X-Men", "Mutantes que protegen un mundo que los teme.", 110),
+        (
+            "Los Vengadores",
+            "Cuando ninguno puede solo, se reúnen los Vengadores.",
+            70,
+        ),
+        (
+            "Daredevil",
+            "Un abogado ciego vigila la Cocina del Infierno.",
+            50,
+        ),
+    ] {
+        b.text(&format!("{title}\n{synopsis}"));
+        for n in 1..=count {
+            b.file(&format!("{title} #{n:03} [CRG].cbr"));
+        }
+    }
+    b.file("Spiderman Azul (Completo).cbr");
+    b.file("Batman 005 (2011) [Español].cbz");
+    add(-1002, "Marvel Scans", Channel, b);
+
+    let mut b = Builder::default();
+    for (n, title) in [
+        "Astérix el galo",
+        "La hoz de oro",
+        "Astérix y los godos",
+        "Astérix gladiador",
+        "La vuelta a la Galia",
+        "Astérix y Cleopatra",
+    ]
+    .iter()
+    .enumerate()
+    {
+        b.file(&format!("Astérix - {:02} - {title}.pdf", n + 1));
+    }
+    b.text("Blacksad\nUn detective gato investiga crímenes en unos Estados Unidos de los años cincuenta poblados por animales.");
+    for (n, title) in ["Un lugar entre las sombras", "Arctic-Nation", "Alma roja"]
+        .iter()
+        .enumerate()
+    {
+        b.file(&format!("Blacksad {:02} {title}.cbr", n + 1));
+    }
+    b.text("Corto Maltés, la balada del mar salado\nhttps://mega.nz/file/demostracion");
+    for n in 1..=29 {
+        b.file(&format!("Corto Maltés - {n:02}.cbr"));
+    }
+    add(-1003, "La biblioteca de Obélix", Group, b);
+
+    let mut b = Builder::default();
+    for (title, count) in [("One Piece", 100), ("Dragon Ball", 42), ("Naruto", 72)] {
+        for n in 1..=count {
+            b.file(&format!("{title} Tomo {n:02}.cbz"));
+        }
+    }
+    b.text(
+        "Akira\nEn Neo-Tokio, un joven motorista despierta un poder capaz de destruir la ciudad.",
+    );
+    for n in 1..=4 {
+        b.file(&format!("Akira (Completo).part{n}.rar"));
+    }
+    add(-1004, "Manga y anime", Channel, b);
+
+    for (id, title, kind, files) in [
+        (
+            11,
+            "Familia",
+            Group,
+            &["Fotos boda.zip", "Receta croquetas.pdf"][..],
+        ),
+        (
+            12,
+            "Trabajo",
+            Group,
+            &[
+                "Acta reunión.docx",
+                "Presupuesto 2026.pdf",
+                "Factura 031.pdf",
+            ][..],
+        ),
+        (13, "Laura", Private, &["billetes.pdf"][..]),
+        (14, "Fútbol de los jueves", Group, &[][..]),
+        (-1005, "Noticias al día", Channel, &[][..]),
+        (-1006, "Charla de cómics", Group, &[][..]),
+        (
+            -1007,
+            "Música libre",
+            Channel,
+            &["Disco 01.mp3", "Disco 02.mp3", "Disco 03.flac"][..],
+        ),
+        (
+            -1008,
+            "Libros técnicos",
+            Channel,
+            &["Aprende Rust.pdf", "Redes.epub"][..],
+        ),
+    ] {
+        let mut b = Builder::default();
+        b.text("Hola a todos");
+        files.iter().for_each(|f| b.file(f));
+        b.text("¡Gracias!");
+        add(id, title, kind, b);
+    }
+    out
+}
+
+#[derive(Default)]
+struct Builder {
+    messages: Vec<Message>,
+}
+
+impl Builder {
+    fn next(&self) -> (i64, i64) {
+        let id = self.messages.len() as i64 + 1;
+        (id, 1_750_000_000 + id * 60)
+    }
+    fn text(&mut self, t: &str) {
+        let (id, date) = self.next();
+        self.messages.push(text(id, date, t));
+    }
+    fn file(&mut self, name: &str) {
+        let (id, date) = self.next();
+        // Entre 3 y 15 MB: lo justo para ver avanzar la descarga.
+        let size = 3_000_000 + (id as u64 * 7_919_317) % 12_000_000;
+        self.messages.push(file(id, date, name, size));
+    }
+}

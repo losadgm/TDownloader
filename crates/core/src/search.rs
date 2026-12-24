@@ -165,13 +165,23 @@ impl Searcher {
         let limit = if filter.limit == 0 { 50 } else { filter.limit };
 
         let mut found: HashMap<i64, Scored> = HashMap::new();
-        collect(&q, self.by_title(&q, filter)?, &[], &mut found);
+        collect(
+            &q,
+            self.by_title(&q, filter)?,
+            Nearby::default(),
+            &mut found,
+        );
         let words = strict_expr(&q);
         let expr = match q.info.number() {
             Some(n) => format!("{words} AND {}", number_expr(n)),
             None => words.clone(),
         };
-        collect(&q, self.by_name(&q, &expr, filter)?, &[], &mut found);
+        collect(
+            &q,
+            self.by_name(&q, &expr, filter)?,
+            Nearby::default(),
+            &mut found,
+        );
         if !found.values().any(|s| s.tier <= Tier::AllWords) {
             // Ningún nombre encaja: se mira el texto que acompaña a los archivos.
             // Va antes que los nombres a medias, para que su contexto cuente.
@@ -182,7 +192,12 @@ impl Searcher {
                 self.by_context(&q, expr, filter, &mut found)?;
             }
             if let Some(expr) = &relaxed {
-                collect(&q, self.by_name(&q, expr, filter)?, &[], &mut found);
+                collect(
+                    &q,
+                    self.by_name(&q, expr, filter)?,
+                    Nearby::default(),
+                    &mut found,
+                );
             }
         }
 
@@ -387,12 +402,21 @@ impl Searcher {
         )?;
         let mut any = false;
         for (message, text) in hits {
-            let rows: Vec<Row> = items_near(&self.conn, message)?
-                .into_iter()
-                .map(|id| load.query_row([id], read_row))
-                .collect::<rusqlite::Result<_>>()?;
-            any |= !rows.is_empty();
-            collect(q, rows, &index_tokens(&text), found);
+            let words = index_tokens(&text);
+            for (id, own) in items_near(&self.conn, message)? {
+                let weight = if own { 0.6 } else { 0.3 };
+                let row = load.query_row([id], read_row)?;
+                collect(
+                    q,
+                    vec![row],
+                    Nearby {
+                        words: &words,
+                        weight,
+                    },
+                    found,
+                );
+                any = true;
+            }
         }
         Ok(any)
     }
@@ -591,11 +615,18 @@ fn in_chats(expr: &str, filter: &Filter) -> String {
 
 // ---- Puntuación.
 
+/// Texto que acompaña a un archivo y cuánto se fía uno de que hable de él.
+#[derive(Clone, Copy, Default)]
+struct Nearby<'a> {
+    words: &'a [String],
+    weight: f32,
+}
+
 /// Puntúa los candidatos nuevos y mejora los ya vistos si su contexto ayuda.
-fn collect(q: &Query, rows: Vec<Row>, context: &[String], found: &mut HashMap<i64, Scored>) {
+fn collect(q: &Query, rows: Vec<Row>, near: Nearby, found: &mut HashMap<i64, Scored>) {
     for row in rows {
         let info = parser::parse(&row.name);
-        let (tier, score) = score(q, &row, &info, context);
+        let (tier, score) = score(q, &row, &info, near);
         let better = found
             .get(&row.id)
             .is_none_or(|s| (tier, -score) < (s.tier, -s.score));
@@ -650,7 +681,7 @@ fn term_match(t: &Term, name: &[String]) -> f32 {
     }
 }
 
-fn score(q: &Query, row: &Row, info: &ParsedName, context: &[String]) -> (Tier, f32) {
+fn score(q: &Query, row: &Row, info: &ParsedName, near: Nearby) -> (Tier, f32) {
     let name = index_tokens(&row.name);
     let number = match_number(&q.info, info, &name);
 
@@ -663,9 +694,9 @@ fn score(q: &Query, row: &Row, info: &ParsedName, context: &[String]) -> (Tier, 
     }
     let all_words = hits.iter().all(|h| *h > 0.0);
     // Lo que solo dice el texto cercano cuenta menos que lo que dice el nombre.
-    if !context.is_empty() {
+    if !near.words.is_empty() {
         for (t, h) in q.terms.iter().zip(&mut hits) {
-            *h = h.max(0.6 * term_match(t, context));
+            *h = h.max(near.weight * term_match(t, near.words));
         }
     }
     let total: f32 = q.terms.iter().map(|t| t.weight).sum();

@@ -331,7 +331,10 @@ pub(crate) fn context(conn: &Connection, item: i64) -> Result<String> {
 }
 
 /// La inversa de [`context`]: archivos a los que acompaña el mensaje `message`.
-pub(crate) fn items_near(conn: &Connection, message: i64) -> rusqlite::Result<Vec<i64>> {
+///
+/// Cada uno lleva `true` si el texto le corresponde de lleno, y `false` si hay
+/// otro texto entre medias y puede que hable del cómic anterior.
+pub(crate) fn items_near(conn: &Connection, message: i64) -> rusqlite::Result<Vec<(i64, bool)>> {
     let (chat, msg, date, album, has_file): (i64, i64, i64, Option<i64>, bool) = conn
         .prepare_cached(
             "SELECT chat_id, msg_id, date, album, has_file FROM messages WHERE id = ?1",
@@ -339,31 +342,40 @@ pub(crate) fn items_near(conn: &Connection, message: i64) -> rusqlite::Result<Ve
         .query_row([message], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?;
-    let mut ids: Vec<i64> = conn
+    let mut near: Vec<(i64, bool)> = conn
         .prepare_cached(
             "SELECT id FROM items WHERE chat_id = ?1 AND msg_id BETWEEN ?2 - ?4 AND ?2 + ?4
              AND (msg_id = ?2 OR album = ?3)",
         )?
-        .query_map(params![chat, msg, album, ALBUM_SPAN], |r| r.get(0))?
+        .query_map(params![chat, msg, album, ALBUM_SPAN], |r| {
+            Ok((r.get(0)?, true))
+        })?
         .collect::<rusqlite::Result<_>>()?;
     if has_file {
-        return Ok(ids);
+        return Ok(near);
     }
     // Encabeza lo que sigue hasta el segundo texto posterior.
-    let end: Option<i64> = conn
+    let next: Vec<i64> = conn
         .prepare_cached(&format!(
             "SELECT msg_id FROM messages WHERE chat_id = ?1 AND msg_id > ?2 AND msg_id <= ?2 + {HEADER_WINDOW}
-             AND has_file = 0 AND length(text) >= {MIN_HEADER} ORDER BY msg_id LIMIT 1 OFFSET 1"
+             AND has_file = 0 AND length(text) >= {MIN_HEADER} ORDER BY msg_id LIMIT 2"
         ))?
-        .query_row([chat, msg], |r| r.get(0))
-        .optional()?;
-    let end = end.unwrap_or(msg + HEADER_WINDOW);
+        .query_map([chat, msg], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let own_end = next.first().copied().unwrap_or(i64::MAX);
+    let end = next.get(1).copied().unwrap_or(msg + HEADER_WINDOW);
     let below = conn
-        .prepare_cached("SELECT id FROM items WHERE chat_id = ?1 AND msg_id > ?2 AND msg_id <= ?3 AND date <= ?4")?
-        .query_map([chat, msg, end, date + HEADER_SECONDS], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<i64>>>()?;
-    ids.extend(below);
-    ids.sort_unstable();
-    ids.dedup();
-    Ok(ids)
+        .prepare_cached(
+            "SELECT id, msg_id < ?5 FROM items
+             WHERE chat_id = ?1 AND msg_id > ?2 AND msg_id <= ?3 AND date <= ?4",
+        )?
+        .query_map([chat, msg, end, date + HEADER_SECONDS, own_end], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<(i64, bool)>>>()?;
+    near.extend(below);
+    // Primero el valor `true`, que es el que se conserva.
+    near.sort_unstable_by_key(|(id, own)| (*id, !own));
+    near.dedup_by_key(|(id, _)| *id);
+    Ok(near)
 }

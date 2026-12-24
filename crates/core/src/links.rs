@@ -61,7 +61,12 @@ pub fn host(url: &str) -> String {
 }
 
 /// `true` si la URL apunta a un alojamiento de archivos o a un acortador.
+///
+/// Solo se admite http(s): el enlace lo escribe cualquiera y acabará abriéndose.
 pub fn is_file_host(url: &str) -> bool {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return false;
+    }
     let h = host(url);
     HOSTS
         .iter()
@@ -224,6 +229,8 @@ mod tests {
     fn ignora_lo_que_no_es_descarga() {
         assert!(labels("Mirad https://youtube.com/watch?v=1 y https://t.me/canal").is_empty());
         assert!(!is_file_host("https://notmega.nz/x"));
+        assert!(!is_file_host("file://mega.nz/x"));
+        assert!(!is_file_host("javascript:mega.nz"));
     }
 
     #[test]

@@ -1,0 +1,15 @@
+[package]
+name = "tdl-telegram"
+description = "Sesión, ingesta y descargas sobre un cliente de Telegram real o simulado."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+tdl-core = { path = "../core" }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+tokio = { version = "1.55", features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1.55", features = ["test-util"] }

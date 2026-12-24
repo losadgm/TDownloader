@@ -1,0 +1,345 @@
+//! Une sesión, ingesta y descargas, y ofrece a la interfaz una puerta de
+//! órdenes que nunca bloquea y un flujo de avisos.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use tdl_core::Store;
+use tokio::runtime::Handle;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+
+use crate::api::{ApiResult, ChatInfo, ChatKind, History, SignIn, Telegram, patiently};
+use crate::downloads::{DownloadView, Downloads, NewDownload};
+use crate::state::{Settings, State};
+use crate::sync::{Sync, SyncStatus};
+use crate::{lock, recommend};
+
+/// Archivos recientes que se miran para recomendar un chat.
+const SAMPLE: usize = 50;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Login {
+    /// Hay que pedir el teléfono.
+    Phone,
+    Code,
+    Password {
+        hint: String,
+    },
+    /// Dentro, con el nombre de la cuenta.
+    Ready(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatRow {
+    pub info: ChatInfo,
+    pub score: f32,
+    pub selected: bool,
+}
+
+impl ChatRow {
+    pub fn recommended(&self) -> bool {
+        self.score >= recommend::RECOMMENDED
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Event {
+    Login(Login),
+    /// El último paso del acceso falló; el texto se enseña tal cual.
+    LoginError(String),
+    Chats {
+        rows: Vec<ChatRow>,
+        analysing: bool,
+    },
+    Sync(SyncStatus),
+    /// Llegaron mensajes nuevos: conviene repetir la búsqueda visible.
+    Changed,
+    Downloads(Vec<DownloadView>),
+    Error(String),
+}
+
+type Sink = Arc<dyn Fn(Event) + Send + std::marker::Sync>;
+
+struct Inner<T: Telegram> {
+    client: Arc<T>,
+    store: Arc<Mutex<Store>>,
+    state: Arc<Mutex<State>>,
+    downloads: Downloads,
+    settings: Mutex<Settings>,
+    wake: Arc<Notify>,
+    sync: Arc<Sync<T>>,
+    chats: Mutex<Vec<ChatRow>>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    sink: Sink,
+}
+
+pub struct Engine<T: Telegram> {
+    inner: Arc<Inner<T>>,
+    rt: Handle,
+}
+
+impl<T: Telegram> Clone for Engine<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            rt: self.rt.clone(),
+        }
+    }
+}
+
+impl<T: Telegram> Engine<T> {
+    /// Abre los datos de `dir` y comprueba la sesión. Se llama dentro del
+    /// entorno de tokio.
+    pub fn start(
+        client: T,
+        dir: &Path,
+        default_folder: &Path,
+        sink: impl Fn(Event) + Send + std::marker::Sync + 'static,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + std::marker::Sync>> {
+        std::fs::create_dir_all(dir)?;
+        let sink: Sink = Arc::new(sink);
+        let client = Arc::new(client);
+        let store = Arc::new(Mutex::new(Store::open(&index_path(dir))?));
+        let state = State::open(&dir.join("estado.db"))?;
+        let settings = state.settings(default_folder)?;
+        let state = Arc::new(Mutex::new(state));
+        let s = sink.clone();
+        let downloads =
+            Downloads::start(client.clone(), state.clone(), settings.parallel, move |v| {
+                s(Event::Downloads(v))
+            })?;
+        let wake = Arc::new(Notify::new());
+        let s = sink.clone();
+        let sync = Arc::new(Sync {
+            client: client.clone(),
+            store: store.clone(),
+            state: state.clone(),
+            wake: wake.clone(),
+            notify: Box::new(move |st| s(Event::Sync(st))),
+            live: Mutex::default(),
+        });
+        let engine = Self {
+            inner: Arc::new(Inner {
+                client,
+                store,
+                state,
+                downloads,
+                settings: Mutex::new(settings),
+                wake,
+                sync,
+                chats: Mutex::default(),
+                tasks: Mutex::default(),
+                sink,
+            }),
+            rt: Handle::current(),
+        };
+        let e = engine.clone();
+        engine.rt.spawn(async move {
+            let waiting = |err: &crate::api::ApiError| e.emit(Event::LoginError(err.to_string()));
+            match patiently(|| e.inner.client.account(), waiting).await {
+                Ok(Some(name)) => e.enter(name),
+                Ok(None) => e.emit(Event::Login(Login::Phone)),
+                Err(err) => {
+                    e.emit(Event::Login(Login::Phone));
+                    e.emit(Event::LoginError(err.to_string()));
+                }
+            }
+        });
+        Ok(engine)
+    }
+
+    fn emit(&self, e: Event) {
+        (self.inner.sink)(e);
+    }
+
+    fn login_step<F>(&self, step: impl FnOnce(Arc<T>) -> F + Send + 'static)
+    where
+        F: Future<Output = ApiResult<Login>> + Send,
+    {
+        let e = self.clone();
+        self.rt.spawn(async move {
+            match step(e.inner.client.clone()).await {
+                Ok(Login::Ready(name)) => e.enter(name),
+                Ok(l) => e.emit(Event::Login(l)),
+                Err(err) => e.emit(Event::LoginError(err.to_string())),
+            }
+        });
+    }
+
+    pub fn request_code(&self, phone: String) {
+        self.login_step(async move |c: Arc<T>| c.request_code(&phone).await.map(|()| Login::Code));
+    }
+
+    pub fn sign_in(&self, code: String) {
+        self.login_step(async move |c: Arc<T>| {
+            Ok(match c.sign_in(&code).await? {
+                SignIn::Done(name) => Login::Ready(name),
+                SignIn::PasswordNeeded { hint } => Login::Password { hint },
+            })
+        });
+    }
+
+    pub fn check_password(&self, password: String) {
+        self.login_step(async move |c: Arc<T>| c.check_password(&password).await.map(Login::Ready));
+    }
+
+    /// Cierra la sesión. El índice y las descargas se conservan.
+    pub fn sign_out(&self) {
+        for t in lock(&self.inner.tasks).drain(..) {
+            t.abort();
+        }
+        self.inner.downloads.pause(None);
+        lock(&self.inner.sync.live).clear();
+        lock(&self.inner.chats).clear();
+        let e = self.clone();
+        self.rt.spawn(async move {
+            if let Err(err) = e.inner.client.sign_out().await {
+                e.emit(Event::Error(format!(
+                    "No se pudo cerrar la sesión en Telegram: {err}"
+                )));
+            }
+            e.emit(Event::Login(Login::Phone));
+        });
+    }
+
+    /// Ya hay sesión: empieza todo lo que la necesita.
+    fn enter(&self, name: String) {
+        self.emit(Event::Login(Login::Ready(name)));
+        let (e, sync, follow) = (
+            self.clone(),
+            self.inner.sync.clone(),
+            self.inner.sync.clone(),
+        );
+        let sink = self.inner.sink.clone();
+        let tasks = vec![
+            self.rt.spawn(async move { e.load_chats().await }),
+            self.rt.spawn(sync.run()),
+            self.rt
+                .spawn(async move { follow.follow(|| sink(Event::Changed)).await }),
+        ];
+        for old in std::mem::replace(&mut *lock(&self.inner.tasks), tasks) {
+            old.abort();
+        }
+    }
+
+    /// Lista los chats y los puntúa: primero por el nombre, al instante, y
+    /// después según sus archivos, uno a uno para no agobiar a Telegram.
+    async fn load_chats(&self) {
+        let infos = match patiently(|| self.inner.client.chats(), |_| {}).await {
+            Ok(i) => i,
+            Err(err) => {
+                return self.emit(Event::Error(format!(
+                    "No se pudo leer la lista de chats: {err}"
+                )));
+            }
+        };
+        let selected: Vec<i64> = lock(&self.inner.state)
+            .selected()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let rows = infos.into_iter().map(|info| ChatRow {
+            score: recommend::score(&info.title, None),
+            selected: selected.contains(&info.id),
+            info,
+        });
+        *lock(&self.inner.chats) = rows.collect();
+        self.publish_chats(true);
+
+        let mut order: Vec<(i64, String, ChatKind, f32)> = lock(&self.inner.chats)
+            .iter()
+            .map(|r| (r.info.id, r.info.title.clone(), r.info.kind, r.score))
+            .collect();
+        // Los prometedores primero; en los privados rara vez hay un archivo de cómics.
+        order.sort_by(|a, b| {
+            b.3.total_cmp(&a.3)
+                .then((a.2 == ChatKind::Private).cmp(&(b.2 == ChatKind::Private)))
+        });
+        for (id, title, ..) in order {
+            let page = patiently(
+                || self.inner.client.history(id, History::Files, None, SAMPLE),
+                |_| {},
+            )
+            .await;
+            let Ok(page) = page else { continue };
+            let score = recommend::score(&title, Some(&page.messages));
+            if let Some(r) = lock(&self.inner.chats).iter_mut().find(|r| r.info.id == id) {
+                r.score = score;
+            }
+            self.publish_chats(true);
+        }
+        self.publish_chats(false);
+    }
+
+    fn publish_chats(&self, analysing: bool) {
+        let rows = lock(&self.inner.chats).clone();
+        self.emit(Event::Chats { rows, analysing });
+    }
+
+    /// Añade un chat al corpus o lo quita con todo lo indexado.
+    pub fn select_chat(&self, id: i64, on: bool) {
+        let e = self.clone();
+        // Quitar un chat grande tarda; fuera del hilo de la interfaz.
+        self.rt.spawn_blocking(move || {
+            let info = {
+                let mut chats = lock(&e.inner.chats);
+                let Some(r) = chats.iter_mut().find(|r| r.info.id == id) else {
+                    return;
+                };
+                r.selected = on;
+                r.info.clone()
+            };
+            let result = (|| -> tdl_core::Result<()> {
+                let mut store = lock(&e.inner.store);
+                let state = lock(&e.inner.state);
+                if on {
+                    store.add_chat(id, &info.title)?;
+                    state.select(&info)?;
+                } else {
+                    state.unselect(id)?;
+                    drop(state);
+                    lock(&e.inner.sync.live).remove(&id);
+                    store.remove_chat(id)?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = result {
+                e.emit(Event::Error(format!(
+                    "No se pudo cambiar el chat «{}»: {err}",
+                    info.title
+                )));
+            }
+            e.inner.wake.notify_one();
+            e.emit(Event::Changed);
+        });
+    }
+
+    pub fn settings(&self) -> Settings {
+        lock(&self.inner.settings).clone()
+    }
+
+    pub fn set_settings(&self, s: Settings) {
+        self.inner.downloads.set_parallel(s.parallel);
+        if let Err(err) = lock(&self.inner.state).save_settings(&s) {
+            self.emit(Event::Error(format!(
+                "No se pudieron guardar los ajustes: {err}"
+            )));
+        }
+        *lock(&self.inner.settings) = s;
+    }
+
+    pub fn download(&self, items: Vec<NewDownload>) {
+        self.inner.downloads.add(items, self.settings().folder);
+    }
+
+    pub fn downloads(&self) -> &Downloads {
+        &self.inner.downloads
+    }
+}
+
+/// Dónde está el índice, para abrirlo también con `tdl_core::Searcher`.
+pub fn index_path(dir: &Path) -> PathBuf {
+    dir.join("indice.db")
+}
