@@ -1,0 +1,253 @@
+import { Theme, Label, Muted, Action, Bar } from "common.slint";
+import { Login, Stage } from "login.slint";
+import { SearchView, Row, Pick, Fetch } from "search.slint";
+import { DownloadsView, Download, Phase } from "downloads.slint";
+import { ChatsView, Chat } from "chats.slint";
+import { SettingsView } from "settings.slint";
+
+export { Row, Pick, Fetch, Download, Phase, Chat, Stage }
+
+export enum View { search, downloads, chats, settings }
+
+component Nav inherits Rectangle {
+    in property <string> text;
+    in property <string> badge;
+    in property <bool> current;
+    callback clicked();
+
+    height: 38px;
+    border-radius: 6px;
+    background: current ? Theme.card : touch.has-hover ? Theme.hover : transparent;
+    border-width: focus.has-focus ? 2px : 0px;
+    border-color: Theme.accent;
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-item-selected: root.current;
+    accessible-action-default => { root.clicked(); }
+
+    focus := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        Label { text: root.text; font-weight: root.current ? 600 : 400; horizontal-stretch: 1; }
+        if root.badge != "": Muted { text: root.badge; }
+    }
+}
+
+export component App inherits Window {
+    title: "TDownloader";
+    preferred-width: 1000px;
+    preferred-height: 680px;
+    min-width: 720px;
+    min-height: 460px;
+    background: Theme.window;
+    default-font-size: 14px;
+
+    in-out property <View> view: View.search;
+
+    // Acceso
+    in property <Stage> stage: Stage.loading;
+    in property <string> login-hint;
+    in property <string> login-error;
+    in property <string> login-help;
+    in-out property <bool> login-busy;
+    callback login-submit(Stage, string);
+
+    // Búsqueda
+    in property <[Row]> rows;
+    in property <[Pick]> picks;
+    in property <bool> any-picked;
+    in property <string> note;
+    in property <bool> can-show-all;
+    in property <string> empty-title;
+    in property <string> empty-detail;
+    callback search(string);
+    callback get(Row);
+    callback toggle(int);
+    callback show-all();
+    callback pick(string);
+    callback pick-none();
+
+    // Descargas
+    in property <[Download]> downloads;
+    in property <string> downloads-summary;
+    in property <string> downloads-badge;
+    in property <bool> can-pause;
+    in property <bool> can-resume;
+    in property <bool> can-clear;
+    callback pause(int);
+    callback resume(int);
+    callback remove(int);
+    callback open(int);
+    callback folder(int);
+    callback pause-all();
+    callback resume-all();
+    callback clear-done();
+
+    // Chats
+    in property <[Chat]> chats;
+    in property <bool> chats-all;
+    in property <bool> analysing;
+    in property <int> selected-count;
+    callback set-chats-all(bool);
+    callback filter-chats(string);
+    callback select-chat(string, bool);
+
+    // Ajustes
+    in property <string> download-folder;
+    in property <int> parallel: 3;
+    in property <int> max-parallel: 8;
+    in property <string> account;
+    in property <string> version;
+    callback set-folder(string);
+    callback choose-folder();
+    callback set-parallel(int);
+    callback sign-out();
+
+    // Barra lateral
+    in property <string> sync-text;
+    in property <string> sync-detail;
+    in property <float> sync-progress: -1;
+    in property <string> banner;
+    in-out property <string> error;
+
+    changed stage => {
+        if (root.stage == Stage.inside && root.view == View.search) { search-view.focus-field(); }
+    }
+    changed view => {
+        if (root.view == View.search) { search-view.focus-field(); }
+    }
+
+    HorizontalLayout {
+        visible: root.stage == Stage.inside;
+        Rectangle {
+            width: 208px;
+            background: Theme.side;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 4px;
+                Text {
+                    text: "TDownloader";
+                    color: Theme.text;
+                    font-size: 16px;
+                    font-weight: 700;
+                    height: 40px;
+                    vertical-alignment: center;
+                }
+                Nav { text: "Buscar"; current: root.view == View.search; clicked => { root.view = View.search; } }
+                Nav { text: "Descargas"; badge: root.downloads-badge; current: root.view == View.downloads; clicked => { root.view = View.downloads; } }
+                Nav { text: "Chats"; badge: root.selected-count > 0 ? root.selected-count : ""; current: root.view == View.chats; clicked => { root.view = View.chats; } }
+                Nav { text: "Ajustes"; current: root.view == View.settings; clicked => { root.view = View.settings; } }
+                Rectangle { vertical-stretch: 1; }
+                Muted { text: root.sync-text; }
+                if root.sync-progress >= 0: Bar { value: root.sync-progress; }
+                Muted { text: root.sync-detail; }
+                if root.banner != "": Rectangle {
+                    background: Theme.notice;
+                    border-radius: 6px;
+                    VerticalLayout {
+                        padding: 8px;
+                        Text { text: root.banner; color: Theme.text; font-size: 12px; wrap: word-wrap; }
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            if root.error != "": Rectangle {
+                background: Theme.notice;
+                HorizontalLayout {
+                    padding: 10px;
+                    padding-left: 20px;
+                    spacing: 10px;
+                    Text { text: root.error; color: Theme.bad; font-size: 13px; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+                    Action { text: "Cerrar"; clicked => { root.error = ""; } }
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                search-view := SearchView {
+                    visible: root.view == View.search;
+                    width: 100%;
+                    height: 100%;
+                    rows: root.rows;
+                    chats: root.picks;
+                    any-chat-checked: root.any-picked;
+                    note: root.note;
+                    can-show-all: root.can-show-all;
+                    empty-title: root.empty-title;
+                    empty-detail: root.empty-detail;
+                    search(t) => { root.search(t); }
+                    get(r) => { root.get(r); }
+                    toggle(i) => { root.toggle(i); }
+                    show-all => { root.show-all(); }
+                    filter(k) => { root.pick(k); }
+                    filter-none => { root.pick-none(); }
+                }
+                if root.view == View.downloads: DownloadsView {
+                    width: 100%;
+                    height: 100%;
+                    items: root.downloads;
+                    summary: root.downloads-summary;
+                    can-pause: root.can-pause;
+                    can-resume: root.can-resume;
+                    can-clear: root.can-clear;
+                    pause(i) => { root.pause(i); }
+                    resume(i) => { root.resume(i); }
+                    remove(i) => { root.remove(i); }
+                    open(i) => { root.open(i); }
+                    folder(i) => { root.folder(i); }
+                    pause-all => { root.pause-all(); }
+                    resume-all => { root.resume-all(); }
+                    clear-done => { root.clear-done(); }
+                }
+                if root.view == View.chats: ChatsView {
+                    width: 100%;
+                    height: 100%;
+                    chats: root.chats;
+                    show-all: root.chats-all;
+                    analysing: root.analysing;
+                    selected-count: root.selected-count;
+                    set-show-all(b) => { root.set-chats-all(b); }
+                    filter(t) => { root.filter-chats(t); }
+                    select(k, b) => { root.select-chat(k, b); }
+                    done => { root.view = View.search; }
+                }
+                if root.view == View.settings: SettingsView {
+                    width: 100%;
+                    height: 100%;
+                    folder: root.download-folder;
+                    parallel: root.parallel;
+                    max-parallel: root.max-parallel;
+                    account: root.account;
+                    version: root.version;
+                    set-folder(t) => { root.set-folder(t); }
+                    choose-folder => { root.choose-folder(); }
+                    set-parallel(n) => { root.set-parallel(n); }
+                    sign-out => { root.sign-out(); }
+                }
+            }
+        }
+    }
+
+    if root.stage != Stage.inside: Login {
+        width: 100%;
+        height: 100%;
+        stage: root.stage;
+        hint: root.login-hint;
+        error: root.login-error;
+        demo-help: root.login-help;
+        busy <=> root.login-busy;
+        submit(s, t) => { root.login-submit(s, t); }
+    }
+}

@@ -1,0 +1,84 @@
+import { ListView, LineEdit, Switch } from "std-widgets.slint";
+import { Theme, Label, Muted, Heading, Action, Empty } from "common.slint";
+
+export struct Chat {
+    key: string,
+    title: string,
+    kind: string,
+    recommended: bool,
+    selected: bool,
+}
+
+export component ChatsView inherits VerticalLayout {
+    in property <[Chat]> chats;
+    in property <bool> show-all;
+    in property <bool> analysing;
+    in property <int> selected-count;
+    callback set-show-all(bool);
+    callback filter(string);
+    callback select(string, bool);
+    callback done();
+
+    padding: 20px;
+    spacing: Theme.gap;
+    HorizontalLayout {
+        spacing: 8px;
+        height: 32px;
+        Heading { text: root.show-all ? "Todos tus chats" : "Chats recomendados"; vertical-alignment: center; }
+        Muted { text: root.analysing ? "Analizando…" : ""; horizontal-stretch: 1; }
+        Action {
+            text: root.show-all ? "Ver recomendados" : "Ver todos";
+            clicked => { root.set-show-all(!root.show-all); }
+        }
+        if root.selected-count > 0: Action { text: "Buscar"; primary: true; clicked => { root.done(); } }
+    }
+    Text {
+        text: root.show-all ? "Elige los que quieras añadir al buscador."
+            : "Parecen dedicados a compartir cómics, por su nombre y sus últimos archivos. Los que elijas se indexan en este equipo.";
+        color: Theme.muted;
+        font-size: 13px;
+        wrap: word-wrap;
+    }
+    if root.show-all: LineEdit {
+        placeholder-text: "Filtrar por nombre";
+        edited(t) => { root.filter(t); }
+    }
+    if root.chats.length > 0: ListView {
+        vertical-stretch: 1;
+        for c in root.chats: Rectangle {
+            height: 56px;
+            Rectangle {
+                y: 4px;
+                height: parent.height - 4px;
+                background: touch.has-hover ? Theme.hover : Theme.card;
+                border-radius: Theme.radius;
+                touch := TouchArea { clicked => { root.select(c.key, !c.selected); } }
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Label { text: c.title; }
+                        Muted { text: c.kind + (c.recommended && root.show-all ? " · recomendado" : ""); }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Switch {
+                            checked: c.selected;
+                            accessible-label: c.title;
+                            toggled => { root.select(c.key, self.checked); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if root.chats.length == 0: Empty {
+        vertical-stretch: 1;
+        title: root.analysing ? "Buscando chats de cómics…" : root.show-all ? "Ningún chat coincide" : "No he encontrado chats de cómics";
+        detail: root.analysing || root.show-all ? "" : "Pulsa «Ver todos» para elegirlos tú.";
+    }
+}

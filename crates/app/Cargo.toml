@@ -1,0 +1,28 @@
+[package]
+name = "tdownloader"
+description = "Buscador y gestor de descargas de cómics sobre tus chats de Telegram."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+# Dibujar con OpenGL en lugar de la CPU: animaciones más fluidas, mucha más memoria.
+gpu = ["slint/renderer-femtovg"]
+
+[dependencies]
+tdl-core = { path = "../core" }
+tdl-telegram = { path = "../telegram" }
+directories = "6"
+opener = "0.9"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+slint = { version = "1.19", default-features = false, features = [
+    "std", "compat-1-2", "backend-winit", "renderer-software", "accessibility",
+] }
+tokio = { version = "1.55", features = ["rt-multi-thread", "time"] }
+
+[build-dependencies]
+slint-build = "1.19"
+
+[dev-dependencies]
+png = "0.18"
+tempfile = "3"

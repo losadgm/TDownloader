@@ -1,0 +1,231 @@
+//! Recorre la aplicación en modo demostración y guarda una imagen de cada paso.
+//! Escribe y pulsa como lo haría una persona, así que también sirve de prueba.
+//!
+//!     xvfb-run cargo run --example capturas -- CARPETA
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::task::{Poll, Waker};
+use std::time::{Duration, Instant};
+
+use slint::platform::{PointerEventButton, WindowEvent};
+use slint::{ComponentHandle, LogicalPosition, Model, Timer};
+use tdownloader::{App, Fetch, Options, Phase, Stage, View};
+
+async fn sleep(ms: u64) {
+    #[derive(Default)]
+    struct Shared {
+        done: bool,
+        waker: Option<Waker>,
+    }
+    let shared = Rc::new(RefCell::new(Shared::default()));
+    let s = shared.clone();
+    Timer::single_shot(Duration::from_millis(ms), move || {
+        let mut s = s.borrow_mut();
+        s.done = true;
+        if let Some(w) = s.waker.take() {
+            w.wake();
+        }
+    });
+    std::future::poll_fn(move |cx| {
+        let mut s = shared.borrow_mut();
+        if s.done {
+            return Poll::Ready(());
+        }
+        s.waker = Some(cx.waker().clone());
+        Poll::Pending
+    })
+    .await;
+}
+
+async fn until(app: &App, what: &str, ok: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !ok() {
+        if start.elapsed() > Duration::from_secs(20) {
+            save(app, &std::env::temp_dir(), "tdownloader-fallo");
+            let rows: Vec<_> = app.get_rows().iter().map(|r| r.title).collect();
+            panic!(
+                "no se llegó a: {what}; {} · {} · {rows:?}",
+                app.get_sync_text(),
+                app.get_sync_detail()
+            );
+        }
+        sleep(50).await;
+    }
+    println!("{what}: {:.1} s", start.elapsed().as_secs_f32());
+}
+
+fn write(app: &App, text: &str) {
+    for c in text.chars() {
+        let text: slint::SharedString = c.into();
+        app.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        app.window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+    }
+}
+
+fn clear(app: &App) {
+    (0..60).for_each(|_| write(app, "\u{8}"));
+}
+
+fn click(app: &App, x: f32, y: f32) {
+    let position = LogicalPosition::new(x, y);
+    let button = PointerEventButton::Left;
+    app.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    app.window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    app.window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+}
+
+fn save(app: &App, folder: &Path, name: &str) {
+    let image = app.window().take_snapshot().expect("captura");
+    let file = std::fs::File::create(folder.join(format!("{name}.png"))).expect("archivo");
+    let mut png = png::Encoder::new(file, image.width(), image.height());
+    png.set_color(png::ColorType::Rgba);
+    png.set_depth(png::BitDepth::Eight);
+    png.write_header()
+        .and_then(|mut w| w.write_image_data(image.as_bytes()))
+        .expect("png");
+}
+
+async fn tour(app: App, out: PathBuf) {
+    until(&app, "pide el teléfono", || {
+        app.get_stage() == Stage::Phone
+    })
+    .await;
+    sleep(200).await;
+    save(&app, &out, "1-acceso");
+    write(&app, "+34600000000\n");
+    until(&app, "pide el código", || app.get_stage() == Stage::Code).await;
+    sleep(100).await;
+    write(&app, "00000\n");
+    until(&app, "rechaza un código falso", || {
+        !app.get_login_error().is_empty()
+    })
+    .await;
+    save(&app, &out, "2-codigo-erroneo");
+    clear(&app);
+    write(&app, "12345\n");
+    until(&app, "pide la contraseña", || {
+        app.get_stage() == Stage::Password
+    })
+    .await;
+    sleep(100).await;
+    write(&app, "demo\n");
+    until(&app, "entra", || app.get_stage() == Stage::Inside).await;
+
+    until(&app, "propone chats", || {
+        app.get_view() == View::Chats && !app.get_analysing()
+    })
+    .await;
+    sleep(200).await;
+    save(&app, &out, "3-recomendados");
+    for c in app.get_chats().iter().filter(|c| c.recommended) {
+        app.invoke_select_chat(c.key, true);
+    }
+    app.invoke_set_chats_all(true);
+    sleep(300).await;
+    save(&app, &out, "4-todos-los-chats");
+    // «Buscar», en la barra lateral.
+    click(&app, 60.0, 70.0);
+    assert!(
+        app.get_view() == View::Search,
+        "la barra lateral no responde"
+    );
+    until(&app, "empieza a indexar", || {
+        app.get_sync_detail().contains("indexados")
+    })
+    .await;
+    write(&app, "batm");
+    until(&app, "busca mientras indexa", || {
+        app.get_rows().row_count() > 0
+    })
+    .await;
+    sleep(300).await;
+    save(&app, &out, "5-tecleando");
+    until(&app, "termina de indexar", || {
+        app.get_sync_text() == "Todo al día" && !app.get_sync_detail().starts_with("3")
+    })
+    .await;
+
+    clear(&app);
+    write(&app, "batman 5");
+    until(&app, "un único resultado", || {
+        app.get_rows().row_count() == 1
+    })
+    .await;
+    app.invoke_toggle(0);
+    sleep(200).await;
+    save(&app, &out, "6-inequivoco");
+    clear(&app);
+    write(&app, "unión soviética");
+    until(&app, "por sinopsis", || {
+        app.get_rows()
+            .row_data(0)
+            .is_some_and(|r| r.title.contains("Hijo Rojo"))
+    })
+    .await;
+    clear(&app);
+    write(&app, "akira");
+    until(&app, "en partes", || {
+        app.get_rows()
+            .row_data(0)
+            .is_some_and(|r| r.source.contains("4 partes"))
+    })
+    .await;
+    app.invoke_get(app.get_rows().row_data(0).unwrap());
+    clear(&app);
+    write(&app, "asterix");
+    until(&app, "serie", || app.get_rows().row_count() == 6).await;
+    for r in app.get_rows().iter() {
+        app.invoke_get(r);
+    }
+    until(&app, "descargando", || {
+        app.get_rows()
+            .row_data(0)
+            .is_some_and(|r| r.fetch == Fetch::Active)
+    })
+    .await;
+    save(&app, &out, "7-serie");
+    app.set_view(View::Downloads);
+    sleep(2500).await;
+    let id = app.get_downloads().row_data(1).unwrap().id;
+    app.invoke_pause(id);
+    sleep(1200).await;
+    save(&app, &out, "8-descargas");
+    app.invoke_resume(id);
+    until(&app, "descarga todo", || {
+        app.get_downloads().iter().all(|d| d.phase == Phase::Done)
+    })
+    .await;
+    save(&app, &out, "9-terminadas");
+    app.set_view(View::Settings);
+    sleep(300).await;
+    save(&app, &out, "10-ajustes");
+    slint::quit_event_loop().unwrap();
+}
+
+fn main() {
+    let out = PathBuf::from(std::env::args().nth(1).expect("falta la carpeta de salida"));
+    std::fs::create_dir_all(&out).expect("carpeta de salida");
+    let data = tempfile::tempdir().expect("carpeta temporal");
+    let options = Options {
+        data: data.path().into(),
+        downloads: data.path().join("descargas"),
+    };
+    let running = tdownloader::open(options).expect("la aplicación no abre");
+    let finished = Rc::new(std::cell::Cell::new(false));
+    let (app, f) = (running.app.clone_strong(), finished.clone());
+    slint::spawn_local(async move {
+        tour(app, out).await;
+        f.set(true);
+    })
+    .unwrap();
+    slint::run_event_loop().unwrap();
+    assert!(finished.get(), "el recorrido no terminó");
+    println!("recorrido completo");
+}

@@ -148,8 +148,11 @@ impl<T: Telegram> Sync<T> {
     }
 
     async fn stage(&self, stage: Stage, chat: i64, title: &str) -> Result<(), Stop> {
+        // También aquí: un chat elegido a media vuelta aún no sabe dónde empieza,
+        // y sin eso parecería vacío.
+        self.catch_up(chat, title).await?;
         if stage == Stage::New {
-            return self.catch_up(chat, title).await;
+            return Ok(());
         }
         let kind = if stage == Stage::Files {
             History::Files

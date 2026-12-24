@@ -1,0 +1,82 @@
+import { LineEdit, SpinBox, ScrollView, AboutSlint } from "std-widgets.slint";
+import { Theme, Label, Muted, Heading, Action } from "common.slint";
+
+component Section inherits Rectangle {
+    in property <string> title;
+    background: Theme.card;
+    border-radius: Theme.radius;
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        Label { text: root.title; font-weight: 600; }
+        @children
+    }
+}
+
+export component SettingsView inherits ScrollView {
+    in property <string> folder;
+    in property <int> parallel;
+    in property <int> max-parallel;
+    in property <string> account;
+    in property <string> version;
+    callback set-folder(string);
+    callback choose-folder();
+    callback set-parallel(int);
+    callback sign-out();
+
+    VerticalLayout {
+        padding: 20px;
+        spacing: Theme.gap;
+        alignment: start;
+        Heading { text: "Ajustes"; }
+        Section {
+            title: "Descargas";
+            Muted { text: "Carpeta de destino"; }
+            HorizontalLayout {
+                spacing: 8px;
+                path := LineEdit {
+                    text: root.folder;
+                    horizontal-stretch: 1;
+                    accepted(t) => { root.set-folder(t); }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Action { text: "Guardar"; enabled: path.text != root.folder && path.text != ""; clicked => { root.set-folder(path.text); } }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Action { text: "Elegir…"; clicked => { root.choose-folder(); } }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: space-between;
+                Label { text: "Descargas a la vez"; }
+                SpinBox {
+                    width: 110px;
+                    minimum: 1;
+                    maximum: root.max-parallel;
+                    value: root.parallel;
+                    edited(v) => { root.set-parallel(v); }
+                }
+            }
+        }
+        Section {
+            title: "Cuenta";
+            HorizontalLayout {
+                spacing: 8px;
+                Label { text: root.account; horizontal-stretch: 1; }
+                Action { text: "Cerrar sesión"; clicked => { root.sign-out(); } }
+            }
+            Muted { text: "El índice y las descargas se conservan en este equipo."; }
+        }
+        Section {
+            title: "Acerca de";
+            Muted { text: "TDownloader " + root.version + ". Cliente no oficial; no pertenece a Telegram."; }
+            HorizontalLayout {
+                alignment: start;
+                AboutSlint { }
+            }
+        }
+    }
+}

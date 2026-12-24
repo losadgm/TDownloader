@@ -146,6 +146,22 @@ async fn recoge_busca_y_olvida() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn se_pueden_elegir_chats_mientras_se_leen_otros() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = SimOptions {
+        latency: Duration::from_millis(60),
+        ..SimOptions::instant()
+    };
+    let mut r = start(Sim::demo(options), dir.path());
+    r.chats().await;
+    for id in [-1001, -1002, -1003, -1004] {
+        r.engine.select_chat(id, true);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(r.synced(700).await, 358 + 382 + 39 + 218);
+}
+
+#[tokio::test(start_paused = true)]
 async fn al_reabrir_pide_solo_lo_nuevo() {
     let dir = tempfile::tempdir().unwrap();
     {

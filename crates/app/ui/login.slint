@@ -1,0 +1,89 @@
+import { LineEdit, Spinner } from "std-widgets.slint";
+import { Theme, Label, Muted, Heading, Action } from "common.slint";
+
+export enum Stage { loading, phone, code, password, inside }
+
+export component Login inherits Rectangle {
+    in property <Stage> stage;
+    in property <string> hint;
+    in property <string> error;
+    in property <string> demo-help;
+    in-out property <bool> busy;
+    callback submit(Stage, string);
+
+    background: Theme.window;
+
+    function send() {
+        if (!root.busy && field.text != "") {
+            root.busy = true;
+            root.submit(root.stage, field.text);
+        }
+    }
+
+    changed stage => {
+        field.text = "";
+        root.busy = false;
+        if (root.stage != Stage.loading && root.stage != Stage.inside) { field.focus(); }
+    }
+
+    if root.stage == Stage.loading: VerticalLayout {
+        alignment: center;
+        spacing: 12px;
+        HorizontalLayout {
+            alignment: center;
+            Spinner { indeterminate: true; width: 32px; height: 32px; }
+        }
+        Muted { text: "Abriendo…"; horizontal-alignment: center; }
+    }
+
+    Rectangle {
+        visible: root.stage != Stage.loading;
+        width: min(420px, root.width - 32px);
+        height: form.preferred-height;
+        background: Theme.card;
+        border-radius: Theme.radius;
+        border-width: 1px;
+        border-color: Theme.line;
+
+        form := VerticalLayout {
+            padding: 28px;
+            spacing: 14px;
+            Heading { text: "TDownloader"; }
+            Text {
+                text: "Busca y descarga cómics de tus propios chats. Es un cliente no oficial que usa la API de Telegram: el índice se guarda solo en este equipo.";
+                color: Theme.muted;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+            Label {
+                text: root.stage == Stage.code ? "Código que te ha enviado Telegram"
+                    : root.stage == Stage.password ? "Contraseña de la verificación en dos pasos"
+                    : "Tu número de teléfono, con prefijo";
+            }
+            field := LineEdit {
+                placeholder-text: root.stage == Stage.phone ? "+34 600 000 000" : "";
+                input-type: root.stage == Stage.password ? InputType.password : InputType.text;
+                accepted => { root.send(); }
+            }
+            if root.stage == Stage.password && root.hint != "": Muted { text: "Pista: " + root.hint; }
+            if root.error != "": Text {
+                text: root.error;
+                color: Theme.bad;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+            Action {
+                text: root.busy ? "Un momento…" : root.stage == Stage.phone ? "Enviar código" : "Continuar";
+                primary: true;
+                enabled: !root.busy && field.text != "";
+                clicked => { root.send(); }
+            }
+            if root.demo-help != "": Text {
+                text: root.demo-help;
+                color: Theme.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+    }
+}

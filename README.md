@@ -3,12 +3,34 @@
 Buscador y gestor de descargas de cómics sobre tus propios chats de Telegram.
 Cliente no oficial: usa la API de Telegram, pero no pertenece a Telegram.
 
-Estado: fase 1 (`crates/core`). Interpreta nombres de archivo, mantiene el índice
-local y busca en él. Aún no hay interfaz ni conexión con Telegram.
+Estado: fase 2. La aplicación completa funciona contra un Telegram simulado;
+la conexión real llega en la fase 5 del plan.
 
 ```sh
-cargo test                                                       # pruebas
-cargo run --release --example probar -- nombres.txt              # cómo interpreta cada nombre
-cargo run --release --example probar -- nombres.txt "batman 5"   # buscar en esa lista
-cargo run --release --example bench -- 500000                    # rendimiento (cerca de 1 min)
+cargo run --release -p tdownloader     # abrir la aplicación (modo demostración)
+cargo test                             # pruebas
 ```
+
+En la demostración vale cualquier teléfono, el código es `12345` y la contraseña
+`demo`. Los datos quedan en la carpeta de datos del usuario, bajo
+`tdownloader/demostracion`; con `--datos CARPETA` se usa otra.
+
+## Partes
+
+- `crates/core`: interpreta nombres de archivo, mantiene el índice y busca. Sin red.
+- `crates/telegram`: acceso, ingesta, descargas y el Telegram simulado.
+- `crates/app`: la ventana, en Slint.
+
+## Herramientas
+
+```sh
+# Cómo se interpreta una lista de nombres, y buscar en ella
+cargo run --release -p tdl-core --example probar -- nombres.txt
+cargo run --release -p tdl-core --example probar -- nombres.txt "batman 5"
+# Rendimiento con 500.000 archivos (cerca de 1 min)
+cargo run --release -p tdl-core --example bench -- 500000
+# Recorrido automático de la aplicación con capturas
+xvfb-run cargo run -p tdownloader --example capturas -- CARPETA
+```
+
+La interfaz se dibuja con la CPU. Con `--features gpu` usa OpenGL.
