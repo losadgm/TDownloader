@@ -1,26 +1,33 @@
 //! Traduce entre el motor y la ventana. Vive entero en el hilo de la interfaz.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use slint::platform::WindowEvent;
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
+use slint::{
+    ComponentHandle, Image, Model, ModelRc, SharedPixelBuffer, SharedString, Timer, TimerMode,
+    VecModel, Weak,
+};
 use tdl_core::parser::{is_comic_ext, split_extension};
 use tdl_core::text::{fold, is_vague, words};
-use tdl_core::{Filter, Ideas, Outcome, ResultGroup, Source, Tier};
-use tdl_metadata::Ask as Cards;
+use tdl_core::{Filter, Ideas, Outcome, ResultGroup, Source, Tier, Wanted};
+use tdl_metadata::catalog::{Ask as Catalog, Event as Told};
+use tdl_metadata::covers::Pixels;
+use tdl_metadata::{Ask as Cards, Failure as Refused};
 use tdl_telegram::state::{MAX_PARALLEL, Settings};
 use tdl_telegram::{
     ChatKind, ChatRow, DownloadState, DownloadView, Engine, Event, Login, NewDownload, Sim,
     SyncStatus,
 };
 
+use crate::account;
 use crate::assistant::{self, Answer, Trouble};
-use crate::finder::{Ask, Found, Request};
+use crate::finder::{Ask, Details, Found, Request};
 use crate::format::{bytes, count, duration, tidy};
 use crate::hints::{Hint, Hints};
 use crate::prefs::{MIN_HEIGHT, MIN_WIDTH, Prefs};
@@ -116,9 +123,39 @@ pub(crate) struct Ui {
     /// Quien completa las fichas, cuando ya está en marcha.
     cards: Option<Sender<Cards>>,
     cards_on: bool,
-    /// La serie cuya ficha se está viendo, y cómo se llama en los archivos.
-    series: Option<(String, String)>,
-    card: Option<tdl_core::Card>,
+    catalog: Option<Sender<Catalog>>,
+    token_file: PathBuf,
+    /// El cómic cuya ficha se está viendo.
+    seen: Option<Wanted>,
+    details: Details,
+    quest: Quest,
+    /// Portadas de la lista. `None`: se ha mirado y todavía no la hay.
+    thumbs: HashMap<Wanted, Option<Image>>,
+    /// Primera fila que se ve y cuántas caben.
+    view: (usize, usize),
+    /// Al pasar deprisa por la lista no se pide nada.
+    settle: Timer,
+    /// Al teclear, menos aún: lo que se ve cambia con cada letra.
+    fetch: Timer,
+}
+
+/// Cómo va la búsqueda de lo que falta de la ficha.
+#[derive(Default)]
+enum Quest {
+    #[default]
+    Going,
+    /// Nadie sabe más.
+    Over,
+    /// No se puede preguntar hasta entonces.
+    Until(Instant),
+}
+
+/// Portadas pequeñas que se guardan en memoria: unos 25 kB cada una.
+const THUMBS: usize = 200;
+
+fn picture(p: &Pixels) -> Image {
+    let buffer = SharedPixelBuffer::clone_from_slice(&p.rgb, p.width, p.height);
+    Image::from_rgb8(buffer)
 }
 
 impl Ui {
@@ -128,6 +165,7 @@ impl Ui {
         finder: Sender<Ask>,
         model: Sender<assistant::Ask>,
         (chosen, chosen_file): (Chosen, PathBuf),
+        token_file: PathBuf,
         prefs: &Prefs,
     ) {
         let ui = Ui {
@@ -169,8 +207,15 @@ impl Ui {
             hushed: false,
             cards: None,
             cards_on: prefs.cards,
-            series: None,
-            card: None,
+            catalog: None,
+            token_file,
+            seen: None,
+            details: Details::default(),
+            quest: Quest::default(),
+            thumbs: HashMap::new(),
+            view: (0, 10),
+            settle: Timer::default(),
+            fetch: Timer::default(),
         };
         app.set_rows(ModelRc::from(ui.rows.clone()));
         app.set_downloads(ModelRc::from(ui.download_rows.clone()));
@@ -240,31 +285,58 @@ impl Ui {
                 ui.cards_on = on;
                 ui.app(|a| a.set_cards_on(on));
                 ui.tell_cards(Cards::Enable(on));
+                ui.tell_catalog(Catalog::Enable(on));
                 ui.show_card();
+                ui.want_covers();
             });
         });
         app.on_show_card(|i| with(|ui| ui.open_card(i as usize)));
         app.on_close_card(|| {
             with(|ui| {
-                ui.series = None;
-                ui.app(|a| a.set_card_open(false));
+                ui.seen = None;
+                ui.details = Details::default();
+                ui.app(|a| {
+                    a.set_card_open(false);
+                    a.set_card(Card::default());
+                });
             });
         });
         app.on_visit_card(|| {
             with(|ui| {
-                if let Some(c) = &ui.card {
-                    ui.browse(&c.url);
+                if let Some(url) = ui.details.url() {
+                    ui.browse(&url);
                 }
             });
         });
-        app.on_reject_card(|| {
+        app.on_reject_card(|| with(|ui| ui.reject_card()));
+        app.on_viewed(|top, fit| {
             with(|ui| {
-                if let (Some((series, _)), Some(card)) = (&ui.series, &ui.card) {
-                    let (series, source) = (series.clone(), card.source.clone());
-                    ui.tell_cards(Cards::Reject { series, source });
-                }
+                ui.view = (top.max(0) as usize, fit.max(0) as usize);
+                ui.want_covers();
             });
         });
+        app.on_open_account(|| {
+            with(|ui| {
+                ui.account_status(false, Ok(""));
+                ui.app(|a| a.set_account_open(true));
+            });
+        });
+        app.on_account_enter(|user, password| {
+            with(|ui| {
+                if user.trim().is_empty() || password.is_empty() {
+                    return ui.account_status(false, Err("Faltan el usuario o la contraseña."));
+                }
+                ui.account_status(true, Ok("Entrando…"));
+                ui.tell_catalog(Catalog::Login(user.trim().into(), password.into()));
+            });
+        });
+        app.on_account_drop(|| {
+            with(|ui| {
+                ui.tell_catalog(Catalog::Token(None));
+                ui.keep_token(None);
+            });
+        });
+        app.on_account_sign_up(|| with(|ui| ui.browse(account::SIGN_UP)));
         app.on_get(|r| with(|ui| ui.get(&r)));
         app.on_toggle(|i| {
             with(|ui| {
@@ -387,6 +459,7 @@ impl Ui {
             Event::Changed => {
                 let _ = self.finder.send(Ask::Changed);
                 self.tell_cards(Cards::Look);
+                self.tell_catalog(Catalog::Look);
             }
             Event::Downloads(v) => {
                 let before: Vec<_> = self
@@ -479,13 +552,14 @@ impl Ui {
             }
         };
         let found = match found {
-            Found::Card(series, card) => {
-                if self.series.as_ref().is_some_and(|(s, _)| *s == series) {
-                    self.card = card;
+            Found::Card(w, details) => {
+                if self.seen.as_ref() == Some(&w) {
+                    self.details = *details;
                     self.show_card();
                 }
                 return;
             }
+            Found::Covers(all) => return self.covers_read(all),
             f => f,
         };
         // Una respuesta a lo que ya no está escrito solo haría parpadear.
@@ -493,7 +567,7 @@ impl Ui {
             return;
         }
         let (outcome, total) = match found {
-            Found::Card(..) => return,
+            Found::Card(..) | Found::Covers(_) => return,
             Found::Results(o) => (o, None),
             Found::Catalogue {
                 page,
@@ -831,6 +905,7 @@ impl Ui {
             }
         }
         sync_model(&self.rows, rows);
+        self.want_covers();
 
         let hidden = o.results.len() - shown.min(o.results.len());
         let mut note = String::new();
@@ -918,9 +993,14 @@ impl Ui {
             source.push(format!("{} partes", s.parts.len()));
         }
         source.retain(|s| !s.is_empty());
+        let cover = (index == 0)
+            .then(|| self.thumbs.get(&Wanted::of(&r.info))?.clone())
+            .flatten();
         Row {
             head: index == 0,
             title: title.into(),
+            has_cover: cover.is_some(),
+            cover: cover.unwrap_or_default(),
             source: source.join(" · ").into(),
             snippet: r.snippet.as_deref().unwrap_or_default().into(),
             warning: if s.incomplete {
@@ -1008,10 +1088,80 @@ impl Ui {
         }
     }
 
-    /// Hay ficha nueva de una serie, o se ha descartado la que tenía.
+    pub(crate) fn catalogue_ready(&mut self, catalog: Sender<Catalog>) {
+        self.catalog = Some(catalog);
+        let token = account::load(&self.token_file);
+        self.app(|a| a.set_account_active(token.is_some()));
+        self.tell_catalog(Catalog::Token(token));
+        self.tell_catalog(Catalog::Enable(self.cards_on));
+    }
+
+    fn tell_catalog(&self, a: Catalog) {
+        if let Some(catalog) = &self.catalog {
+            let _ = catalog.send(a);
+        }
+    }
+
+    pub(crate) fn catalogued(&mut self, e: Told) {
+        match e {
+            Told::Cover(w) => {
+                self.ask_card(&w);
+                if self.thumbs.contains_key(&w) {
+                    let _ = self.finder.send(Ask::Covers(vec![w]));
+                }
+            }
+            Told::Issue(w) => self.ask_card(&w),
+            Told::Unknown(w) => {
+                if self.seen.as_ref() == Some(&w) {
+                    self.quest = Quest::Over;
+                    self.show_card();
+                }
+            }
+            Told::Exhausted(time) => {
+                self.quest = Quest::Until(Instant::now() + time);
+                self.show_card();
+            }
+            Told::BadToken => {
+                self.keep_token(None);
+                let text = "El catálogo de cómics ya no acepta la cuenta. Se puede volver a entrar desde el menú.";
+                self.app(|a| a.invoke_show_toast(text.into()));
+            }
+            Told::Login(Ok(token)) => self.keep_token(Some(&token)),
+            Told::Login(Err(e)) => self.account_status(
+                false,
+                Err(match e {
+                    Refused::Denied | Refused::Missing => {
+                        "No reconoce ese usuario o esa contraseña."
+                    }
+                    Refused::Later | Refused::Busy(_) => {
+                        "El catálogo no responde. Prueba dentro de un rato."
+                    }
+                }),
+            ),
+        }
+    }
+
+    fn keep_token(&mut self, token: Option<&str>) {
+        let saved = account::save(&self.token_file, token);
+        self.app(|a| a.set_account_active(token.is_some()));
+        match saved {
+            Ok(()) => self.account_status(false, Ok("")),
+            Err(e) => self.account_status(false, Err(&format!("No se ha podido guardar: {e}"))),
+        }
+    }
+
+    fn account_status(&self, busy: bool, status: Result<&str, &str>) {
+        self.app(|a| {
+            a.set_account_busy(busy);
+            a.set_account_failed(status.is_err());
+            a.set_account_status(status.unwrap_or_else(|e| e).into());
+        });
+    }
+
+    /// Hay algo nuevo de una serie, o se ha descartado lo que tenía.
     pub(crate) fn card_changed(&mut self, series: &str) {
-        if self.series.as_ref().is_some_and(|(s, _)| s == series) {
-            let _ = self.finder.send(Ask::Card(series.to_owned()));
+        if let Some(w) = self.seen.clone().filter(|w| w.series == series) {
+            self.ask_card(&w);
         }
         // El catálogo no depende de las fichas; lo que se busca, sí.
         if !self.query.trim().is_empty() {
@@ -1019,49 +1169,215 @@ impl Ui {
         }
     }
 
+    /// Vuelve a leer la ficha, si es la que se ve.
+    fn ask_card(&self, w: &Wanted) {
+        if self.seen.as_ref() == Some(w) {
+            let _ = self.finder.send(Ask::Card(w.clone()));
+        }
+    }
+
     fn open_card(&mut self, result: usize) {
         let Some(r) = self.outcome.results.get(result) else {
             return;
         };
-        let key = r.info.title_key();
-        self.series = Some((key.clone(), r.info.title.clone()));
-        self.card = None;
-        let _ = self.finder.send(Ask::Card(key));
+        let w = Wanted::of(&r.info);
+        self.seen = Some(w.clone());
+        self.details = Details::default();
+        self.quest = Quest::Going;
+        self.ask_card(&w);
+        self.tell_catalog(Catalog::Open(w));
         self.learn(Hint::Card);
     }
 
-    fn show_card(&self) {
-        let Some((_, name)) = &self.series else {
+    /// Lo que se ve no es ese cómic: se busca otra edición.
+    fn reject_card(&mut self) {
+        let Some(w) = self.seen.clone() else { return };
+        if let Some(e) = &self.details.edition {
+            self.quest = Quest::Going;
+            // Sin portada hasta que llegue la de la otra edición.
+            self.thumbs.insert(w.clone(), None);
+            self.tell_catalog(Catalog::Reject(w, e.id));
+            self.show_results();
+        } else if let Some(card) = &self.details.card {
+            let source = card.source.clone();
+            self.tell_cards(Cards::Reject {
+                series: w.series,
+                source,
+            });
+        }
+    }
+
+    /// Pide las portadas de lo que se ve, cuando se deja de mover.
+    fn want_covers(&self) {
+        self.settle
+            .start(TimerMode::SingleShot, Duration::from_millis(200), || {
+                with(|ui| ui.read_covers())
+            });
+    }
+
+    /// Los cómics que hay ahora en pantalla.
+    fn in_view(&self) -> Vec<Wanted> {
+        let (top, fit) = self.view;
+        let rows = (top..top + fit).map_while(|i| self.rows.row_data(i));
+        let heads = rows.filter(|r| r.head);
+        heads
+            .filter_map(|r| self.outcome.results.get(r.result as usize))
+            .map(|r| Wanted::of(&r.info))
+            .collect()
+    }
+
+    fn read_covers(&mut self) {
+        let seen = self.in_view();
+        if self.thumbs.len() > THUMBS {
+            self.thumbs.retain(|w, _| seen.contains(w));
+        }
+        let new: Vec<Wanted> = seen
+            .into_iter()
+            .filter(|w| !self.thumbs.contains_key(w))
+            .collect();
+        if new.is_empty() {
+            return self.show_missing();
+        }
+        for w in &new {
+            self.thumbs.insert(w.clone(), None);
+        }
+        let _ = self.finder.send(Ask::Covers(new));
+    }
+
+    fn covers_read(&mut self, all: Vec<(Wanted, Option<Pixels>)>) {
+        let mut any = false;
+        for (w, p) in all {
+            any |= p.is_some();
+            self.thumbs.insert(w, p.as_ref().map(picture));
+        }
+        if any {
+            for i in 0..self.rows.row_count() {
+                self.dress(i);
+            }
+        }
+        self.show_missing();
+    }
+
+    /// Pone a una fila su portada, si ya se tiene.
+    fn dress(&self, i: usize) {
+        let Some(mut row) = self.rows.row_data(i).filter(|r| r.head && !r.has_cover) else {
             return;
         };
-        let card = match &self.card {
-            Some(c) => {
-                let year = c.year.map(|y| y.to_string()).unwrap_or_default();
-                let mut origin = vec![c.source.as_str(), &year, &c.publisher];
-                origin.retain(|s| !s.is_empty());
-                let names = c.aliases.iter().take(12).map(String::as_str);
-                Card {
-                    title: c.title.as_str().into(),
-                    origin: origin.join(" · ").into(),
-                    summary: c.summary.as_str().into(),
-                    authors: c.authors.join(", ").into(),
-                    genres: c.genres.join(", ").into(),
-                    names: names.collect::<Vec<_>>().join(" · ").into(),
-                    source: c.source.as_str().into(),
-                    missing: SharedString::new(),
-                }
-            }
-            None => Card {
-                title: name.as_str().into(),
-                missing: if self.cards_on {
-                    "Todavía no tiene ficha. Se van buscando poco a poco, y algunas no se encuentran."
-                } else {
-                    "Las fichas de internet están desactivadas. Se activan en el menú."
-                }
-                .into(),
-                ..Card::default()
-            },
+        let Some(r) = self.outcome.results.get(row.result as usize) else {
+            return;
         };
+        if let Some(Some(image)) = self.thumbs.get(&Wanted::of(&r.info)) {
+            row.cover = image.clone();
+            row.has_cover = true;
+            self.rows.set_row_data(i, row);
+        }
+    }
+
+    /// Dice al catálogo qué portadas de las que se ven faltan.
+    fn show_missing(&self) {
+        let wait = Duration::from_millis(700);
+        self.fetch.start(TimerMode::SingleShot, wait, || {
+            with(|ui| ui.fetch_missing());
+        });
+    }
+
+    fn fetch_missing(&self) {
+        let mut seen = self.in_view();
+        seen.retain(|w| matches!(self.thumbs.get(w), Some(None)));
+        self.tell_catalog(Catalog::Show {
+            all: seen,
+            browsing: self.query.trim().is_empty(),
+        });
+    }
+
+    fn show_card(&self) {
+        let Some(w) = &self.seen else { return };
+        let d = &self.details;
+        let mut card = Card {
+            title: w.title.as_str().into(),
+            ..Card::default()
+        };
+        if let Some(p) = &d.cover {
+            card.cover = picture(p);
+            card.has_cover = true;
+        }
+        let known = d.edition.is_some() || d.card.is_some() || d.cover.is_some();
+        let progress = match &self.quest {
+            _ if !self.cards_on => String::new(),
+            Quest::Going => "Buscándolo en el catálogo…".into(),
+            Quest::Over => String::new(),
+            Quest::Until(at) => {
+                let left = at.saturating_duration_since(Instant::now()).as_secs();
+                let account = "Con una cuenta gratuita admite muchas más: está en el menú.";
+                format!(
+                    "El catálogo no admite más consultas por ahora; se volverá a intentar en {} min. {account}",
+                    left.div_ceil(60).max(1)
+                )
+            }
+        };
+        if !known {
+            card.missing = if !self.cards_on {
+                "Las fichas de internet están desactivadas. Se activan en el menú.".into()
+            } else if progress.is_empty() {
+                "Este cómic no aparece en ningún catálogo.".into()
+            } else {
+                progress.into()
+            };
+        } else {
+            let whole = d.issue.as_ref().is_some_and(|i| i.detailed) && d.cover.is_some();
+            if !whole {
+                card.note = progress.into();
+            }
+            if let Some(c) = &d.card {
+                card.title = c.title.as_str().into();
+                card.origin = join([c.source.as_str(), &number(c.year), &c.publisher], " · ");
+                card.summary = c.summary.as_str().into();
+                card.writers = c.authors.join(", ").into();
+                card.genres = c.genres.join(", ").into();
+                card.names = c
+                    .aliases
+                    .iter()
+                    .take(12)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+                    .into();
+                card.source = c.source.as_str().into();
+            }
+            if let Some(e) = &d.edition {
+                card.title = e.name.as_str().into();
+                let issues = match e.issues {
+                    1 => String::new(),
+                    n => format!("{n} números"),
+                };
+                card.origin = join([e.publisher.as_str(), &number(e.year), &issues], " · ");
+                card.source = "Grand Comics Database".into();
+            }
+            if let Some(i) = &d.issue {
+                let single = d.edition.as_ref().is_some_and(|e| e.issues == 1);
+                let number = if single || !i.number.contains(|c: char| c.is_ascii_digit()) {
+                    String::new()
+                } else {
+                    format!("Nº {}", i.number)
+                };
+                card.issue = join([number.as_str(), &i.title], " · ");
+                let pages = i.pages.map(|p| format!("{p} páginas")).unwrap_or_default();
+                let isbn = if i.isbn.is_empty() {
+                    String::new()
+                } else {
+                    format!("ISBN {}", i.isbn)
+                };
+                card.details = join([i.date.as_str(), &pages, &isbn], "\n");
+                if !i.summary.is_empty() {
+                    card.summary = i.summary.as_str().into();
+                }
+                if !i.writers.is_empty() {
+                    card.writers = i.writers.join(", ").into();
+                }
+                card.artists = i.artists.join(", ").into();
+                card.characters = i.characters.join(", ").into();
+            }
+        }
         self.app(|a| {
             a.set_card(card);
             a.set_card_open(true);
@@ -1466,6 +1782,16 @@ fn download_row(d: &DownloadView) -> Download {
 }
 
 /// Cambia solo las filas distintas, para no redibujar la lista entera.
+fn number(n: Option<u32>) -> String {
+    n.map(|n| n.to_string()).unwrap_or_default()
+}
+
+/// Une lo que no esté vacío.
+fn join<const N: usize>(parts: [&str; N], with: &str) -> SharedString {
+    let some: Vec<&str> = parts.into_iter().filter(|s| !s.is_empty()).collect();
+    some.join(with).into()
+}
+
 fn sync_model<T: PartialEq + Clone + 'static>(model: &VecModel<T>, new: Vec<T>) {
     while model.row_count() > new.len() {
         model.remove(model.row_count() - 1);

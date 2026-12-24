@@ -5,6 +5,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
+use crate::issues::{self, Edition, Issue, Wanted};
 use crate::store::{open_connection, text_tokens};
 use crate::text::key;
 use crate::{Result, parser};
@@ -23,6 +24,8 @@ pub struct Card {
     pub publisher: String,
     pub year: Option<u32>,
     pub url: String,
+    /// Solo ayuda a buscar; no se enseña.
+    pub hidden: bool,
 }
 
 /// Una serie de la que aún no se ha preguntado.
@@ -42,7 +45,8 @@ pub(crate) const TABLES: &str = "
       id INTEGER PRIMARY KEY, title_key TEXT NOT NULL, source TEXT NOT NULL,
       title TEXT NOT NULL, aliases TEXT NOT NULL, summary TEXT NOT NULL,
       authors TEXT NOT NULL, genres TEXT NOT NULL, publisher TEXT NOT NULL,
-      year INTEGER, url TEXT NOT NULL, rejected INTEGER NOT NULL DEFAULT 0,
+      year INTEGER, url TEXT NOT NULL, hidden INTEGER NOT NULL,
+      rejected INTEGER NOT NULL DEFAULT 0,
       UNIQUE(title_key, source));
     CREATE TABLE aliases(
       alias_key TEXT NOT NULL, title_key TEXT NOT NULL, card INTEGER NOT NULL,
@@ -56,7 +60,8 @@ pub(crate) const TABLES: &str = "
       text, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 0');
     CREATE VIRTUAL TABLE card_vocab USING fts5vocab('card_texts', 'row');";
 
-const COLUMNS: &str = "source, title, aliases, summary, authors, genres, publisher, year, url";
+const COLUMNS: &str =
+    "source, title, aliases, summary, authors, genres, publisher, year, url, hidden";
 
 fn read(r: &Row) -> rusqlite::Result<Card> {
     let list = |i: usize| -> rusqlite::Result<Vec<String>> {
@@ -73,6 +78,7 @@ fn read(r: &Row) -> rusqlite::Result<Card> {
         publisher: r.get(6)?,
         year: r.get(7)?,
         url: r.get(8)?,
+        hidden: r.get(9)?,
     })
 }
 
@@ -87,7 +93,7 @@ fn join(list: &[String]) -> String {
 pub(crate) fn card(conn: &Connection, title_key: &str) -> Result<Option<Card>> {
     Ok(conn
         .prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM cards WHERE title_key = ?1 AND rejected = 0
+            "SELECT {COLUMNS} FROM cards WHERE title_key = ?1 AND rejected = 0 AND hidden = 0
              ORDER BY summary = '', id LIMIT 1"
         ))?
         .query_row([title_key], read)
@@ -125,7 +131,7 @@ pub(crate) fn matching(conn: &Connection, expr: &str, limit: usize) -> Result<Ve
                (SELECT rowid AS found FROM card_texts WHERE card_texts MATCH ?1 ORDER BY rank LIMIT ?2)
              JOIN cards ON id = found"
         ))?
-        .query_map(params![expr, limit as i64], |r| Ok((r.get(9)?, read(r)?)))?
+        .query_map(params![expr, limit as i64], |r| Ok((r.get(10)?, read(r)?)))?
         .collect::<rusqlite::Result<_>>()?)
 }
 
@@ -152,7 +158,7 @@ impl Cards {
         Ok(Self { conn })
     }
 
-    /// Series sin ficha por las que no se ha preguntado a `source`, primero las que más
+    /// Series por las que no se ha preguntado a `source`, primero las que más
     /// archivos tienen.
     ///
     /// Solo salen las de chats donde se comparten cómics: el nombre de un PDF
@@ -165,7 +171,6 @@ impl Cards {
              SELECT title_key, min(name) FROM items
              WHERE title_key <> '' AND chat_id IN comics
                AND title_key NOT IN (SELECT title_key FROM lookups WHERE source = ?1)
-               AND title_key NOT IN (SELECT title_key FROM cards)
              GROUP BY title_key ORDER BY count(*) DESC, title_key LIMIT ?2",
         )?;
         let series = all.query_map(params![source, limit as i64], |r| {
@@ -175,6 +180,72 @@ impl Cards {
             })
         })?;
         Ok(series.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn asked(&self, series: &str, source: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM lookups WHERE title_key = ?1 AND source = ?2")?
+            .exists([series, source])?)
+    }
+
+    /// Cómo se llama una serie según sus fichas: primero los títulos.
+    pub fn names(&self, series: &str) -> Result<Vec<String>> {
+        let cards: Vec<Card> = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT {COLUMNS} FROM cards WHERE title_key = ?1 AND rejected = 0 ORDER BY id"
+            ))?
+            .query_map([series], read)?
+            .collect::<rusqlite::Result<_>>()?;
+        let titles = cards.iter().map(|c| c.title.clone());
+        let others = cards.iter().flat_map(|c| c.aliases.iter().take(4).cloned());
+        Ok(titles.chain(others).collect())
+    }
+
+    /// Dirección de la ficha de esa fuente.
+    pub fn url(&self, series: &str, source: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT url FROM cards WHERE title_key = ?1 AND source = ?2 AND rejected = 0",
+            )?
+            .query_row([series, source], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn edition(&self, w: &Wanted) -> Result<Option<Edition>> {
+        issues::edition(&self.conn, w)
+    }
+
+    pub fn issue(&self, e: &Edition, num: Option<u32>) -> Result<Option<Issue>> {
+        issues::issue(&self.conn, e, num)
+    }
+
+    pub fn save_edition(&self, w: &Wanted, e: &Edition) -> Result<()> {
+        issues::save_edition(&self.conn, w, e)
+    }
+
+    pub fn save_issues(&mut self, edition: i64, all: &[Issue]) -> Result<()> {
+        issues::save_issues(&mut self.conn, edition, all)
+    }
+
+    pub fn rejected_editions(&self, w: &Wanted) -> Result<Vec<i64>> {
+        issues::rejected(&self.conn, w)
+    }
+
+    /// Esa edición no es la del archivo. Se podrá buscar otra.
+    pub fn reject_edition(&self, w: &Wanted, id: i64) -> Result<()> {
+        issues::reject(&self.conn, w, id)
+    }
+
+    /// Olvida que ya se preguntó a `source`.
+    pub fn ask_again(&self, series: &str, source: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM lookups WHERE title_key = ?1 AND source = ?2",
+            [series, source],
+        )?;
+        Ok(())
     }
 
     /// Apunta que ya se ha preguntado a `source`, y lo que haya respondido.
@@ -198,11 +269,11 @@ impl Cards {
                 None => {}
             }
             tx.execute(
-                "INSERT INTO cards(title_key, source, title, aliases, summary, authors, genres, publisher, year, url)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT INTO cards(title_key, source, title, aliases, summary, authors, genres, publisher, year, url, hidden)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     series, c.source, c.title, join(&c.aliases), c.summary.trim(),
-                    join(&c.authors), join(&c.genres), c.publisher, c.year, c.url
+                    join(&c.authors), join(&c.genres), c.publisher, c.year, c.url, c.hidden
                 ],
             )?;
             let id = tx.last_insert_rowid();

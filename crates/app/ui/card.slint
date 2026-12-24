@@ -2,17 +2,26 @@
 
 import { ListView } from "std-widgets.slint";
 import { Theme, Icons } from "theme.slint";
-import { Button, ButtonKind, StatusPage, KeyScroll, ScrollArea, ScrollZone } from "widgets.slint";
+import { Button, ButtonKind, Icon, StatusPage, KeyScroll, ScrollArea, ScrollZone } from "widgets.slint";
 
 export struct Card {
     title: string,
-    // De quién es, y el año y la editorial si constan.
+    // Número y título de ese número.
+    issue: string,
+    // De qué edición es.
     origin: string,
+    cover: image,
+    has-cover: bool,
     summary: string,
-    // Autores, géneros y otros títulos; vacío lo que no conste.
-    authors: string,
+    // Vacío lo que no conste.
+    writers: string,
+    artists: string,
+    characters: string,
     genres: string,
     names: string,
+    details: string,
+    // Qué se está haciendo para completarla.
+    note: string,
     // Nombre del sitio de donde sale; vacío si no hay ficha.
     source: string,
     // Por qué no la hay.
@@ -69,14 +78,14 @@ export component CardPanel inherits Rectangle {
                     clicked => { root.close(); }
                 }
             }
-            if root.card.source == "": StatusPage {
+            if root.card.missing != "": StatusPage {
                 vertical-stretch: 1;
                 icon: Icons.comic;
                 icon-size: 56px;
                 title: root.card.title;
                 text: root.card.missing;
             }
-            if root.card.source != "": Rectangle {
+            if root.card.missing == "": Rectangle {
                 vertical-stretch: 1;
                 KeyScroll {
                     area: ScrollArea.downloads;
@@ -89,21 +98,65 @@ export component CardPanel inherits Rectangle {
                     for c in [root.card]: VerticalLayout {
                         spacing: 12px;
                         padding-right: 8px;
-                        VerticalLayout {
-                            spacing: 3px;
-                            Text {
-                                text: c.title;
-                                color: Theme.window-fg;
-                                font-size: Theme.title-size;
-                                font-weight: 700;
-                                wrap: word-wrap;
+                        HorizontalLayout {
+                            spacing: 14px;
+                            Rectangle {
+                                width: min(170px, root.width * 0.42);
+                                height: c.has-cover ? self.width * c.cover.height / c.cover.width : self.width * 1.45;
+                                border-radius: 8px;
+                                clip: true;
+                                background: Theme.card-bg;
+                                if c.has-cover: Image {
+                                    width: 100%;
+                                    height: 100%;
+                                    source: c.cover;
+                                    accessible-role: image;
+                                    accessible-label: "Portada de " + c.title;
+                                }
+                                if !c.has-cover: Icon {
+                                    source: Icons.comic;
+                                    color: Theme.faint-fg;
+                                    width: 48px;
+                                    height: 48px;
+                                }
                             }
-                            Text {
-                                text: c.origin;
-                                color: Theme.dim-fg;
-                                font-size: Theme.small-size;
-                                wrap: word-wrap;
+                            VerticalLayout {
+                                spacing: 5px;
+                                horizontal-stretch: 1;
+                                alignment: start;
+                                Text {
+                                    text: c.title;
+                                    color: Theme.window-fg;
+                                    font-size: Theme.title-size;
+                                    font-weight: 700;
+                                    wrap: word-wrap;
+                                }
+                                if c.issue != "": Text {
+                                    text: c.issue;
+                                    color: Theme.window-fg;
+                                    font-size: Theme.font-size;
+                                    font-weight: 600;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: c.origin;
+                                    color: Theme.dim-fg;
+                                    font-size: Theme.small-size;
+                                    wrap: word-wrap;
+                                }
+                                if c.details != "": Text {
+                                    text: c.details;
+                                    color: Theme.dim-fg;
+                                    font-size: Theme.small-size;
+                                    wrap: word-wrap;
+                                }
                             }
+                        }
+                        if c.note != "": Text {
+                            text: c.note;
+                            color: Theme.dim-fg;
+                            font-size: Theme.small-size;
+                            wrap: word-wrap;
                         }
                         if c.summary != "": Text {
                             text: c.summary;
@@ -111,7 +164,9 @@ export component CardPanel inherits Rectangle {
                             font-size: Theme.font-size;
                             wrap: word-wrap;
                         }
-                        if c.authors != "": Fact { name: "Autores"; value: c.authors; }
+                        if c.writers != "": Fact { name: "Guion"; value: c.writers; }
+                        if c.artists != "": Fact { name: "Dibujo"; value: c.artists; }
+                        if c.characters != "": Fact { name: "Personajes"; value: c.characters; }
                         if c.genres != "": Fact { name: "Géneros"; value: c.genres; }
                         if c.names != "": Fact { name: "También se llama"; value: c.names; }
                     }
@@ -120,7 +175,8 @@ export component CardPanel inherits Rectangle {
             if root.card.source != "": HorizontalLayout {
                 spacing: 8px;
                 Button {
-                    text: "Ver en " + root.card.source;
+                    text: "Ver en la web";
+                    tooltip: root.card.source;
                     show-icon: true;
                     icon: Icons.link;
                     clicked => { root.visit(); }
@@ -129,7 +185,7 @@ export component CardPanel inherits Rectangle {
                 Button {
                     text: "No es este";
                     kind: ButtonKind.flat;
-                    tooltip: "Descartar esta ficha";
+                    tooltip: "Buscar otra edición";
                     clicked => { root.reject(); }
                 }
             }

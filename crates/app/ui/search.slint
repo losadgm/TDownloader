@@ -9,6 +9,8 @@ export struct Row {
     // Verdadero en la fila principal de un cómic; falso en sus otras fuentes.
     head: bool,
     title: string,
+    cover: image,
+    has-cover: bool,
     source: string,
     // Lo que dice la sinopsis, si salió por ella.
     snippet: string,
@@ -55,14 +57,28 @@ component ResultRow inherits VerticalLayout {
             clicked => { root.show-card(); }
         }
         HorizontalLayout {
-            padding: root.item.head ? 12px : 6px;
-            padding-left: 14px;
+            padding: root.item.head ? 8px : 6px;
+            padding-left: root.item.head ? 8px : 14px;
+            padding-right: root.item.head ? 12px : 6px;
             spacing: 12px;
             if root.item.head: VerticalLayout {
                 alignment: center;
-                Icon {
-                    source: root.item.fetch == Fetch.external ? Icons.link : Icons.comic;
-                    color: Theme.dim-fg;
+                // El mismo sitio con portada que sin ella, para que nada salte al llegar.
+                Rectangle {
+                    width: 36px;
+                    height: 54px;
+                    border-radius: 4px;
+                    clip: true;
+                    if root.item.has-cover: Image {
+                        width: 100%;
+                        height: 100%;
+                        source: root.item.cover;
+                        image-fit: cover;
+                    }
+                    if !root.item.has-cover: Icon {
+                        source: root.item.fetch == Fetch.external ? Icons.link : Icons.comic;
+                        color: Theme.dim-fg;
+                    }
                 }
             }
             VerticalLayout {
@@ -155,6 +171,8 @@ export component SearchView inherits VerticalLayout {
     callback ask-model();
     callback close-hint();
     callback load-more();
+    // Primera fila que se ve y cuántas caben.
+    callback viewed(int, int);
     callback get(Row);
     callback toggle(int);
     callback show-card(int);
@@ -227,6 +245,11 @@ export component SearchView inherits VerticalLayout {
         property <int> loaded: root.rows.length;
         changed near-end => { if self.near-end { root.load-more(); } }
         changed loaded => { if self.near-end { root.load-more(); } }
+        property <length> row-height: max(20px, list.content-height / max(1, root.rows.length));
+        property <int> top: max(0, floor(-list.content-y / self.row-height));
+        property <int> fit: ceil(list.visible-height / self.row-height) + 1;
+        changed top => { root.viewed(self.top, self.fit); }
+        changed fit => { root.viewed(self.top, self.fit); }
         KeyScroll {
             content-y <=> list.content-y;
             content-height: list.content-height;

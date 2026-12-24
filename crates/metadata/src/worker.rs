@@ -12,13 +12,10 @@ use crate::net::{Failure, Net};
 use crate::sources;
 
 /// Nombres con los que se apunta a quién se ha preguntado.
-const GENERAL: &str = "general";
-const GCD: &str = "gcd";
+pub(crate) const GENERAL: &str = "general";
 const WIKIPEDIA: &str = "wikipedia";
 /// En qué idiomas se le pregunta.
 const LANGS: [&str; 2] = ["es", "en"];
-/// Admite 30 consultas por hora.
-const GCD_PACE: Duration = Duration::from_secs(130);
 /// Lo que se deja en paz a una fuente que falla: se dobla cada vez.
 const REST: Duration = Duration::from_secs(60);
 const LONGEST_REST: Duration = Duration::from_secs(3600);
@@ -57,7 +54,6 @@ pub fn start(
                 later: HashSet::new(),
                 look: true,
                 scan_at: Instant::now(),
-                gcd_at: Instant::now(),
             };
             if let Err(e) = w.run(&rx) {
                 eprintln!("TDownloader: se dejan de completar las fichas: {e}");
@@ -90,7 +86,6 @@ struct Worker {
     look: bool,
     /// Cuándo se puede volver a mirar qué series faltan.
     scan_at: Instant,
-    gcd_at: Instant,
 }
 
 impl Worker {
@@ -154,19 +149,6 @@ impl Worker {
                 return Ok(Some(Duration::ZERO));
             }
         }
-        // Lo que nadie conoce, a la que admite pocas preguntas.
-        let mut wait = None;
-        let limit = 1 + self.later.len();
-        let unknown = self.cards.pending(GCD, limit)?;
-        if let Some(s) = unknown.iter().find(|s| !self.later.contains(&s.key)) {
-            if now >= self.gcd_at {
-                self.gcd_at = now + GCD_PACE;
-                if let Ok(card) = self.ask(GCD, |net| sources::gcd(net, &s.title)) {
-                    self.save(s, GCD, card.as_slice())?;
-                }
-            }
-            wait = Some(self.gcd_at - now);
-        }
         if !self.later.is_empty() {
             let rested = self.resting.values().map(|(t, _)| *t).min();
             let left = rested.map_or(Duration::ZERO, |t| t.saturating_duration_since(now));
@@ -174,9 +156,9 @@ impl Worker {
                 self.later.clear();
                 self.look = true;
             }
-            wait = Some(wait.map_or(left, |w| w.min(left)));
+            return Ok(Some(left));
         }
-        Ok(wait)
+        Ok(None)
     }
 
     fn save(&mut self, s: &Series, source: &str, found: &[Card]) -> tdl_core::Result<()> {
@@ -200,7 +182,7 @@ impl Worker {
             None => REST,
         };
         match f(&*self.net) {
-            Err(Failure::Later) => {
+            Err(Failure::Later | Failure::Busy(_) | Failure::Denied) => {
                 let next = (rest * 2).min(LONGEST_REST);
                 self.resting.insert(source, (Instant::now() + rest, next));
                 Err(Failure::Later)
@@ -263,7 +245,7 @@ impl Worker {
         let mut found: Vec<Card> = page.into_iter().map(|p| p.card).collect();
         type Source = fn(&dyn Net, &str) -> Result<Option<Card>, Failure>;
         let mangas: [(_, Source); 2] = [
-            ("mangadex", sources::mangadex),
+            (sources::MANGADEX, sources::mangadex),
             ("mangaupdates", sources::mangaupdates),
         ];
         for (source, f) in mangas.into_iter().filter(|_| manga) {
@@ -276,7 +258,7 @@ impl Worker {
                 Err(_) => whole = false,
             }
         }
-        if found.iter().all(|c| c.summary.is_empty()) {
+        if found.is_empty() {
             match self.ask("openlibrary", |net| sources::open_library(net, title)) {
                 Ok(c) => found.extend(c),
                 Err(_) => whole = false,
@@ -291,7 +273,7 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::sync::Mutex;
-    use tdl_core::{FileInfo, Message, Searcher, Store};
+    use tdl_core::{FileInfo, Filter, Message, Searcher, Store};
 
     /// Contesta según lo que contenga la dirección, y apunta lo que se le pide.
     #[derive(Debug)]
@@ -306,6 +288,13 @@ mod tests {
             self.asked.lock().unwrap().push(all.clone());
             let reply = self.replies.iter().find(|(part, _)| all.contains(part));
             reply.map_or(Ok(json!({})), |(_, r)| r.clone())
+        }
+        fn image(&self, _: &str) -> Result<Vec<u8>, Failure> {
+            Err(Failure::Missing)
+        }
+        fn set_token(&self, _: Option<String>) {}
+        fn has_token(&self) -> bool {
+            false
         }
     }
 
@@ -382,20 +371,19 @@ mod tests {
         assert!(s.asked().is_empty(), "pregunta sin permiso");
         s.ask.send(Ask::Enable(true)).unwrap();
         assert_eq!(s.wait().as_deref(), Some("hijorojo"));
-        let card = s.searcher.card("hijorojo").unwrap().unwrap();
-        assert_eq!(card.title, "Superman: Red Son");
-        assert_eq!(card.aliases, ["Red Son", "Hijo Rojo"]);
+        // Sirve para encontrarlo, no para enseñarlo.
+        assert_eq!(s.searcher.card("hijorojo").unwrap(), None);
+        let found = || s.searcher.search("red son", &Filter::default()).unwrap();
+        assert_eq!(found().results.len(), 1);
         let asked = s.asked();
         assert_eq!(asked.len(), 1, "{asked:?}");
         for private in ["grupo", "secreto", "mensaje", "privado", "cbr", "01"] {
             assert!(!asked[0].contains(private), "{private}: {asked:?}");
         }
-        let (series, source) = (card.title, card.source);
-        assert_ne!(series, "hijorojo");
-        let series = "hijorojo".to_owned();
+        let (series, source) = ("hijorojo".to_owned(), "Wikipedia".to_owned());
         s.ask.send(Ask::Reject { series, source }).unwrap();
         assert!(s.wait().is_some());
-        assert_eq!(s.searcher.card("hijorojo").unwrap(), None);
+        assert!(found().results.is_empty());
     }
 
     #[test]
@@ -415,7 +403,7 @@ mod tests {
         s.ask.send(Ask::Enable(true)).unwrap();
         assert!(s.changed.recv_timeout(Duration::from_millis(400)).is_err());
         // Se ha seguido preguntando a los demás, hasta el último.
-        assert!(s.asked().last().unwrap().contains("comics.org"));
+        assert!(s.asked().last().unwrap().contains("openlibrary.org"));
     }
 
     #[test]

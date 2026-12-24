@@ -1,0 +1,120 @@
+// Cuenta del catálogo de cómics: opcional, para que admita más consultas.
+
+import { Theme } from "theme.slint";
+import { Button, ButtonKind, Entry, Spinner } from "widgets.slint";
+
+component Label inherits Text {
+    color: Theme.dim-fg;
+    font-size: Theme.small-size;
+    wrap: word-wrap;
+}
+
+export component AccountDialog inherits Rectangle {
+    // Ya hay una cuenta puesta.
+    in property <bool> active;
+    in property <string> status;
+    in property <bool> failed;
+    in property <bool> busy;
+    callback enter(string, string);
+    callback drop();
+    callback sign-up();
+    callback closed();
+
+    background: #00000080;
+    TouchArea {
+        clicked => { root.closed(); }
+    }
+    Rectangle {
+        width: min(460px, parent.width - 32px);
+        height: min(box.preferred-height, parent.height - 16px);
+        clip: true;
+        border-radius: 16px;
+        background: Theme.popover-bg;
+        border-width: 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #00000080;
+        TouchArea { }
+        FocusScope {
+            key-pressed(e) => {
+                if e.text == Key.Escape {
+                    root.closed();
+                    return accept;
+                }
+                reject
+            }
+        }
+        box := VerticalLayout {
+            padding: 20px;
+            spacing: 10px;
+            Text {
+                text: "Catálogo de cómics";
+                color: Theme.window-fg;
+                font-size: Theme.title-size;
+                font-weight: 700;
+            }
+            Label {
+                text: "Las portadas y los datos de cada número salen de Grand Comics Database. Sin cuenta admite 30 consultas por hora; con una gratuita, 2.000 al día.";
+            }
+            if !root.active: VerticalLayout {
+                spacing: 10px;
+                user := Entry { placeholder: "Usuario"; }
+                password := Entry {
+                    placeholder: "Contraseña";
+                    secret: true;
+                    accepted => { root.enter(user.text, self.text); }
+                }
+                Label {
+                    text: "La contraseña se usa una vez para pedir una clave y no se guarda.";
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Button {
+                        text: "Crear cuenta";
+                        clicked => { root.sign-up(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button {
+                        text: "Cerrar";
+                        kind: ButtonKind.flat;
+                        clicked => { root.closed(); }
+                    }
+                    Button {
+                        text: "Entrar";
+                        kind: ButtonKind.suggested;
+                        enabled: !root.busy;
+                        clicked => { root.enter(user.text, password.text); }
+                    }
+                }
+            }
+            if root.active: HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Cuenta conectada";
+                    color: Theme.success;
+                    vertical-alignment: center;
+                    font-size: Theme.font-size;
+                    horizontal-stretch: 1;
+                }
+                Button {
+                    text: "Quitar";
+                    kind: ButtonKind.flat;
+                    clicked => { root.drop(); }
+                }
+                Button {
+                    text: "Cerrar";
+                    clicked => { root.closed(); }
+                }
+            }
+            if root.busy || root.status != "": HorizontalLayout {
+                spacing: 8px;
+                if root.busy: Spinner { }
+                Label {
+                    text: root.status;
+                    color: root.failed ? Theme.warning : Theme.window-fg;
+                    horizontal-stretch: 1;
+                }
+            }
+        }
+    }
+}

@@ -247,13 +247,16 @@ async fn catalogue(app: &App, out: &Path) {
     until(app, "catálogo entero otra vez", || app.get_note() == note).await;
 }
 
-/// Wikipedia, pero solo sabe de un cómic.
+/// Un internet que solo sabe de unos pocos cómics.
 #[derive(Debug)]
 struct Encyclopedia;
 
 impl Net for Encyclopedia {
     fn fetch(&self, url: &str, _: Option<&Value>) -> Result<Value, Failure> {
         std::thread::sleep(Duration::from_millis(5));
+        if url.contains("comics.org") {
+            return Ok(Self::catalogue(url));
+        }
         if !url.contains("es.wikipedia.org") || !url.contains("Hijo%20Rojo") {
             return Ok(json!({}));
         }
@@ -270,6 +273,73 @@ impl Net for Encyclopedia {
             "redirects": names,
         }]}}))
     }
+
+    /// Una portada distinta para cada dirección.
+    fn image(&self, url: &str) -> Result<Vec<u8>, Failure> {
+        let seed = url
+            .bytes()
+            .fold(7u32, |h, b| h.wrapping_mul(31) + u32::from(b));
+        let (w, h) = (200, 300);
+        let pixels: Vec<u8> = (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .flat_map(|(x, y)| {
+                let stripe = if (x + y) / 40 % 2 == 0 { 60 } else { 0 };
+                [seed % 190 + stripe, (seed / 7) % 190 + stripe, y * 200 / h]
+            })
+            .map(|v| v as u8)
+            .collect();
+        let mut out = Vec::new();
+        let mut png = png::Encoder::new(&mut out, w, h);
+        png.set_color(png::ColorType::Rgb);
+        png.write_header()
+            .and_then(|mut p| p.write_image_data(&pixels))
+            .map_err(|_| Failure::Missing)?;
+        Ok(out)
+    }
+
+    fn set_token(&self, _: Option<String>) {}
+
+    fn has_token(&self) -> bool {
+        false
+    }
+}
+
+impl Encyclopedia {
+    fn catalogue(url: &str) -> Value {
+        let series = |id: i64, name: &str, publisher: &str, issues: u32| {
+            json!({"results": [{"id": id, "name": name, "year_began": 2013, "language": "es",
+                                "issue_count": issues, "publisher": {"name": publisher}}]})
+        };
+        let issue = |id: u32, number: String, title: &str| {
+            json!({"id": id, "number": number, "title": title, "publication_date": "abril 2013",
+                   "page_count": "168.000", "isbn": "978-84-15844-39-6",
+                   "cover_url": format!("https://ejemplo/{id}.png")})
+        };
+        if url.contains("/auth/token/") {
+            json!({"token": "clave-de-prueba"})
+        } else if url.contains("name=Hijo%20Rojo") && url.contains("language=es") {
+            series(1, "Superman: Hijo Rojo", "ECC Ediciones", 1)
+        } else if url.contains("name=Batman&") && url.contains("language=es") {
+            series(2, "Batman", "Editorial de prueba", 60)
+        } else if url.contains("series=1&") {
+            json!({"results": [issue(1000, "[nn]".into(), "")]})
+        } else if url.contains("series=2&") {
+            let all: Vec<Value> = (1..=60)
+                .map(|n| issue(2000 + n, n.to_string(), ""))
+                .collect();
+            json!({"results": all})
+        } else if url.contains("/issues/1000/") {
+            let mut whole = issue(1000, "[nn]".into(), "");
+            whole["stories"] = json!([{
+                "type": {"name": "comic story"}, "script": ["Mark Millar"],
+                "pencils": ["Dave Johnson", "Kilian Plunkett"], "inks": ["Andrew Robinson"],
+                "characters": "Superman [Kal-El]; Lex Luthor; Wonder Woman",
+                "synopsis": "La nave de Kal-El aterriza en una granja colectiva de Ucrania y no en Kansas."}]);
+            whole
+        } else {
+            json!({"results": []})
+        }
+    }
 }
 
 /// La ficha de una serie: se busca por otro título, se abre y se descarta.
@@ -284,22 +354,36 @@ async fn card(app: &App, out: &Path) {
     // En el título de la primera fila.
     click(app, 380.0, 140.0);
     until(app, "abre la ficha", || {
-        app.get_card_open() && app.get_card().source == "Wikipedia"
+        let c = app.get_card();
+        app.get_card_open() && c.has_cover && c.writers == "Mark Millar"
+    })
+    .await;
+    let c = app.get_card();
+    assert_eq!(c.origin, "ECC Ediciones · 2013");
+    assert!(c.summary.starts_with("La nave") && c.characters.contains("Lex Luthor"));
+    until(app, "portada en la lista", || {
+        app.get_rows().row_data(0).is_some_and(|r| r.has_cover)
     })
     .await;
     sleep(200).await;
     save(app, out, "6h-ficha");
     app.invoke_reject_card();
-    until(app, "descarta la ficha", || {
-        app.get_card().source.is_empty()
+    until(app, "descarta la edición", || {
+        !app.get_card().missing.is_empty() && !app.get_card().missing.contains("Buscándolo")
     })
     .await;
-    until(app, "ya no lo encuentra así", || {
-        let first = app.get_rows().row_data(0);
-        first.is_none_or(|r| !r.title.contains("Hijo Rojo"))
-    })
-    .await;
+    assert!(!app.get_rows().row_data(0).unwrap().has_cover);
     save(app, out, "6i-sin-ficha");
+    app.invoke_open_account();
+    app.invoke_account_enter("".into(), "".into());
+    assert!(app.get_account_failed());
+    sleep(200).await;
+    save(app, out, "6j-cuenta");
+    app.invoke_account_enter("alguien".into(), "secreta".into());
+    until(app, "entra en el catálogo", || app.get_account_active()).await;
+    app.invoke_account_drop();
+    assert!(!app.get_account_active());
+    app.set_account_open(false);
     app.invoke_set_cards(false);
     assert!(app.get_card().missing.contains("desactivadas"));
     app.invoke_close_card();
@@ -520,6 +604,13 @@ async fn tour(app: App, out: PathBuf) {
     app.invoke_toggle(0);
     sleep(200).await;
     save(&app, &out, "6-inequivoco");
+    app.invoke_show_all();
+    until(&app, "portadas de lo que se ve", || {
+        let rows: Vec<_> = app.get_rows().iter().filter(|r| r.head).take(3).collect();
+        rows.iter().all(|r| r.has_cover)
+    })
+    .await;
+    save(&app, &out, "6a-portadas");
     clear(&app);
     write(&app, "unión soviética");
     until(&app, "por sinopsis", || {

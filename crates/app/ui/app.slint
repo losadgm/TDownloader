@@ -8,6 +8,7 @@ import { CardPanel, Card } from "card.slint";
 import { ChatsView, Chat } from "chats.slint";
 import { Sidebar, Pick } from "sidebar.slint";
 import { ModelDialog } from "model.slint";
+import { AccountDialog } from "account.slint";
 
 export { Theme, Icons, Row, Pick, Fetch, Download, Phase, Chat, Stage, TabItem }
 
@@ -227,6 +228,16 @@ export component App inherits Window {
     callback close-card();
     callback visit-card();
     callback reject-card();
+    callback viewed(int, int);
+    in-out property <bool> account-open;
+    in property <bool> account-active;
+    in property <string> account-status;
+    in property <bool> account-failed;
+    in property <bool> account-busy;
+    callback open-account();
+    callback account-enter(string, string);
+    callback account-drop();
+    callback account-sign-up();
     callback sign-out();
     property <bool> about-open;
 
@@ -519,11 +530,19 @@ export component App inherits Window {
                                 toggled(on) => { root.set-hints(on); }
                             }
                             SwitchRow {
-                                text: "Fichas de internet";
+                                text: "Fichas y portadas de internet";
                                 checked: root.cards-on;
                                 toggled(on) => { root.set-cards(on); }
                             }
                             Separator { }
+                            MenuRow {
+                                text: "Catálogo de cómics: " + (root.account-active ? "con cuenta" : "sin cuenta");
+                                icon: Icons.comic;
+                                activated => {
+                                    menu.close();
+                                    root.open-account();
+                                }
+                            }
                             MenuRow {
                                 text: "Modelo de IA: " + root.model-name;
                                 icon: Icons.chat;
@@ -606,6 +625,7 @@ export component App inherits Window {
                             close-hint => { root.close-hint(); }
                             load-more => { root.load-more(); }
                             show-card(i) => { root.show-card(i); }
+                            viewed(top, fit) => { root.viewed(top, fit); }
                         }
                         if root.view == View.chats: ChatsView {
                             width: 100%;
@@ -754,6 +774,19 @@ export component App inherits Window {
             root.model-key = "";
             root.model-open = false;
         }
+    }
+
+    if root.account-open: AccountDialog {
+        width: 100%;
+        height: 100%;
+        active: root.account-active;
+        status: root.account-status;
+        failed: root.account-failed;
+        busy: root.account-busy;
+        enter(user, password) => { root.account-enter(user, password); }
+        drop => { root.account-drop(); }
+        sign-up => { root.account-sign-up(); }
+        closed => { root.account-open = false; }
     }
 
     // --- Acerca de ------------------------------------------------------------

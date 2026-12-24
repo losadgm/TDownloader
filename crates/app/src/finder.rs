@@ -1,11 +1,12 @@
 //! Hilo de búsqueda. Solo importa la última consulta: si se teclea más rápido
 //! de lo que se busca, las intermedias se saltan.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-use tdl_core::{Card, Cursor, Filter, Ideas, Outcome, Page, Searcher};
+use tdl_core::{Card, Cursor, Edition, Filter, Ideas, Issue, Outcome, Page, Searcher, Wanted};
+use tdl_metadata::covers::{self, Pixels};
 
 pub enum Ask {
     /// El índice ya existe y se puede abrir.
@@ -13,8 +14,10 @@ pub enum Ask {
     Query(Request),
     /// El siguiente tramo del catálogo.
     More,
-    /// La ficha de una serie.
-    Card(String),
+    /// Lo que se sabe de un cómic.
+    Card(Wanted),
+    /// Portadas pequeñas, para la lista.
+    Covers(Vec<Wanted>),
     /// Hay contenido nuevo: conviene repetir la última consulta.
     Changed,
 }
@@ -28,9 +31,34 @@ pub struct Request {
     pub ideas: Option<Ideas>,
 }
 
+/// Lo que se sabe de un cómic, junto.
+#[derive(Default)]
+pub struct Details {
+    pub edition: Option<Edition>,
+    pub issue: Option<Issue>,
+    /// Lo que dicen otras fuentes de la serie.
+    pub card: Option<Card>,
+    pub cover: Option<Pixels>,
+}
+
+impl Details {
+    /// Dónde está esto en internet.
+    pub fn url(&self) -> Option<String> {
+        let site = "https://www.comics.org";
+        match (&self.issue, &self.edition, &self.card) {
+            (Some(i), ..) => Some(format!("{site}/issue/{}/", i.id)),
+            (None, Some(e), _) => Some(format!("{site}/series/{}/", e.id)),
+            (None, None, Some(c)) => Some(c.url.clone()),
+            (None, None, None) => None,
+        }
+    }
+}
+
 pub enum Found {
     Results(Outcome),
-    Card(String, Option<Card>),
+    Card(Wanted, Box<Details>),
+    /// Las que ya se tienen, y `None` en las que no.
+    Covers(Vec<(Wanted, Option<Pixels>)>),
     Catalogue {
         page: Page,
         /// Va a continuación de lo ya enviado; si no, lo sustituye.
@@ -40,16 +68,22 @@ pub enum Found {
     },
 }
 
+/// Tamaño de las portadas de la lista: el doble de lo que ocupan.
+const THUMB: (u32, u32) = (90, 110);
 /// Pausa mínima entre repeticiones por contenido nuevo.
 const SETTLE: Duration = Duration::from_millis(700);
 /// Archivos en cada tramo del catálogo.
 const PAGE: usize = 300;
 
-pub fn start(answer: impl Fn(String, Result<Found, String>) + Send + 'static) -> Sender<Ask> {
+/// `folder`: donde están las portadas.
+pub fn start(
+    folder: PathBuf,
+    answer: impl Fn(String, Result<Found, String>) + Send + 'static,
+) -> Sender<Ask> {
     let (tx, rx) = channel();
     std::thread::Builder::new()
         .name("busqueda".into())
-        .spawn(move || run(&rx, &answer))
+        .spawn(move || run(&rx, &folder, &answer))
         .expect("no se pudo crear el hilo de búsqueda");
     tx
 }
@@ -61,7 +95,7 @@ struct Shown {
     next: Option<Cursor>,
 }
 
-fn run(rx: &Receiver<Ask>, answer: &dyn Fn(String, Result<Found, String>)) {
+fn run(rx: &Receiver<Ask>, folder: &Path, answer: &dyn Fn(String, Result<Found, String>)) {
     let mut searcher: Option<Searcher> = None;
     let mut last: Option<Request> = None;
     let mut shown = Shown::default();
@@ -100,11 +134,18 @@ fn run(rx: &Receiver<Ask>, answer: &dyn Fn(String, Result<Found, String>)) {
                     asked = true;
                 }
                 Ask::More => more = true,
-                Ask::Card(series) => {
+                Ask::Card(w) => {
                     if let Some(s) = &searcher {
-                        let card = s.card(&series).map_err(|e| e.to_string());
-                        answer(String::new(), card.map(|c| Found::Card(series, c)));
+                        let known = details(s, folder, &w).map_err(|e| e.to_string());
+                        answer(String::new(), known.map(|d| Found::Card(w, Box::new(d))));
                     }
+                }
+                Ask::Covers(all) => {
+                    let read = all.into_iter().map(|w| {
+                        let cover = covers::load(&covers::path(folder, &w), Some(THUMB));
+                        (w, cover)
+                    });
+                    answer(String::new(), Ok(Found::Covers(read.collect())));
                 }
                 Ask::Changed => changed = true,
             }
@@ -135,6 +176,16 @@ fn run(rx: &Receiver<Ask>, answer: &dyn Fn(String, Result<Found, String>)) {
             refreshed = Instant::now();
         }
     }
+}
+
+fn details(s: &Searcher, folder: &Path, w: &Wanted) -> tdl_core::Result<Details> {
+    let (edition, issue) = s.issue(w)?.unzip();
+    Ok(Details {
+        edition,
+        issue: issue.flatten(),
+        card: s.card(&w.series)?,
+        cover: covers::load(&covers::path(folder, w), None),
+    })
 }
 
 fn find(

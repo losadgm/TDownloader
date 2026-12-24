@@ -39,24 +39,33 @@ escucha en las demás redes del equipo, siempre pidiendo la clave.
 Todo queda en `modelo.json`, en la carpeta de datos. La clave no va cifrada, pero solo
 la puede leer tu usuario.
 
-## Fichas
+## Fichas y portadas
 
-Cada serie se completa con su sinopsis, autores y otros títulos, y todo ello sirve
-para buscar: «red son» encuentra «Superman - Hijo Rojo». Se pregunta a Wikipedia,
-MangaDex, MangaUpdates, Open Library y Grand Comics Database, sin claves y al ritmo
-que admite cada una. Solo sale el título de la serie, y solo de los chats donde se
-comparten cómics. Se desactiva en el menú, en «Fichas de internet».
+Al pulsar un cómic se ve qué número es exactamente, con su portada, fecha, páginas,
+autores y personajes. Lo da [Grand Comics Database](https://www.comics.org/), que
+cataloga más de dos millones y medio de números de todo el mundo; para el manga se
+usa además MangaDex, que tiene las portadas de cada tomo.
 
-Para ver qué se encuentra de unos títulos:
+El catálogo admite 30 consultas por hora sin cuenta y 2.000 al día con una gratuita,
+que se pone en el menú, en «Catálogo de cómics». Se guarda la clave que da, no la
+contraseña. Las portadas quedan en la carpeta de datos, en `portadas`.
+
+De Wikipedia, MangaUpdates y Open Library salen otros títulos y argumentos, que
+sirven para buscar: «red son» encuentra «Superman - Hijo Rojo».
+
+A internet solo salen el título, el número y el año. Se desactiva en el menú, en
+«Fichas y portadas de internet».
+
+Para ver qué cómic se cree que es cada archivo:
 
 ```sh
-cargo run -p tdl-metadata --example ficha -- "Hijo Rojo" Blacksad
+cargo run -p tdl-metadata --example ficha -- CARPETA "Blacksad 02.cbr" "Akira 03.cbz"
 ```
 
 ## Partes
 
 - `crates/core`: interpreta nombres de archivo, mantiene el índice y busca. Sin red.
-- `crates/metadata`: completa las fichas preguntando a fuentes públicas.
+- `crates/metadata`: identifica los cómics y baja sus portadas de fuentes públicas.
 - `crates/telegram`: acceso, ingesta, descargas y el Telegram simulado.
 - `crates/app`: la ventana, en Slint. Comparte diseño con YT-MPV: `ui/theme.slint`,
   `ui/widgets.slint` y `src/theme` vienen de allí, y conviene llevar los retoques

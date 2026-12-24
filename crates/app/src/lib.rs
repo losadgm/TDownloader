@@ -1,6 +1,7 @@
 //! Aplicación de escritorio. La ventana se abre primero; la base de datos, la
 //! sesión y la búsqueda arrancan en otros hilos y van avisando.
 
+mod account;
 mod assistant;
 mod finder;
 mod format;
@@ -127,7 +128,10 @@ pub fn open(options: Options) -> Result<Running, Failure> {
         .enable_time()
         .build()?;
 
-    let finder = finder::start(|text, found| on_ui(move |ui| ui.found(&text, found)));
+    let covers = options.data.join("portadas");
+    let finder = finder::start(covers.clone(), |text, found| {
+        on_ui(move |ui| ui.found(&text, found))
+    });
     let slot = Arc::new(std::sync::OnceLock::new());
     let models = options.data.join("modelo.json");
     let chosen = Chosen::load(&models);
@@ -138,6 +142,7 @@ pub fn open(options: Options) -> Result<Running, Failure> {
         finder.clone(),
         assistant,
         (chosen, models),
+        options.data.join("catalogo.clave"),
         &prefs,
     );
     app.show()?;
@@ -158,7 +163,13 @@ pub fn open(options: Options) -> Result<Running, Failure> {
                     let series = series.to_owned();
                     on_ui(move |ui| ui.card_changed(&series));
                 };
-                match tdl_metadata::start(&index, options.net, changed) {
+                let net = options.net;
+                let told = |e| on_ui(move |ui| ui.catalogued(e));
+                match tdl_metadata::catalog::start(&index, covers, net.clone(), told) {
+                    Ok(c) => on_ui(move |ui| ui.catalogue_ready(c)),
+                    Err(e) => eprintln!("TDownloader: no habrá portadas nuevas: {e}"),
+                }
+                match tdl_metadata::start(&index, net, changed) {
                     Ok(cards) => on_ui(move |ui| ui.cards_ready(cards)),
                     Err(e) => eprintln!("TDownloader: no habrá fichas nuevas: {e}"),
                 }

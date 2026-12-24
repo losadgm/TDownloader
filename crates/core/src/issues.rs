@@ -1,0 +1,219 @@
+//! Ediciones y números concretos, tal como los describe un catálogo de cómics.
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use crate::Result;
+
+/// Una publicación: «Blacksad», de Norma, desde el 2000.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Edition {
+    /// Como la identifica el catálogo.
+    pub id: i64,
+    pub name: String,
+    pub publisher: String,
+    pub year: Option<u32>,
+    pub language: String,
+    /// Números que tiene.
+    pub issues: u32,
+}
+
+/// Un número de una edición.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Issue {
+    pub id: i64,
+    /// Como lo escribe el catálogo; a veces no es un número.
+    pub number: String,
+    pub title: String,
+    pub date: String,
+    pub pages: Option<u32>,
+    pub isbn: String,
+    /// Se ha pedido ya lo que sigue, que va aparte.
+    pub detailed: bool,
+    pub summary: String,
+    pub writers: Vec<String>,
+    pub artists: Vec<String>,
+    pub characters: Vec<String>,
+}
+
+/// Qué cómic es un archivo, según su nombre.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct Wanted {
+    /// Clave del título.
+    pub series: String,
+    pub title: String,
+    pub num: Option<u32>,
+    pub year: Option<u32>,
+}
+
+impl Wanted {
+    pub fn of(p: &crate::ParsedName) -> Self {
+        Self {
+            series: p.title_key(),
+            title: p.title.clone(),
+            num: p.number().map(|r| r.start),
+            year: p.year,
+        }
+    }
+}
+
+pub(crate) const TABLES: &str = "
+    -- Con año y sin él pueden ser ediciones distintas; 0 si el nombre no lo dice.
+    CREATE TABLE editions(
+      title_key TEXT NOT NULL, year INTEGER NOT NULL, id INTEGER NOT NULL,
+      name TEXT NOT NULL, publisher TEXT NOT NULL, began INTEGER,
+      language TEXT NOT NULL, issues INTEGER NOT NULL,
+      rejected INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(title_key, year, id)) WITHOUT ROWID;
+    CREATE TABLE issues(
+      id INTEGER PRIMARY KEY, edition INTEGER NOT NULL, num INTEGER,
+      number TEXT NOT NULL, title TEXT NOT NULL, date TEXT NOT NULL,
+      pages INTEGER, isbn TEXT NOT NULL, detailed INTEGER NOT NULL DEFAULT 0,
+      summary TEXT NOT NULL DEFAULT '', writers TEXT NOT NULL DEFAULT '',
+      artists TEXT NOT NULL DEFAULT '', characters TEXT NOT NULL DEFAULT '');
+    CREATE INDEX issues_edition ON issues(edition, num);";
+
+fn year_key(w: &Wanted) -> u32 {
+    w.year.unwrap_or(0)
+}
+
+/// El número con el que se ordena: «12», «012», «12a».
+fn leading(number: &str) -> Option<u32> {
+    let digits = number.trim_start_matches(|c: char| !c.is_ascii_digit());
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    digits[..end].parse().ok()
+}
+
+pub(crate) fn edition(conn: &Connection, w: &Wanted) -> Result<Option<Edition>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT id, name, publisher, began, language, issues FROM editions
+             WHERE title_key = ?1 AND year = ?2 AND rejected = 0 LIMIT 1",
+        )?
+        .query_row(params![w.series, year_key(w)], |r| {
+            Ok(Edition {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                publisher: r.get(2)?,
+                year: r.get(3)?,
+                language: r.get(4)?,
+                issues: r.get(5)?,
+            })
+        })
+        .optional()?)
+}
+
+fn read(r: &Row) -> rusqlite::Result<Issue> {
+    let list = |i: usize| -> rusqlite::Result<Vec<String>> {
+        let all: String = r.get(i)?;
+        Ok(all.lines().map(str::to_owned).collect())
+    };
+    Ok(Issue {
+        id: r.get(0)?,
+        number: r.get(1)?,
+        title: r.get(2)?,
+        date: r.get(3)?,
+        pages: r.get(4)?,
+        isbn: r.get(5)?,
+        detailed: r.get(6)?,
+        summary: r.get(7)?,
+        writers: list(8)?,
+        artists: list(9)?,
+        characters: list(10)?,
+    })
+}
+
+/// El número pedido dentro de su edición.
+pub(crate) fn issue(conn: &Connection, e: &Edition, num: Option<u32>) -> Result<Option<Issue>> {
+    // Un tomo único no lleva número en el catálogo, aunque el archivo diga «01».
+    let single = e.issues == 1 && num.is_none_or(|n| n == 1);
+    let sql = "SELECT id, number, title, date, pages, isbn, detailed, summary, writers, artists, characters
+               FROM issues WHERE edition = ?1 AND (num = ?2 OR ?3) ORDER BY id LIMIT 1";
+    Ok(conn
+        .prepare_cached(sql)?
+        .query_row(params![e.id, num, single], read)
+        .optional()?)
+}
+
+pub(crate) fn save_edition(conn: &Connection, w: &Wanted, e: &Edition) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO editions(title_key, year, id, name, publisher, began, language, issues)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            w.series, year_key(w), e.id, e.name, e.publisher, e.year, e.language, e.issues
+        ],
+    )?;
+    Ok(())
+}
+
+/// Ediciones que se han descartado a mano para ese título.
+pub(crate) fn rejected(conn: &Connection, w: &Wanted) -> Result<Vec<i64>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT id FROM editions WHERE title_key = ?1 AND year = ?2 AND rejected = 1",
+        )?
+        .query_map(params![w.series, year_key(w)], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn reject(conn: &Connection, w: &Wanted, id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE editions SET rejected = 1 WHERE title_key = ?1 AND year = ?2 AND id = ?3",
+        params![w.series, year_key(w), id],
+    )?;
+    Ok(())
+}
+
+/// Guarda números; lo que ya se supiera de más se conserva.
+pub(crate) fn save_issues(conn: &mut Connection, edition: i64, issues: &[Issue]) -> Result<()> {
+    let tx = conn.transaction()?;
+    {
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO issues(id, edition, num, number, title, date, pages, isbn)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(id) DO NOTHING",
+        )?;
+        let mut detail = tx.prepare_cached(
+            "UPDATE issues SET detailed = 1, summary = ?2, writers = ?3, artists = ?4, characters = ?5,
+               title = ?6, pages = ?7
+             WHERE id = ?1",
+        )?;
+        for i in issues {
+            insert.execute(params![
+                i.id,
+                edition,
+                leading(&i.number),
+                i.number,
+                i.title,
+                i.date,
+                i.pages,
+                i.isbn
+            ])?;
+            if i.detailed {
+                detail.execute(params![
+                    i.id,
+                    i.summary,
+                    i.writers.join("\n"),
+                    i.artists.join("\n"),
+                    i.characters.join("\n"),
+                    i.title,
+                    i.pages
+                ])?;
+            }
+        }
+    }
+    Ok(tx.commit()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::leading;
+
+    #[test]
+    fn numeros() {
+        assert_eq!(leading("012"), Some(12));
+        assert_eq!(leading("v2#3"), Some(2));
+        assert_eq!(leading("12a"), Some(12));
+        assert_eq!(leading("[nn]"), None);
+    }
+}

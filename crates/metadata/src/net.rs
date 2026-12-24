@@ -10,24 +10,42 @@ use serde_json::Value;
 pub enum Failure {
     /// No responde, o pide que se espere.
     Later,
+    /// No admite más preguntas hasta que pase este tiempo.
+    Busy(Duration),
     /// No tiene lo que se pide.
     Missing,
+    /// No acepta la clave.
+    Denied,
 }
 
 pub trait Net: Send + Sync + std::fmt::Debug {
     /// Pide una dirección; con `body`, enviándolo.
     fn fetch(&self, url: &str, body: Option<&Value>) -> Result<Value, Failure>;
+    /// Baja una imagen.
+    fn image(&self, url: &str) -> Result<Vec<u8>, Failure>;
+    /// Clave de la cuenta en el catálogo. Solo se le envía a él.
+    fn set_token(&self, token: Option<String>);
+    fn has_token(&self) -> bool;
 }
 
 /// Si piden esperar más, se deja para otro momento.
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
+const JSON: &str = "application/json";
+const LARGEST_IMAGE: u64 = 12 << 20;
 
 /// Internet de verdad.
-#[derive(Debug)]
 pub struct Web {
     agent: ureq::Agent,
+    token: Mutex<Option<String>>,
     /// Cuándo se puede volver a preguntar a cada servicio.
     next: Mutex<HashMap<String, Instant>>,
+}
+
+/// Sin la clave, que no debe acabar en ningún registro.
+impl std::fmt::Debug for Web {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Web").finish_non_exhaustive()
+    }
 }
 
 impl Default for Web {
@@ -39,6 +57,7 @@ impl Default for Web {
             .build();
         Self {
             agent: config.into(),
+            token: Mutex::default(),
             next: Mutex::default(),
         }
     }
@@ -69,10 +88,31 @@ impl Net for Web {
                 self.hold(host(url), time);
                 match self.send(url, body)? {
                     Reply::Done(v) => Ok(v),
-                    Reply::Wait(_) => Err(Failure::Later),
+                    Reply::Wait(t) => Err(Failure::Busy(t)),
                 }
             }
         }
+    }
+
+    fn image(&self, url: &str) -> Result<Vec<u8>, Failure> {
+        self.turn(host(url));
+        let mut response = self.agent.get(url).call().map_err(|_| Failure::Later)?;
+        match response.status().as_u16() {
+            200 => {
+                let body = response.body_mut().with_config().limit(LARGEST_IMAGE);
+                body.read_to_vec().map_err(|_| Failure::Later)
+            }
+            404 | 410 => Err(Failure::Missing),
+            _ => Err(Failure::Later),
+        }
+    }
+
+    fn set_token(&self, token: Option<String>) {
+        *self.token.lock().unwrap_or_else(PoisonError::into_inner) = token;
+    }
+
+    fn has_token(&self) -> bool {
+        self.token().is_some()
     }
 }
 
@@ -88,13 +128,18 @@ fn service(host: &str) -> &str {
 }
 
 impl Web {
+    fn token(&self) -> Option<String> {
+        let token = self.token.lock().unwrap_or_else(PoisonError::into_inner);
+        token.clone()
+    }
+
     fn hold(&self, host: &str, time: Duration) {
         let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
         next.insert(service(host).to_owned(), Instant::now() + time);
     }
 
-    fn send(&self, url: &str, body: Option<&Value>) -> Result<Reply, Failure> {
-        let host = host(url);
+    /// Espera a que le toque a ese servicio.
+    fn turn(&self, host: &str) {
         let now = Instant::now();
         let at = {
             let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
@@ -103,9 +148,23 @@ impl Web {
             at
         };
         std::thread::sleep(at.saturating_duration_since(now));
-        let sent = match body {
-            Some(b) => self.agent.post(url).send_json(b),
-            None => self.agent.get(url).call(),
+    }
+
+    fn send(&self, url: &str, body: Option<&Value>) -> Result<Reply, Failure> {
+        let host = host(url);
+        self.turn(host);
+        let token = self.token().filter(|_| host == crate::gcd::HOST);
+        let sent = match (body, token) {
+            // Con cuerpo solo se le pide la propia clave.
+            (Some(b), _) => self.agent.post(url).send_json(b),
+            (None, Some(t)) => {
+                let ask = self.agent.get(url);
+                // Con la clave no se sigue a otro sitio.
+                let ask = ask.config().max_redirects(0).build().header("Accept", JSON);
+                ask.header("Authorization", format!("Token {t}")).call()
+            }
+            // Sin decirlo, el catálogo responde con una página.
+            (None, None) => self.agent.get(url).header("Accept", JSON).call(),
         };
         let mut response = sent.map_err(|_| Failure::Later)?;
         match response.status().as_u16() {
@@ -118,9 +177,11 @@ impl Web {
                 let after = after.and_then(|v| v.to_str().ok()?.parse().ok());
                 match after.map(Duration::from_secs) {
                     Some(t) if t <= LONGEST_WAIT => Ok(Reply::Wait(t.max(pace(host)))),
-                    _ => Err(Failure::Later),
+                    Some(t) => Err(Failure::Busy(t)),
+                    None => Err(Failure::Later),
                 }
             }
+            401 | 403 => Err(Failure::Denied),
             400 | 404 | 422 => Err(Failure::Missing),
             _ => Err(Failure::Later),
         }

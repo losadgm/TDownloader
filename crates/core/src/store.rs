@@ -10,7 +10,7 @@ use crate::parser::{self, ParsedName, Range};
 use crate::text::{index_tokens, stem};
 use crate::{Error, Result, links};
 
-const SCHEMA: i64 = 3;
+const SCHEMA: i64 = 4;
 
 /// Hasta dónde llega el texto que encabeza una tanda de archivos.
 const HEADER_WINDOW: i64 = 120;
@@ -151,9 +151,17 @@ impl Store {
             tx.pragma_update(None, "user_version", 2)?;
             tx.commit()?;
         }
-        if version < 3 {
+        if version < 4 {
             let tx = conn.transaction()?;
+            if version == 3 {
+                // Las fichas se vuelven a pedir: no hay nada que conservar.
+                tx.execute_batch(
+                    "DROP TABLE card_vocab; DROP TABLE card_texts;
+                     DROP TABLE cards; DROP TABLE aliases; DROP TABLE lookups;",
+                )?;
+            }
             tx.execute_batch(crate::cards::TABLES)?;
+            tx.execute_batch(crate::issues::TABLES)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
         }

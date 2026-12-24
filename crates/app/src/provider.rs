@@ -2,7 +2,6 @@
 //! API de OpenAI. Va en un archivo propio que solo puede leer el usuario, porque
 //! lleva la clave.
 
-use std::io::Write;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -86,23 +85,7 @@ impl Chosen {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let part = path.with_extension("part");
-        // Los permisos se ponen al crearlo: lo que hubiera de antes no vale.
-        match std::fs::remove_file(&part) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        options
-            .open(&part)?
-            .write_all(&serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(part, path)
+        crate::account::write_private(path, &serde_json::to_vec_pretty(self)?)
     }
 
     /// El que está en uso.

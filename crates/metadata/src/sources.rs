@@ -7,6 +7,10 @@ use tdl_core::text::{fold, key};
 
 use crate::net::{Failure, Net};
 
+/// Con qué nombre se apunta lo que se le ha preguntado al catálogo.
+pub const GCD: &str = "gcd";
+pub const MANGADEX: &str = "MangaDex";
+
 type Found = Result<Option<Card>, Failure>;
 
 const SUMMARY: usize = 1200;
@@ -14,7 +18,7 @@ const ALIASES: usize = 60;
 const SOME: usize = 8;
 
 /// Lo que se escribe en una dirección, sin nada que la rompa.
-fn quoted(s: &str) -> String {
+pub fn quoted(s: &str) -> String {
     use std::fmt::Write;
     let mut out = String::new();
     for b in s.bytes() {
@@ -27,21 +31,21 @@ fn quoted(s: &str) -> String {
     out
 }
 
-fn str(v: &Value) -> &str {
+pub fn str(v: &Value) -> &str {
     v.as_str().unwrap_or("")
 }
 
-fn list(v: &Value) -> impl Iterator<Item = &Value> {
+pub fn list(v: &Value) -> impl Iterator<Item = &Value> {
     v.as_array().into_iter().flatten()
 }
 
-fn year(v: &Value) -> Option<u32> {
+pub fn year(v: &Value) -> Option<u32> {
     let n = v.as_u64().or_else(|| str(v).get(..4)?.parse().ok())?;
     u32::try_from(n).ok().filter(|n| (1800..2200).contains(n))
 }
 
 /// Recorta por el final de una frase y quita los signos invisibles.
-fn tidy(text: &str) -> String {
+pub fn tidy(text: &str) -> String {
     let visible = |c: &char| !matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}' | '\u{2060}');
     let text: String = text.chars().filter(visible).collect();
     let text = text.trim();
@@ -55,7 +59,7 @@ fn tidy(text: &str) -> String {
     }
 }
 
-fn unique(all: impl IntoIterator<Item = String>, most: usize) -> Vec<String> {
+pub fn unique(all: impl IntoIterator<Item = String>, most: usize) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let all = all.into_iter().filter(|s| !s.trim().is_empty());
     all.filter(|s| seen.insert(s.clone())).take(most).collect()
@@ -254,6 +258,8 @@ fn read_page(p: &Value, lang: &str, wanted: &str) -> Option<(u8, Page)> {
         ),
         title,
         summary,
+        // Habla de la obra, no del cómic que se tiene delante.
+        hidden: true,
         ..Card::default()
     };
     let manga = has("manga") || has("anime");
@@ -288,7 +294,7 @@ pub fn mangadex(net: &dyn Net, title: &str) -> Found {
         let tags = list(&a["tags"]).map(|t| str(&t["attributes"]["name"]["en"]).to_owned());
         let names = main.iter().skip(1).chain(&others);
         return Ok(Some(Card {
-            source: "MangaDex".into(),
+            source: MANGADEX.into(),
             title: main.first().copied().unwrap_or(title).to_owned(),
             aliases: unique(
                 names.filter(|n| is_latin(n)).map(|n| (*n).to_owned()),
@@ -375,38 +381,60 @@ pub fn open_library(net: &dyn Net, title: &str) -> Found {
     }))
 }
 
-/// Grand Comics Database: sin sinopsis, pero con los títulos de cada número.
-pub fn gcd(net: &dyn Net, title: &str) -> Found {
-    let url = format!(
-        "https://www.comics.org/api/series/name/{}/?format=json",
-        quoted(title)
-    );
-    let reply = match net.fetch(&url, None) {
-        Err(Failure::Missing) => return Ok(None),
-        r => r?,
+/// Portada de un tomo: cuál es, en qué idioma y dónde está.
+pub struct Volume {
+    number: String,
+    lang: String,
+    url: String,
+}
+
+/// Portadas de todos los tomos de la ficha de esa dirección.
+pub fn mangadex_covers(net: &dyn Net, page: &str) -> Result<Vec<Volume>, Failure> {
+    let id = page.rsplit('/').next().unwrap_or("");
+    let url =
+        format!("https://api.mangadex.org/cover?limit=100&order%5Bvolume%5D=asc&manga%5B%5D={id}");
+    let reply = net.fetch(&url, None)?;
+    let all = list(&reply["data"]).map(|c| &c["attributes"]);
+    let all = all.filter(|a| !str(&a["fileName"]).is_empty());
+    Ok(all
+        .map(|a| Volume {
+            number: str(&a["volume"]).to_owned(),
+            lang: str(&a["locale"]).to_owned(),
+            url: format!(
+                "https://uploads.mangadex.org/covers/{id}/{}.512.jpg",
+                quoted(str(&a["fileName"]))
+            ),
+        })
+        .collect())
+}
+
+/// La del tomo pedido, mejor la española y si no la original.
+pub fn volume(all: &[Volume], num: Option<u32>) -> Option<&str> {
+    let wanted = num.unwrap_or(1).to_string();
+    let lang = |v: &Volume| match v.lang.as_str() {
+        "es" => 0,
+        "es-la" => 1,
+        "ja" => 2,
+        _ => 3,
     };
-    let wanted = key(title);
-    let same = list(&reply["results"]).filter(|s| key(str(&s["name"])) == wanted);
-    // Mejor la edición española; si no, la primera que salió.
-    let best = same.min_by_key(|s| (str(&s["language"]) != "es", year(&s["year_began"])));
-    let Some(s) = best else { return Ok(None) };
-    let issues = list(&s["issue_descriptors"]).filter_map(|d| {
-        let (_, name) = str(d).split_once(" - ")?;
-        Some(name.split(" [").next().unwrap_or(name).to_owned())
-    });
-    let issues = unique(issues, 40).join("; ");
-    let id = str(&s["api_url"]).split("/series/").nth(1);
-    let id = id.and_then(|i| i.split('/').next()).unwrap_or("");
-    Ok(Some(Card {
-        source: "Grand Comics Database".into(),
-        title: str(&s["name"]).to_owned(),
-        summary: if issues.is_empty() {
-            issues
-        } else {
-            tidy(&format!("Incluye: {issues}."))
-        },
-        year: year(&s["year_began"]),
-        url: format!("https://www.comics.org/series/{id}/"),
-        ..Card::default()
-    }))
+    let same = all.iter().filter(|v| v.number == wanted);
+    same.min_by_key(|v| lang(v)).map(|v| v.url.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portada_del_tomo() {
+        let v = |number: &str, lang: &str| Volume {
+            number: number.into(),
+            lang: lang.into(),
+            url: format!("{number}{lang}"),
+        };
+        let all = [v("1", "ja"), v("1", "en"), v("2", "en"), v("2", "es")];
+        assert_eq!(volume(&all, Some(2)), Some("2es"));
+        assert_eq!(volume(&all, None), Some("1ja"));
+        assert_eq!(volume(&all, Some(9)), None);
+    }
 }

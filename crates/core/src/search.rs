@@ -8,6 +8,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, params_from_iter};
 
 use crate::cards::{self, Card};
+use crate::issues::{self, Edition, Issue, Wanted};
 use crate::parser::{self, ParsedName, Range};
 use crate::store::{chat_token, context, items_near, open_connection, set_key, text_tokens};
 use crate::text::{fold, index_tokens, is_stopword, is_vague, key, key_of, stem, words};
@@ -666,6 +667,15 @@ impl Searcher {
     /// La ficha de una serie, si se ha encontrado.
     pub fn card(&self, series: &str) -> Result<Option<Card>> {
         cards::card(&self.conn, series)
+    }
+
+    /// La edición a la que pertenece un archivo y su número en ella, si se saben.
+    pub fn issue(&self, w: &Wanted) -> Result<Option<(Edition, Option<Issue>)>> {
+        let Some(e) = issues::edition(&self.conn, w)? else {
+            return Ok(None);
+        };
+        let issue = issues::issue(&self.conn, &e, w.num)?;
+        Ok(Some((e, issue)))
     }
 
     /// En cuántos textos y fichas aparece una raíz.
