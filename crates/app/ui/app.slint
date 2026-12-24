@@ -232,6 +232,8 @@ export component App inherits Window {
     in property <string> model-status;
     in property <bool> model-failed;
     in property <bool> model-busy;
+    in property <bool> model-active;
+    callback model-drop();
     in property <string> model-name;
     callback open-model();
     callback model-kind-changed(int);
@@ -719,6 +721,8 @@ export component App inherits Window {
         status: root.model-status;
         failed: root.model-failed;
         busy: root.model-busy;
+        active: root.model-active;
+        drop => { root.model-drop(); }
         kind-changed(k) => { root.model-kind-changed(k); }
         fetch => { root.model-fetch(self.kind, self.url, self.key); }
         filter(t) => { root.model-filter(t); }
@@ -778,7 +782,7 @@ export component App inherits Window {
                 }
                 Separator { }
                 Text {
-                    text: "Cliente no oficial de Telegram\nPreguntas: " + root.model-name
+                    text: "Cliente no oficial de Telegram\nModelo de IA: " + root.model-name
                         + "\nInterfaz: Slint" + (root.follow-system ? "" : " · Tema GTK del sistema");
                     color: Theme.dim-fg;
                     font-size: Theme.caption-size;

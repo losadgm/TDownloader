@@ -249,11 +249,18 @@ async fn catalogue(app: &App, out: &Path) {
 async fn model(app: &App, out: &Path) {
     clear(app);
     write(app, "héroe volador criado por comunistas rusos");
+    // Sin modelo no se ofrece nada; solo se cuenta que lo hay.
+    until(app, "pista del modelo", || app.get_hint().contains("IA")).await;
+    save(app, out, "6c-sin-modelo");
+    assert_eq!(app.get_model_name(), "ninguno");
+    assert_eq!(app.get_advice(), "");
+    app.invoke_model_save(3, "".into(), "".into(), "".into());
     until(app, "ofrece el modelo", || {
         app.get_advice_action() == "Preguntar"
     })
     .await;
     save(app, out, "6c-ofrece-el-modelo");
+    // El foco sigue en el buscador.
     write(app, "\n");
     until(app, "el modelo lo encuentra", || {
         app.get_advice().contains("Según")
@@ -275,7 +282,7 @@ async fn chooser(app: &App, out: &Path) {
     let free = app.get_model_name();
     app.invoke_open_model();
     sleep(200).await;
-    save(app, out, "6e-modelo-gratis");
+    save(app, out, "6e-hermes");
     app.invoke_model_kind_changed(1);
     sleep(100).await;
     save(app, out, "6f-deepseek");
@@ -283,9 +290,9 @@ async fn chooser(app: &App, out: &Path) {
     assert!(app.get_model_failed(), "sin clave no se puede guardar");
 
     let url: slint::SharedString = SERVICE.with_borrow(|s| s.as_str().into());
-    app.invoke_model_kind_changed(3);
+    app.invoke_model_kind_changed(0);
     app.set_model_url(url.clone());
-    app.invoke_model_fetch(3, url.clone(), "clave".into());
+    app.invoke_model_fetch(0, url.clone(), "clave".into());
     until(app, "lista de modelos", || {
         app.get_model_list().row_count() == 2
     })
@@ -295,20 +302,19 @@ async fn chooser(app: &App, out: &Path) {
     app.invoke_model_filter("".into());
     app.set_model_id("modelo-mini".into());
     sleep(100).await;
-    save(app, out, "6g-otro");
-    app.invoke_model_save(3, url, "clave".into(), "modelo-mini".into());
+    save(app, out, "6g-mi-servidor");
+    app.invoke_model_save(0, url, "clave".into(), "modelo-mini".into());
     until(app, "modelo guardado", || {
         app.get_model_status().starts_with("Listo")
     })
     .await;
     assert!(app.get_model_has_key() && app.get_model_key().is_empty());
     assert_eq!(app.get_model_name(), "modelo-mini");
-    app.invoke_model_kind_changed(0);
-    app.invoke_model_save(0, "".into(), "".into(), "".into());
-    until(app, "de vuelta al gratuito", || {
-        app.get_model_name() == free
-    })
-    .await;
+    app.invoke_model_drop();
+    assert_eq!(app.get_model_name(), "ninguno");
+    app.invoke_model_kind_changed(3);
+    app.invoke_model_save(3, "".into(), "".into(), "".into());
+    until(app, "de vuelta a Hermes", || app.get_model_name() == free).await;
     app.set_model_open(false);
     sleep(100).await;
 }

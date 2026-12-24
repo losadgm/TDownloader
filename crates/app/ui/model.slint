@@ -25,8 +25,11 @@ export component ModelDialog inherits Rectangle {
     callback filter(string);
     callback save();
     callback closed();
+    // Es el que se está usando.
+    in property <bool> active;
+    callback drop();
 
-    property <bool> free: root.kind == 0;
+    property <bool> free: root.kind == 3;
 
     background: #00000080;
     TouchArea {
@@ -62,7 +65,7 @@ export component ModelDialog inherits Rectangle {
                 font-weight: 700;
             }
             ToggleGroup {
-                items: [{ title: "Gratis" }, { title: "DeepSeek" }, { title: "OpenRouter" }, { title: "Otro" }];
+                items: [{ title: "Mi servidor" }, { title: "DeepSeek" }, { title: "OpenRouter" }, { title: "Hermes" }];
                 current: root.kind;
                 changed-tab(i) => { root.kind-changed(i); }
             }
@@ -70,12 +73,12 @@ export component ModelDialog inherits Rectangle {
                 text: root.help;
                 wrap: word-wrap;
             }
-            if root.kind == 3: Entry {
-                placeholder: "Dirección, por ejemplo https://api.openai.com/v1";
+            if root.kind == 0: Entry {
+                placeholder: "Dirección, por ejemplo http://192.168.1.50:11434/v1";
                 text <=> root.url;
             }
             if !root.free: Entry {
-                placeholder: root.has-key ? "Clave guardada; escribe otra para cambiarla" : "Clave de la API";
+                placeholder: root.has-key ? "Clave guardada; escribe otra para cambiarla" : root.kind == 0 ? "Clave, si la pide" : "Clave de la API";
                 secret: true;
                 text <=> root.key;
             }
@@ -132,6 +135,15 @@ export component ModelDialog inherits Rectangle {
                     vertical-alignment: center;
                     wrap: word-wrap;
                     horizontal-stretch: 1;
+                }
+                if root.active: VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: "No usar";
+                        kind: ButtonKind.flat;
+                        enabled: !root.busy;
+                        clicked => { root.drop(); }
+                    }
                 }
                 VerticalLayout {
                     alignment: center;

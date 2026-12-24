@@ -8,14 +8,16 @@ pub enum Hint {
     Copies,
     Keys,
     Chats,
+    Model,
 }
 
-const ALL: [Hint; 5] = [
+const ALL: [Hint; 6] = [
     Hint::Describe,
     Hint::Filter,
     Hint::Copies,
     Hint::Keys,
     Hint::Chats,
+    Hint::Model,
 ];
 
 impl Hint {
@@ -29,6 +31,9 @@ impl Hint {
             }
             Self::Copies => "El botón «+1» enseña las otras copias del mismo cómic.",
             Self::Keys => "Ctrl+F vuelve al buscador. Ctrl y + o − cambian el tamaño del texto.",
+            Self::Model => {
+                "¿No sale? Un modelo de IA puede deducir el título por el argumento. Se elige en el menú."
+            }
             Self::Chats => {
                 "¿Falta alguno? En «Todos» están los demás chats, y también puedes seleccionarlos de golpe."
             }
@@ -42,6 +47,7 @@ impl Hint {
             Self::Copies => "copias",
             Self::Keys => "teclas",
             Self::Chats => "chats",
+            Self::Model => "modelo",
         }
     }
 }

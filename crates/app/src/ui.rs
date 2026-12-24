@@ -23,7 +23,7 @@ use crate::finder::{Ask, Found, Request};
 use crate::format::{bytes, count, duration, tidy};
 use crate::hints::{Hint, Hints};
 use crate::prefs::{MIN_HEIGHT, MIN_WIDTH, Prefs};
-use crate::provider::{Api, KINDS, Kind, Providers};
+use crate::provider::{KINDS, Kind, Providers, Target};
 
 slint::include_modules!();
 
@@ -65,7 +65,7 @@ pub(crate) struct Ui {
     providers: Providers,
     providers_file: PathBuf,
     /// Lo que se está comprobando antes de guardarlo.
-    draft: Option<(Kind, Option<Api>)>,
+    draft: Option<(Kind, Target)>,
     model_ids: Vec<String>,
     model_rows: Rc<VecModel<SharedString>>,
 
@@ -191,6 +191,7 @@ impl Ui {
         app.on_model_save(|k, url, key, model| {
             with(|ui| ui.save_model(kind(k), &url, &key, &model));
         });
+        app.on_model_drop(|| with(|ui| ui.drop_model()));
         app.on_load_more(|| {
             with(|ui| {
                 let _ = ui.finder.send(Ask::More);
@@ -458,7 +459,8 @@ impl Ui {
         if std::mem::take(&mut self.fresh) {
             self.app(|a| a.set_epoch(a.get_epoch().wrapping_add(1)));
         }
-        if std::mem::take(&mut self.entered) && self.offers_model() {
+        let entered = std::mem::take(&mut self.entered);
+        if entered && self.has_model() && self.offers_model() {
             self.ask_model();
         }
     }
@@ -527,19 +529,24 @@ impl Ui {
         }
     }
 
-    fn model_name(&self) -> &str {
-        self.providers.current().map_or(assistant::FREE, Api::name)
+    fn has_model(&self) -> bool {
+        self.providers.target() != Target::Nobody
     }
 
     fn show_advice(&self) {
-        let name = self.model_name();
+        let target = self.providers.target();
+        let (name, to) = match &target {
+            Target::Nobody => ("ninguno", ""),
+            Target::Hermes => (assistant::FREE, "Nous, por Hermes"),
+            Target::Api(api) => (api.name(), api.host()),
+        };
         let (text, action) = match &self.advice {
-            Advice::None if self.offers_model() => (
+            Advice::None if self.has_model() && self.offers_model() => (
                 format!("¿No es ninguno? {name} puede deducir el título por lo que cuentas."),
                 "Preguntar",
             ),
             Advice::None => (String::new(), ""),
-            Advice::Asking if self.providers.current().is_none() => (
+            Advice::Asking if target == Target::Hermes => (
                 format!("Preguntando a {name}. Suele tardar unos 15 segundos…"),
                 "",
             ),
@@ -564,10 +571,6 @@ impl Ui {
             Advice::Failed(t) if t.needs_setup() => (t.to_string(), "Elegir modelo"),
             Advice::Failed(t) => (t.to_string(), "Reintentar"),
         };
-        let to = self
-            .providers
-            .current()
-            .map_or("Nous, por Hermes", Api::host);
         self.app(|a| {
             a.set_advice(text.into());
             a.set_advice_action(action.into());
@@ -583,7 +586,7 @@ impl Ui {
     // ---- Elección del modelo.
 
     fn open_model(&mut self) {
-        self.show_model(self.providers.active);
+        self.show_model(self.providers.active.unwrap_or(KINDS[0]));
         self.app(|a| a.set_model_open(true));
     }
 
@@ -601,6 +604,7 @@ impl Ui {
             a.set_model_id(saved.map_or(kind.model(), |s| &s.model).into());
             a.set_model_key("".into());
             a.set_model_has_key(saved.is_some_and(|s| !s.key.is_empty()));
+            a.set_model_active(self.providers.active == Some(kind));
         });
         self.model_status(false, Ok(String::new()));
     }
@@ -632,39 +636,60 @@ impl Ui {
 
     /// Solo se guarda lo que se ha visto funcionar.
     fn save_model(&mut self, kind: Kind, url: &str, key: &str, model: &str) {
-        let api = if kind == Kind::Free {
-            None
+        let target = if kind == Kind::Free {
+            Target::Hermes
         } else {
             match self.providers.draft(kind, url, key, model) {
                 Ok(a) if a.model.is_empty() => {
                     return self.model_status(false, Err("Falta elegir el modelo.".into()));
                 }
-                Ok(a) => Some(a),
+                Ok(a) => Target::Api(a),
                 Err(e) => return self.model_status(false, Err(e)),
             }
         };
-        let _ = self.model.send(assistant::Ask::Check(api.clone()));
-        self.draft = Some((kind, api));
+        let _ = self.model.send(assistant::Ask::Check(target.clone()));
+        self.draft = Some((kind, target));
         self.model_status(true, Ok("Comprobando con una pregunta de prueba…".into()));
+    }
+
+    /// Pone en marcha lo que se acaba de elegir y lo guarda.
+    fn use_model(&mut self) -> std::io::Result<()> {
+        let target = self.providers.target();
+        let _ = self.model.send(assistant::Ask::Use(target));
+        self.advice = Advice::None;
+        self.show_advice();
+        self.show_hints();
+        self.providers.save(&self.providers_file)
+    }
+
+    /// Deja de usar cualquier modelo. Las claves guardadas se quedan.
+    fn drop_model(&mut self) {
+        self.draft = None;
+        self.providers.active = None;
+        let status = match self.use_model() {
+            Ok(()) => Ok("Ya no se usa ningún modelo.".into()),
+            Err(e) => Err(format!("No se ha podido guardar: {e}")),
+        };
+        self.app(|a| a.set_model_active(false));
+        self.model_status(false, status);
     }
 
     fn model_checked(&mut self, done: Result<f32, Trouble>) {
         // Se cambió de idea mientras se comprobaba.
-        let Some((kind, api)) = self.draft.take() else {
+        let Some((kind, target)) = self.draft.take() else {
             return;
         };
         let seconds = match done {
             Ok(s) => s,
             Err(t) => return self.model_status(false, Err(t.to_string())),
         };
-        let _ = self.model.send(assistant::Ask::Use(api.clone()));
-        self.providers.set(kind, api);
-        let saved = self.providers.save(&self.providers_file);
-        self.advice = Advice::None;
-        self.show_advice();
+        self.providers.set(kind, target);
+        let saved = self.use_model();
         self.app(|a| {
             a.set_model_key("".into());
-            a.set_model_has_key(self.providers.current().is_some_and(|s| !s.key.is_empty()));
+            let api = self.providers.get(kind);
+            a.set_model_has_key(api.is_some_and(|s| !s.key.is_empty()));
+            a.set_model_active(true);
         });
         let seconds = format!("{seconds:.1}").replace('.', ",");
         self.model_status(
@@ -688,6 +713,7 @@ impl Ui {
         let any = !self.outcome.results.is_empty();
         let copies = self.outcome.results.iter().take(6);
         let candidates = [
+            (Hint::Model, !self.has_model() && self.offers_model()),
             (Hint::Describe, blank && any),
             (Hint::Filter, any && self.picks.row_count() > 1),
             (
@@ -1210,7 +1236,7 @@ fn choose_folder() {
 }
 
 fn kind(index: i32) -> Kind {
-    KINDS.get(index as usize).copied().unwrap_or_default()
+    KINDS.get(index as usize).copied().unwrap_or(KINDS[0])
 }
 
 /// Lo que se ve en el redondel de un chat: su primera letra o cifra.

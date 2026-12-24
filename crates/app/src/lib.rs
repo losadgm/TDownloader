@@ -133,8 +133,9 @@ pub fn open(options: Options) -> Result<Running, Failure> {
     let slot = Arc::new(std::sync::OnceLock::new());
     let models = options.data.join("modelo.json");
     let providers = Providers::load(&models);
-    let api = providers.current().cloned();
-    let assistant = Assistant::start(options.hermes, api, |a| on_ui(move |ui| ui.assisted(a)));
+    let assistant = Assistant::start(options.hermes, providers.target(), |a| {
+        on_ui(move |ui| ui.assisted(a))
+    });
     Ui::install(
         &app,
         slot.clone(),

@@ -1,5 +1,5 @@
 //! El modelo de lenguaje que adivina de qué cómic se habla: el que se haya
-//! elegido o, si no, uno gratuito por el proxy local de Hermes. De aquí sale solo
+//! elegido, que puede ser uno gratuito por el proxy local de Hermes. De aquí sale solo
 //! la frase escrita, nunca nombres de chats ni de archivos.
 
 use std::path::PathBuf;
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tdl_core::Ideas;
 
-use crate::provider::Api;
+use crate::provider::{Api, Target};
 
 /// El gratuito, tal como se enseña.
 pub const FREE: &str = "Solar Mini 4.5";
@@ -19,11 +19,12 @@ const MODEL: &str = "upstage/solar-mini-4-5:free";
 /// Sin preguntas durante este rato se cierra el proxy, que ocupa memoria.
 const IDLE: Duration = Duration::from_secs(300);
 const START: Duration = Duration::from_secs(25);
-const ANSWER: Duration = Duration::from_secs(90);
+/// Largo a propósito: un equipo pequeño puede tener que cargar antes el modelo.
+const ANSWER: Duration = Duration::from_secs(180);
 /// Lo que se pregunta para comprobar que un modelo responde.
 const CHECK: &str = "el de los nazis que son gatos y los judíos ratones";
 
-/// Cuánto razona el gratuito antes de contestar.
+/// Cuánto razona el modelo antes de contestar.
 const EFFORT: &str = "low";
 
 const PROMPT: &str = r#"You identify comics, manga, bandes dessinées and graphic novels from a vague description written in Spanish by someone who read them years ago. Recall real published works whose plot matches: American, European, Japanese, Spanish and Latin American. Never turn the description into a made-up title; if unsure, give well-known works with a similar premise. No films or prose novels.
@@ -62,8 +63,9 @@ impl Default for Hermes {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Trouble {
-    /// Ni se ha elegido un modelo ni está Hermes para usar el gratuito.
+    /// No se ha elegido ninguno.
     NoModel,
+    NoHermes,
     /// Hermes no tiene sesión.
     NoAccount,
     BadKey,
@@ -76,7 +78,10 @@ pub enum Trouble {
 impl Trouble {
     /// Se arregla eligiendo otro modelo o poniendo bien la clave.
     pub fn needs_setup(&self) -> bool {
-        matches!(self, Self::NoModel | Self::BadKey | Self::NoCredit)
+        matches!(
+            self,
+            Self::NoModel | Self::NoHermes | Self::BadKey | Self::NoCredit
+        )
     }
 }
 
@@ -84,6 +89,7 @@ impl std::fmt::Display for Trouble {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::NoModel => "Para preguntar hace falta elegir un modelo de IA.",
+            Self::NoHermes => "No encuentro Hermes en este equipo.",
             Self::NoAccount => {
                 "Falta iniciar sesión en Nous. En una terminal: hermes auth add nous"
             }
@@ -97,10 +103,10 @@ impl std::fmt::Display for Trouble {
 
 pub enum Ask {
     Question(String),
-    /// Usar este desde ahora; `None`, el gratuito.
-    Use(Option<Api>),
+    /// Usar este desde ahora.
+    Use(Target),
     /// Comprobar que uno responde, sin cambiar el que se usa.
-    Check(Option<Api>),
+    Check(Target),
     /// Qué modelos ofrece un servicio.
     Models(Api),
 }
@@ -121,17 +127,13 @@ pub struct Assistant {
 }
 
 impl Assistant {
-    pub fn start(
-        hermes: Hermes,
-        api: Option<Api>,
-        answer: impl Fn(Answer) + Send + 'static,
-    ) -> Self {
+    pub fn start(hermes: Hermes, target: Target, answer: impl Fn(Answer) + Send + 'static) -> Self {
         let (asks, rx) = channel();
         let proxy = Proxy::default();
         let p = proxy.clone();
         std::thread::Builder::new()
             .name("modelo".into())
-            .spawn(move || run(&hermes, api, &rx, &p, &answer))
+            .spawn(move || run(&hermes, target, &rx, &p, &answer))
             .expect("no se pudo crear el hilo del modelo");
         Self { asks, proxy }
     }
@@ -168,7 +170,7 @@ fn agent(near: bool) -> ureq::Agent {
 
 fn run(
     hermes: &Hermes,
-    mut api: Option<Api>,
+    mut target: Target,
     rx: &Receiver<Ask>,
     proxy: &Proxy,
     answer: &dyn Fn(Answer),
@@ -190,31 +192,27 @@ fn run(
         for a in std::iter::once(first).chain(rx.try_iter()) {
             match a {
                 Ask::Question(q) => question = Some(q),
-                Ask::Use(a) => api = a,
-                Ask::Check(a) => {
-                    let t = Instant::now();
-                    let done = ask(hermes, a.as_ref(), proxy, CHECK);
-                    answer(Answer::Checked(done.map(|_| t.elapsed().as_secs_f32())));
+                Ask::Use(t) => target = t,
+                Ask::Check(t) => {
+                    let start = Instant::now();
+                    let done = ask(hermes, &t, proxy, CHECK);
+                    answer(Answer::Checked(done.map(|_| start.elapsed().as_secs_f32())));
                 }
                 Ask::Models(a) => answer(Answer::Models(models(&a))),
             }
         }
         if let Some(q) = question {
-            let ideas = ask(hermes, api.as_ref(), proxy, &q);
+            let ideas = ask(hermes, &target, proxy, &q);
             answer(Answer::Ideas(q, ideas));
         }
     }
 }
 
-fn ask(
-    hermes: &Hermes,
-    api: Option<&Api>,
-    proxy: &Proxy,
-    question: &str,
-) -> Result<Ideas, Trouble> {
-    match api {
-        Some(api) => ask_api(api, question),
-        None => ask_free(hermes, proxy, question),
+fn ask(hermes: &Hermes, target: &Target, proxy: &Proxy, question: &str) -> Result<Ideas, Trouble> {
+    match target {
+        Target::Nobody => Err(Trouble::NoModel),
+        Target::Api(api) => ask_api(api, question),
+        Target::Hermes => ask_free(hermes, proxy, question),
     }
 }
 
@@ -224,10 +222,9 @@ fn ask_api(api: &Api, question: &str) -> Result<Ideas, Trouble> {
         "model": api.model,
         "messages": messages(question),
         "response_format": {"type": "json_object"},
+        // Pensando un poco aciertan mucho más; pensando más, apenas mejora.
+        "reasoning_effort": EFFORT,
     });
-    if api.host() == "api.deepseek.com" {
-        body["reasoning_effort"] = "low".into();
-    }
     let post = |body: &Value| {
         call(
             agent(api.url.starts_with("http://")).post(format!("{}/chat/completions", api.url)),
@@ -236,7 +233,7 @@ fn ask_api(api: &Api, question: &str) -> Result<Ideas, Trouble> {
         )
     };
     let mut reply = post(&body);
-    // Hay quien no conoce el formato JSON; las instrucciones ya lo piden.
+    // Hay modelos que no razonan o no conocen el formato JSON, y se quejan.
     if matches!(reply, Ok((400 | 422, _))) {
         if let Some(b) = body.as_object_mut() {
             b.remove("response_format");
@@ -331,7 +328,7 @@ fn ask_free(hermes: &Hermes, proxy: &Proxy, question: &str) -> Result<Ideas, Tro
     // Nadie escucha: se abre el proxy y se espera a que esté listo.
     stop(proxy);
     let child = spawn(hermes).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => Trouble::NoModel,
+        std::io::ErrorKind::NotFound => Trouble::NoHermes,
         _ => Trouble::Other(e.to_string()),
     })?;
     *proxy.lock().unwrap_or_else(PoisonError::into_inner) = Some(child);
@@ -514,12 +511,12 @@ mod tests {
     }
 
     fn question(hermes: Hermes) -> Result<Ideas, Trouble> {
-        question_to(hermes, None)
+        question_to(hermes, Target::Hermes)
     }
 
-    fn question_to(hermes: Hermes, api: Option<Api>) -> Result<Ideas, Trouble> {
+    fn question_to(hermes: Hermes, target: Target) -> Result<Ideas, Trouble> {
         let (tx, rx) = channel();
-        let a = Assistant::start(hermes, api, move |r| tx.send(r).unwrap());
+        let a = Assistant::start(hermes, target, move |r| tx.send(r).unwrap());
         let ask = Ask::Question("el del gato detective".into());
         a.asks().send(ask).unwrap();
         match rx.recv_timeout(Duration::from_secs(20)).unwrap() {
@@ -542,7 +539,10 @@ mod tests {
         let (hermes, _dir, asked) = fake("200 OK", said);
         let a = api(hermes.port, "");
         assert_eq!(a.name(), "modelo");
-        assert_eq!(question_to(hermes, Some(a)).unwrap().titles, ["Blacksad"]);
+        assert_eq!(
+            question_to(hermes, Target::Api(a)).unwrap().titles,
+            ["Blacksad"]
+        );
         let request = asked.recv().unwrap();
         assert!(request.starts_with("POST /v1/chat/completions"));
         assert!(request.contains("casa/modelo") && !request.contains("uthorization"));
@@ -550,7 +550,7 @@ mod tests {
         // Si no entiende el formato, se prueba sin él antes de rendirse.
         let (hermes, _dir, asked) = fake("400 Bad Request", r#"{"error":{"message":"no"}}"#);
         let a = api(hermes.port, "mi-clave");
-        let trouble = question_to(hermes, Some(a)).unwrap_err();
+        let trouble = question_to(hermes, Target::Api(a)).unwrap_err();
         assert_eq!(trouble, Trouble::Other("error 400, no".into()));
         assert!(asked.recv().unwrap().contains("response_format"));
         let second = asked.recv().unwrap();
@@ -558,14 +558,14 @@ mod tests {
 
         let (hermes, _dir, _asked) = fake("401 Unauthorized", "");
         let a = api(hermes.port, "mala");
-        assert_eq!(question_to(hermes, Some(a)), Err(Trouble::BadKey));
+        assert_eq!(question_to(hermes, Target::Api(a)), Err(Trouble::BadKey));
     }
 
     #[test]
     fn no_sigue_redirecciones() {
         let (hermes, _dir, asked) = fake("307 Temporary Redirect\r\nLocation: /otro", "{}");
         let a = api(hermes.port, "mi-clave");
-        assert!(question_to(hermes, Some(a)).is_err());
+        assert!(question_to(hermes, Target::Api(a)).is_err());
         asked.recv().unwrap();
         assert!(asked.recv_timeout(Duration::from_millis(200)).is_err());
     }
@@ -613,7 +613,9 @@ mod tests {
             home: dir.path().into(),
             port: 1,
         };
-        assert_eq!(question(hermes), Err(Trouble::NoModel));
+        assert_eq!(question(hermes), Err(Trouble::NoHermes));
+        let nobody = question_to(Hermes::default(), Target::Nobody);
+        assert_eq!(nobody, Err(Trouble::NoModel));
     }
 
     #[cfg(unix)]
@@ -693,8 +695,7 @@ mod tests {
         let (tx, rx) = channel();
         let chosen = std::env::var_os("MODELO").map(PathBuf::from);
         let chosen = chosen.map(|p| crate::provider::Providers::load(&p));
-        let chosen = chosen.and_then(|p| p.current().cloned());
-        println!("{}", chosen.as_ref().map_or(FREE, Api::name));
+        let chosen = chosen.map_or(Target::Hermes, |p| p.target());
         let a = Assistant::start(Hermes::default(), chosen, move |r| tx.send(r).unwrap());
         let mut score = [[0; 2]; 4];
         let (mut asked, mut failed, mut times) = (0, 0, Vec::new());
@@ -705,7 +706,7 @@ mod tests {
             }
             let t = Instant::now();
             a.asks().send(Ask::Question(f[1].into())).unwrap();
-            let ideas = match rx.recv_timeout(Duration::from_secs(190)).unwrap() {
+            let ideas = match rx.recv_timeout(Duration::from_secs(370)).unwrap() {
                 Answer::Ideas(_, Ok(i)) => i,
                 Answer::Ideas(_, Err(e)) => {
                     println!("«{}»: {e}", f[1]);

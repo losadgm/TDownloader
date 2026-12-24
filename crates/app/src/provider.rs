@@ -1,5 +1,5 @@
-//! Qué modelo de lenguaje se usa: el gratuito de Hermes o cualquiera que hable
-//! como la API de OpenAI. La elección y las claves van en un archivo propio que
+//! Qué modelo de lenguaje se usa, si se usa alguno: cualquiera que hable como la
+//! API de OpenAI, o el gratuito de Hermes. La elección y las claves van en un archivo propio que
 //! solo puede leer el usuario.
 
 use std::io::Write;
@@ -8,17 +8,26 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use ureq::http::Uri;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
-    #[default]
-    Free,
+    Other,
     DeepSeek,
     OpenRouter,
-    Other,
+    Free,
 }
 
-pub const KINDS: [Kind; 4] = [Kind::Free, Kind::DeepSeek, Kind::OpenRouter, Kind::Other];
+/// En el orden de las pestañas.
+pub const KINDS: [Kind; 4] = [Kind::Other, Kind::DeepSeek, Kind::OpenRouter, Kind::Free];
+
+/// A quién se pregunta.
+#[derive(Clone, Default, PartialEq)]
+pub enum Target {
+    #[default]
+    Nobody,
+    Hermes,
+    Api(Api),
+}
 
 impl Kind {
     pub fn url(self) -> &'static str {
@@ -46,7 +55,7 @@ impl Kind {
                 "La clave se crea en openrouter.ai/keys. Los modelos acabados en «:free» no cuestan nada."
             }
             Self::Other => {
-                "Vale cualquiera compatible con OpenAI. Con Ollama en este equipo: http://localhost:11434/v1, sin clave."
+                "Cualquiera compatible con OpenAI, en este equipo, en otro de tu red o en internet. Con Ollama suele ser http://IP:11434/v1. Deja la clave vacía si no la pide."
             }
         }
     }
@@ -76,7 +85,7 @@ impl Api {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Providers {
-    pub active: Kind,
+    pub active: Option<Kind>,
     deepseek: Option<Api>,
     openrouter: Option<Api>,
     other: Option<Api>,
@@ -119,18 +128,24 @@ impl Providers {
         }
     }
 
-    /// El que está en uso; `None` es el gratuito.
-    pub fn current(&self) -> Option<&Api> {
-        self.get(self.active)
+    /// El que está en uso.
+    pub fn target(&self) -> Target {
+        match self.active {
+            Some(Kind::Free) => Target::Hermes,
+            Some(kind) => self.get(kind).cloned().map_or(Target::Nobody, Target::Api),
+            None => Target::Nobody,
+        }
     }
 
-    pub fn set(&mut self, kind: Kind, api: Option<Api>) {
-        self.active = kind;
-        match kind {
-            Kind::Free => {}
-            Kind::DeepSeek => self.deepseek = api,
-            Kind::OpenRouter => self.openrouter = api,
-            Kind::Other => self.other = api,
+    pub fn set(&mut self, kind: Kind, target: Target) {
+        self.active = Some(kind);
+        if let Target::Api(api) = target {
+            match kind {
+                Kind::Free => {}
+                Kind::DeepSeek => self.deepseek = Some(api),
+                Kind::OpenRouter => self.openrouter = Some(api),
+                Kind::Other => self.other = Some(api),
+            }
         }
     }
 
@@ -170,11 +185,25 @@ fn host(url: &str) -> Option<&str> {
 
 fn is_near(host: &str) -> bool {
     use std::net::IpAddr;
-    let host = host.trim_matches(['[', ']']);
-    host == "localhost"
-        || host.ends_with(".local")
+    let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    // Un nombre sin puntos solo existe en la red de casa.
+    (!host.contains(['.', ':']) && !host.is_empty())
+        || [
+            ".local",
+            ".lan",
+            ".home",
+            ".internal",
+            ".home.arpa",
+            ".ts.net",
+        ]
+        .iter()
+        .any(|end| host.ends_with(end))
         || host.parse::<IpAddr>().is_ok_and(|ip| match ip {
-            IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
+            IpAddr::V4(ip) => {
+                // 100.64.0.0/10 es la red de Tailscale, que ya va cifrada.
+                let [a, b, ..] = ip.octets();
+                ip.is_loopback() || ip.is_private() || (a == 100 && (64..128).contains(&b))
+            }
             IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
         })
 }
@@ -224,6 +253,9 @@ mod tests {
             ("localhost:11434/v1", "http://localhost:11434/v1"),
             ("http://192.168.1.5:8080/v1", "http://192.168.1.5:8080/v1"),
             ("http://[::1]:8080/v1", "http://[::1]:8080/v1"),
+            ("http://minipc:11434/v1", "http://minipc:11434/v1"),
+            ("minipc.local:1234/v1", "http://minipc.local:1234/v1"),
+            ("http://100.101.102.103/v1", "http://100.101.102.103/v1"),
         ] {
             assert_eq!(normalize(from).as_deref(), Ok(to));
         }
@@ -231,6 +263,8 @@ mod tests {
             "",
             "http://api.openai.com/v1",
             "http://localhost.evil.com/v1",
+            "http://100.10.1.1/v1",
+            "http://8.8.8.8/v1",
             "ftp://localhost/v1",
             "https://user:clave@x.com/v1",
             "https://",
@@ -243,8 +277,8 @@ mod tests {
     #[test]
     fn la_clave_no_cambia_de_servidor() {
         let mut p = Providers::default();
-        let api = p.draft(Kind::Other, "https://a.com/v1", " k1 ", "m").ok();
-        p.set(Kind::Other, api);
+        let api = p.draft(Kind::Other, "https://a.com/v1", " k1 ", "m");
+        p.set(Kind::Other, api.map_or(Target::Nobody, Target::Api));
         let same = p.draft(Kind::Other, "https://a.com/v2", "", "m");
         assert!(same.is_ok_and(|a| a.key == "k1"));
         let moved = p.draft(Kind::Other, "https://b.com/v1", "", "m");
@@ -257,12 +291,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("modelo.json");
         let mut p = Providers::default();
-        let api = p
-            .draft(Kind::DeepSeek, "", "secreta", "deepseek-flash")
-            .ok();
-        p.set(Kind::DeepSeek, api);
-        // Volver al gratuito no olvida la clave.
-        p.set(Kind::Free, None);
+        assert!(p.target() == Target::Nobody, "no hay ninguno de serie");
+        let api = p.draft(Kind::DeepSeek, "", "secreta", "deepseek-flash");
+        p.set(Kind::DeepSeek, api.map_or(Target::Nobody, Target::Api));
+        assert!(matches!(p.target(), Target::Api(a) if a.key == "secreta"));
+        // Cambiar a otro no olvida la clave.
+        p.set(Kind::Free, Target::Hermes);
         p.save(&path).unwrap();
         p.save(&path).unwrap();
         #[cfg(unix)]
@@ -272,13 +306,13 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         let again = Providers::load(&path);
-        assert!(again.active == Kind::Free && again.current().is_none());
+        assert!(again.target() == Target::Hermes);
         assert!(
             again
                 .get(Kind::DeepSeek)
                 .is_some_and(|a| a.key == "secreta")
         );
         std::fs::write(&path, "{roto").unwrap();
-        assert!(Providers::load(&path).active == Kind::Free);
+        assert!(Providers::load(&path).target() == Target::Nobody);
     }
 }
