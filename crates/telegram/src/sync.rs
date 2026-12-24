@@ -1,8 +1,9 @@
 //! Ingesta de los chats elegidos. Primero lo nuevo, luego todos los archivos y
 //! al final el texto que los acompaña, para poder buscar cuanto antes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tdl_core::{Message, Store};
 use tokio::sync::Notify;
@@ -12,6 +13,9 @@ use crate::lock;
 use crate::state::{Progress, State};
 
 const PAGE: usize = 100;
+/// Lo que se tarda en volver a probar con un chat que ha fallado: se dobla cada vez.
+const RETRY: Duration = Duration::from_secs(30);
+const LONGEST_RETRY: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SyncStatus {
@@ -24,6 +28,8 @@ pub struct SyncStatus {
     pub indexed: u64,
     /// Por qué está parada: límite de Telegram o fallo de red.
     pub waiting: String,
+    /// Chats que no se han podido leer enteros. Se reintenta más tarde.
+    pub failed: Vec<String>,
 }
 
 pub struct Sync<T> {
@@ -69,42 +75,54 @@ enum Stage {
 }
 
 impl<T: Telegram> Sync<T> {
-    /// Recoge lo pendiente y espera a que cambie la selección. No termina.
+    /// Recoge lo pendiente y espera a que cambie la selección, o a que toque
+    /// reintentar lo que haya fallado. No termina.
     pub async fn run(self: Arc<Self>) {
+        let mut retry = RETRY;
         loop {
             // Se registra antes de mirar, para no perder un aviso intermedio.
             let woken = self.wake.notified();
             tokio::pin!(woken);
             woken.as_mut().enable();
-            self.pass().await;
-            woken.await;
+            if self.pass().await {
+                retry = RETRY;
+                woken.await;
+            } else {
+                let _ = tokio::time::timeout(retry, woken).await;
+                retry = (retry * 2).min(LONGEST_RETRY);
+            }
         }
     }
 
-    /// Una vuelta completa por todos los chats.
-    pub async fn pass(&self) {
-        let mut failed = HashSet::new();
+    /// Una vuelta completa por todos los chats. Dice si ha ido todo bien.
+    pub async fn pass(&self) -> bool {
+        let mut failed = HashMap::new();
         for stage in [Stage::New, Stage::Files, Stage::All] {
             // La lista se relee: puede haber cambiado durante la etapa anterior.
             let chats = lock(&self.state).selected().unwrap_or_default();
             for (chat, title) in chats {
-                if failed.contains(&chat) {
+                if failed.contains_key(&chat) {
                     continue;
                 }
                 match self.stage(stage, chat, &title).await {
                     Ok(()) | Err(Stop::Unselected) => {}
                     Err(Stop::Api(e)) => {
                         eprintln!("no se pudo sincronizar «{title}»: {e}");
-                        failed.insert(chat);
+                        failed.insert(chat, title);
                     }
                     Err(Stop::Local(e)) => {
                         eprintln!("no se pudo guardar «{title}»: {e}");
-                        failed.insert(chat);
+                        failed.insert(chat, title);
                     }
                 }
             }
         }
-        self.report(SyncStatus::default());
+        let whole = failed.is_empty();
+        self.report(SyncStatus {
+            failed: failed.into_values().collect(),
+            ..Default::default()
+        });
+        whole
     }
 
     fn report(&self, mut s: SyncStatus) {
@@ -253,8 +271,12 @@ impl<T: Telegram> Sync<T> {
                     return;
                 }
             };
+            let (Update::Message { chat, .. } | Update::Deleted { chat, .. }) = update;
             if let Err(Stop::Local(e)) = self.apply(update) {
                 eprintln!("no se pudo guardar una novedad: {e}");
+                // Ya no está al día: se recoge en otra vuelta.
+                lock(&self.live).remove(&chat);
+                self.wake.notify_one();
             }
             changed();
         }

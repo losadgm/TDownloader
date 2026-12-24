@@ -10,17 +10,14 @@ component Label inherits Text {
 }
 
 export component ModelDialog inherits Rectangle {
-    in-out property <int> kind;
     in-out property <string> url;
     in-out property <string> key;
     in-out property <string> model;
     in property <bool> has-key;
-    in property <string> help;
     in property <[string]> list;
     in property <string> status;
     in property <bool> failed;
     in property <bool> busy;
-    callback kind-changed(int);
     callback fetch();
     callback filter(string);
     callback save();
@@ -66,28 +63,23 @@ export component ModelDialog inherits Rectangle {
                 font-size: Theme.title-size;
                 font-weight: 700;
             }
-            ToggleGroup {
-                items: [{ title: "Mi servidor" }, { title: "DeepSeek" }, { title: "OpenRouter" }];
-                current: root.kind;
-                changed-tab(i) => { root.kind-changed(i); }
-            }
             Label {
-                text: root.help;
+                text: "Sirve cualquier servicio compatible con la API de OpenAI, tuyo o de internet.";
                 wrap: word-wrap;
             }
-            if root.kind == 0: Entry {
-                placeholder: "Dirección, por ejemplo http://192.168.1.50:11434/v1";
+            Entry {
+                placeholder: "Dirección de la API, por ejemplo https://openrouter.ai/api/v1";
                 text <=> root.url;
             }
             Entry {
-                placeholder: root.has-key ? "Clave guardada; escribe otra para cambiarla" : root.kind == 0 ? "Clave, si la pide" : "Clave de la API";
+                placeholder: root.has-key ? "Clave guardada; escríbela de nuevo si cambias de servicio" : "Clave de la API, si la pide";
                 secret: true;
                 text <=> root.key;
             }
             HorizontalLayout {
                 spacing: 8px;
                 Entry {
-                    placeholder: "Modelo";
+                    placeholder: "Nombre del modelo";
                     text <=> root.model;
                     edited(t) => { root.filter(t); }
                     accepted => { root.save(); }

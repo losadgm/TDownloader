@@ -140,3 +140,34 @@ fn lo_descartado_no_vuelve() {
         );
     }
 }
+
+/// La ingesta y las fichas escriben a la vez, cada una por su conexión.
+#[test]
+fn escribir_a_la_vez_no_pierde_nada() {
+    let (dir, mut cards, _) = setup();
+    let mut store = Store::open(&dir.path().join("t.db")).unwrap();
+    let before = store.item_count().unwrap();
+    let writer = std::thread::spawn(move || {
+        for n in 0..300 {
+            let card = Card {
+                source: "Otra".into(),
+                ..red_son()
+            };
+            cards.save(&format!("serie{n}"), "a", &[card]).unwrap();
+        }
+    });
+    for n in 0..300 {
+        let new = Message {
+            id: 1000 + n,
+            text: "Sinopsis".into(),
+            file: Some(FileInfo {
+                name: format!("Batman {n}.cbr"),
+                size: 1,
+            }),
+            ..Default::default()
+        };
+        store.upsert(COMICS, &[new]).unwrap();
+    }
+    writer.join().unwrap();
+    assert_eq!(store.item_count().unwrap(), before + 300);
+}

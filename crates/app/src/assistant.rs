@@ -461,7 +461,7 @@ mod tests {
         let searchers = [corpus("con.db", true), corpus("sin.db", false)];
         let (tx, rx) = channel();
         let path = std::env::var_os("MODELO").expect("falta MODELO");
-        let api = crate::provider::Providers::load(path.as_ref());
+        let api = crate::provider::Chosen::load(path.as_ref());
         let api = api.current().expect("no hay ninguno elegido").clone();
         println!("{}, razonamiento {:?}", api.model, api.effort);
         let asks = start(move |r| tx.send(r).unwrap());

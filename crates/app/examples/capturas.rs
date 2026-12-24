@@ -316,7 +316,7 @@ async fn model(app: &App, out: &Path) {
     assert_eq!(app.get_model_name(), "ninguno");
     assert_eq!(app.get_advice(), "");
     let url: slint::SharedString = SERVICE.with_borrow(|s| s.as_str().into());
-    app.invoke_model_save(0, url, "clave".into(), "modelo-grande".into(), 2);
+    app.invoke_model_save(url, "clave".into(), "modelo-grande".into(), 2);
     until(app, "ofrece el modelo", || {
         app.get_advice_action() == "Preguntar"
     })
@@ -339,22 +339,17 @@ async fn model(app: &App, out: &Path) {
     until(app, "retira la ayuda", || app.get_advice().is_empty()).await;
 }
 
-/// Cambia el modelo gratuito por otro servicio.
+/// Cambia de modelo.
 async fn chooser(app: &App, out: &Path) {
     app.invoke_open_model();
     sleep(200).await;
     assert_eq!(app.get_model_name(), "modelo-grande");
     assert!(app.get_model_active());
-    app.invoke_model_kind_changed(1);
-    sleep(100).await;
-    save(app, out, "6f-deepseek");
-    app.invoke_model_save(1, "".into(), "".into(), "deepseek-flash".into(), 2);
-    assert!(app.get_model_failed(), "sin clave no se puede guardar");
-
+    app.invoke_model_save("http://ejemplo.com/v1".into(), "".into(), "x".into(), 2);
+    assert!(app.get_model_failed(), "admite una dirección insegura");
     let url: slint::SharedString = SERVICE.with_borrow(|s| s.as_str().into());
-    app.invoke_model_kind_changed(0);
     app.set_model_url(url.clone());
-    app.invoke_model_fetch(0, url.clone(), "clave".into());
+    app.invoke_model_fetch(url.clone(), "clave".into());
     until(app, "lista de modelos", || {
         app.get_model_list().row_count() == 2
     })
@@ -369,7 +364,7 @@ async fn chooser(app: &App, out: &Path) {
     assert_eq!(app.get_model_effort(), 2);
     sleep(100).await;
     save(app, out, "6g-mi-servidor");
-    app.invoke_model_save(0, url, "".into(), "modelo-mini".into(), 1);
+    app.invoke_model_save(url, "".into(), "modelo-mini".into(), 1);
     until(app, "modelo guardado", || {
         app.get_model_status().starts_with("Listo")
     })

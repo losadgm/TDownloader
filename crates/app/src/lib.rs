@@ -21,7 +21,7 @@ use tdl_telegram::sim::SimOptions;
 use tdl_telegram::{Engine, Sim};
 
 use prefs::Prefs;
-use provider::Providers;
+use provider::Chosen;
 pub use ui::*;
 
 pub type Failure = Box<dyn std::error::Error + Send + Sync>;
@@ -130,14 +130,14 @@ pub fn open(options: Options) -> Result<Running, Failure> {
     let finder = finder::start(|text, found| on_ui(move |ui| ui.found(&text, found)));
     let slot = Arc::new(std::sync::OnceLock::new());
     let models = options.data.join("modelo.json");
-    let providers = Providers::load(&models);
+    let chosen = Chosen::load(&models);
     let assistant = assistant::start(|a| on_ui(move |ui| ui.assisted(a)));
     Ui::install(
         &app,
         slot.clone(),
         finder.clone(),
         assistant,
-        (providers, models),
+        (chosen, models),
         &prefs,
     );
     app.show()?;

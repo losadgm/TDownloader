@@ -1,10 +1,10 @@
 //! Base de datos local: chats, mensajes con texto, archivos y enlaces, y el
-//! índice de texto completo. Un solo proceso escribe; los demás solo leen.
+//! índice de texto completo.
 
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::parser::{self, ParsedName, Range};
 use crate::text::{index_tokens, stem};
@@ -54,7 +54,10 @@ pub struct Store {
 }
 
 pub(crate) fn open_connection(path: &Path) -> Result<Connection> {
-    let conn = Connection::open(path)?;
+    let mut conn = Connection::open(path)?;
+    // Escriben la ingesta y las fichas. Reservando el turno al empezar, quien llega
+    // segundo espera; si se leyera antes de escribir, fallaría.
+    conn.set_transaction_behavior(TransactionBehavior::Immediate);
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.pragma_update(None, "journal_mode", "wal")?;
     conn.pragma_update(None, "synchronous", "normal")?;

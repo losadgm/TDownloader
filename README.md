@@ -19,9 +19,8 @@ En la demostración vale cualquier teléfono, el código es `12345` y la contras
 
 Si lo escrito no encaja claramente con nada, un modelo de IA puede proponer
 títulos: se le pregunta con Intro. Solo se le envía la frase escrita. De serie no
-hay ninguno; se elige en el menú, en «Modelo de IA»: un servidor propio, DeepSeek,
-OpenRouter o cualquier servicio compatible con OpenAI. Ahí se elige también cuánto
-razona antes de contestar.
+hay ninguno: en el menú, «Modelo de IA» pide la dirección, la clave y el nombre del
+modelo de cualquier servicio compatible con la API de OpenAI, y cuánto debe razonar.
 
 Para servir Solar Mini 4.5 (gratuito) desde otro equipo de la red de Tailscale con
 [Hermes](https://hermes-agent.nousresearch.com):
@@ -33,12 +32,12 @@ tailscale serve --bg --https=8645 http://127.0.0.1:8645  # solo dentro de la red
 cat ~/.hermes/proxy_token                                # la clave
 ```
 
-En la aplicación, «Mi servidor»: dirección `https://EQUIPO.RED.ts.net:8645/v1`, esa
+En la aplicación: dirección `https://EQUIPO.RED.ts.net:8645/v1`, esa
 clave y el modelo `upstage/solar-mini-4-5:free`. Con `0.0.0.0` el proxy también
 escucha en las demás redes del equipo, siempre pidiendo la clave.
 
-La elección y las claves quedan en `modelo.json`, en la carpeta de datos. No van
-cifradas, pero solo las puede leer tu usuario.
+Todo queda en `modelo.json`, en la carpeta de datos. La clave no va cifrada, pero solo
+la puede leer tu usuario.
 
 ## Fichas
 

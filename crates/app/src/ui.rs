@@ -24,7 +24,7 @@ use crate::finder::{Ask, Found, Request};
 use crate::format::{bytes, count, duration, tidy};
 use crate::hints::{Hint, Hints};
 use crate::prefs::{MIN_HEIGHT, MIN_WIDTH, Prefs};
-use crate::provider::{Api, Effort, KINDS, Kind, Providers};
+use crate::provider::{Api, Chosen, Effort};
 
 slint::include_modules!();
 
@@ -63,10 +63,10 @@ pub(crate) struct Ui {
     engine: Slot,
     finder: Sender<Ask>,
     model: Sender<assistant::Ask>,
-    providers: Providers,
-    providers_file: PathBuf,
+    chosen: Chosen,
+    chosen_file: PathBuf,
     /// Lo que se está comprobando antes de guardarlo.
-    draft: Option<(Kind, Api)>,
+    draft: Option<Api>,
     models: Vec<assistant::Model>,
     /// Los niveles de razonamiento que se ofrecen, en su orden.
     efforts: Vec<Effort>,
@@ -127,7 +127,7 @@ impl Ui {
         engine: Slot,
         finder: Sender<Ask>,
         model: Sender<assistant::Ask>,
-        (providers, providers_file): (Providers, PathBuf),
+        (chosen, chosen_file): (Chosen, PathBuf),
         prefs: &Prefs,
     ) {
         let ui = Ui {
@@ -135,8 +135,8 @@ impl Ui {
             engine,
             finder,
             model,
-            providers,
-            providers_file,
+            chosen,
+            chosen_file,
             draft: None,
             models: Vec::new(),
             efforts: Vec::new(),
@@ -199,9 +199,8 @@ impl Ui {
         app.on_enter(|| with(|ui| ui.entered = true));
         app.on_ask_model(|| with(|ui| ui.ask_model()));
         app.on_open_model(|| with(|ui| ui.open_model()));
-        app.on_model_kind_changed(|k| with(|ui| ui.show_model(kind(k))));
-        app.on_model_fetch(|k, url, key| {
-            with(|ui| ui.fetch_models(kind(k), &url, &key));
+        app.on_model_fetch(|url, key| {
+            with(|ui| ui.fetch_models(&url, &key));
         });
         app.on_model_filter(|t| {
             with(|ui| {
@@ -210,8 +209,8 @@ impl Ui {
             });
         });
         app.on_model_picked(|t| with(|ui| ui.show_efforts(&t)));
-        app.on_model_save(|k, url, key, model, effort| {
-            with(|ui| ui.save_model(kind(k), &url, &key, &model, effort));
+        app.on_model_save(|url, key, model, effort| {
+            with(|ui| ui.save_model(&url, &key, &model, effort));
         });
         app.on_model_drop(|| with(|ui| ui.drop_model()));
         app.on_load_more(|| {
@@ -558,7 +557,7 @@ impl Ui {
             Advice::Failed(t) if t.needs_setup() => return self.open_model(),
             _ => {}
         }
-        let Some(api) = self.providers.current() else {
+        let Some(api) = self.chosen.current() else {
             return self.open_model();
         };
         let question = assistant::Ask::Question(self.query.clone(), api.clone());
@@ -599,11 +598,11 @@ impl Ui {
     }
 
     fn has_model(&self) -> bool {
-        self.providers.current().is_some()
+        self.chosen.current().is_some()
     }
 
     fn show_advice(&self) {
-        let api = self.providers.current();
+        let api = self.chosen.current();
         let (name, to) = api.map_or(("ninguno", ""), |a| (a.name(), a.host()));
         let (text, action) = match &self.advice {
             Advice::None if self.has_model() && self.offers_model() => (
@@ -647,29 +646,20 @@ impl Ui {
     // ---- Elección del modelo.
 
     fn open_model(&mut self) {
-        self.show_model(self.providers.active.unwrap_or(KINDS[0]));
-        self.app(|a| a.set_model_open(true));
-    }
-
-    /// Enseña lo guardado de un servicio, sin su clave.
-    fn show_model(&mut self, kind: Kind) {
         self.draft = None;
         self.models.clear();
         self.show_model_list("");
-        let saved = self.providers.get(kind);
-        let index = KINDS.iter().position(|k| *k == kind).unwrap_or(0);
+        // La clave guardada no se enseña.
+        let saved = self.chosen.api.clone().unwrap_or_default();
         self.app(|a| {
-            a.set_model_kind(index as i32);
-            a.set_model_help(kind.help().into());
-            a.set_model_url(saved.map_or(kind.url(), |s| &s.url).into());
-            a.set_model_id(saved.map_or(kind.model(), |s| &s.model).into());
+            a.set_model_url(saved.url.as_str().into());
+            a.set_model_id(saved.model.as_str().into());
             a.set_model_key("".into());
-            a.set_model_has_key(saved.is_some_and(|s| !s.key.is_empty()));
-            a.set_model_active(self.providers.active == Some(kind));
+            a.set_model_has_key(!saved.key.is_empty());
+            a.set_model_active(self.chosen.active);
+            a.set_model_open(true);
         });
-        let effort = saved.map_or(Effort::default(), |s| s.effort);
-        let id = saved.map_or(kind.model(), |s| &s.model).to_owned();
-        self.offer_efforts(&id, effort);
+        self.offer_efforts(&saved.model, saved.effort);
         self.model_status(false, Ok(String::new()));
     }
 
@@ -716,8 +706,8 @@ impl Ui {
         sync_model(&self.model_rows, some.map(SharedString::from).collect());
     }
 
-    fn fetch_models(&mut self, kind: Kind, url: &str, key: &str) {
-        match self.providers.draft(kind, url, key, "") {
+    fn fetch_models(&mut self, url: &str, key: &str) {
+        match self.chosen.draft(url, key, "") {
             Ok(api) => {
                 let _ = self.model.send(assistant::Ask::Models(api));
                 self.model_status(true, Ok("Pidiendo la lista…".into()));
@@ -727,8 +717,8 @@ impl Ui {
     }
 
     /// Solo se guarda lo que se ha visto funcionar.
-    fn save_model(&mut self, kind: Kind, url: &str, key: &str, model: &str, effort: i32) {
-        let mut api = match self.providers.draft(kind, url, key, model) {
+    fn save_model(&mut self, url: &str, key: &str, model: &str, effort: i32) {
+        let mut api = match self.chosen.draft(url, key, model) {
             Ok(a) if a.model.is_empty() => {
                 return self.model_status(false, Err("Falta elegir el modelo.".into()));
             }
@@ -741,7 +731,7 @@ impl Ui {
             .copied()
             .unwrap_or_default();
         let _ = self.model.send(assistant::Ask::Check(api.clone()));
-        self.draft = Some((kind, api));
+        self.draft = Some(api);
         self.model_status(true, Ok("Comprobando con una pregunta de prueba…".into()));
     }
 
@@ -750,13 +740,13 @@ impl Ui {
         self.advice = Advice::None;
         self.show_advice();
         self.show_hints();
-        self.providers.save(&self.providers_file)
+        self.chosen.save(&self.chosen_file)
     }
 
-    /// Deja de usar cualquier modelo. Las claves guardadas se quedan.
+    /// Deja de usar cualquier modelo. Lo escrito se conserva.
     fn drop_model(&mut self) {
         self.draft = None;
-        self.providers.active = None;
+        self.chosen.active = false;
         let status = match self.use_model() {
             Ok(()) => Ok("Ya no se usa ningún modelo.".into()),
             Err(e) => Err(format!("No se ha podido guardar: {e}")),
@@ -767,19 +757,19 @@ impl Ui {
 
     fn model_checked(&mut self, done: Result<f32, Trouble>) {
         // Se cambió de idea mientras se comprobaba.
-        let Some((kind, api)) = self.draft.take() else {
+        let Some(api) = self.draft.take() else {
             return;
         };
         let seconds = match done {
             Ok(s) => s,
             Err(t) => return self.model_status(false, Err(t.to_string())),
         };
-        self.providers.set(kind, api);
+        let has_key = !api.key.is_empty();
+        self.chosen.set(api);
         let saved = self.use_model();
         self.app(|a| {
             a.set_model_key("".into());
-            let api = self.providers.get(kind);
-            a.set_model_has_key(api.is_some_and(|s| !s.key.is_empty()));
+            a.set_model_has_key(has_key);
             a.set_model_active(true);
         });
         let seconds = format!("{seconds:.1}").replace('.', ",");
@@ -1264,6 +1254,12 @@ impl Ui {
         let idle = s.chat.is_empty();
         let text = if !s.waiting.is_empty() {
             format!("En espera: {}", s.waiting)
+        } else if let [first, rest @ ..] = s.failed.as_slice() {
+            let more = match rest.len() {
+                0 => String::new(),
+                n => format!(" y {n} más"),
+            };
+            format!("No se pudo leer {first}{more}; se reintentará")
         } else if idle {
             if s.indexed == 0 {
                 String::new()
@@ -1402,10 +1398,6 @@ fn choose_folder() {
             with(|ui| ui.set_folder(f.path()));
         }
     });
-}
-
-fn kind(index: i32) -> Kind {
-    KINDS.get(index as usize).copied().unwrap_or(KINDS[0])
 }
 
 /// Lo que se ve en el redondel de un chat: su primera letra o cifra.

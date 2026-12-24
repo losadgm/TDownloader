@@ -1,23 +1,12 @@
 //! Qué modelo de lenguaje se usa, si se usa alguno: cualquiera que hable como la
-//! API de OpenAI. La elección y las claves van en un archivo propio que
-//! solo puede leer el usuario.
+//! API de OpenAI. Va en un archivo propio que solo puede leer el usuario, porque
+//! lleva la clave.
 
 use std::io::Write;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use ureq::http::Uri;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Kind {
-    Other,
-    DeepSeek,
-    OpenRouter,
-}
-
-/// En el orden de las pestañas.
-pub const KINDS: [Kind; 3] = [Kind::Other, Kind::DeepSeek, Kind::OpenRouter];
 
 /// Cuánto razona el modelo antes de contestar.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,35 +46,6 @@ impl Effort {
     }
 }
 
-impl Kind {
-    pub fn url(self) -> &'static str {
-        match self {
-            Self::DeepSeek => "https://api.deepseek.com",
-            Self::OpenRouter => "https://openrouter.ai/api/v1",
-            Self::Other => "",
-        }
-    }
-
-    pub fn model(self) -> &'static str {
-        match self {
-            Self::DeepSeek => "deepseek-flash",
-            _ => "",
-        }
-    }
-
-    pub fn help(self) -> &'static str {
-        match self {
-            Self::DeepSeek => "La clave se crea en platform.deepseek.com, en «API keys».",
-            Self::OpenRouter => {
-                "La clave se crea en openrouter.ai/keys. Los modelos acabados en «:free» no cuestan nada."
-            }
-            Self::Other => {
-                "Cualquiera compatible con OpenAI, en este equipo, en otro de tu red o en internet. Con Ollama suele ser http://IP:11434/v1. Deja la clave vacía si no la pide."
-            }
-        }
-    }
-}
-
 /// Un servicio compatible con OpenAI. Sin `Debug`, para que la clave no acabe
 /// en ningún mensaje.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -111,14 +71,13 @@ impl Api {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Providers {
-    pub active: Option<Kind>,
-    deepseek: Option<Api>,
-    openrouter: Option<Api>,
-    other: Option<Api>,
+pub struct Chosen {
+    /// Se está usando. Dejar de hacerlo no olvida lo escrito.
+    pub active: bool,
+    pub api: Option<Api>,
 }
 
-impl Providers {
+impl Chosen {
     pub fn load(path: &Path) -> Self {
         std::fs::read(path)
             .ok()
@@ -146,48 +105,29 @@ impl Providers {
         std::fs::rename(part, path)
     }
 
-    pub fn get(&self, kind: Kind) -> Option<&Api> {
-        match kind {
-            Kind::DeepSeek => self.deepseek.as_ref(),
-            Kind::OpenRouter => self.openrouter.as_ref(),
-            Kind::Other => self.other.as_ref(),
-        }
-    }
-
     /// El que está en uso.
     pub fn current(&self) -> Option<&Api> {
-        self.get(self.active?)
+        self.api.as_ref().filter(|_| self.active)
     }
 
-    pub fn set(&mut self, kind: Kind, api: Api) {
-        self.active = Some(kind);
-        *match kind {
-            Kind::Other => &mut self.other,
-            Kind::DeepSeek => &mut self.deepseek,
-            Kind::OpenRouter => &mut self.openrouter,
-        } = Some(api);
+    pub fn set(&mut self, api: Api) {
+        self.active = true;
+        self.api = Some(api);
     }
 
     /// Lo escrito en el formulario. Sin clave nueva vale la guardada, pero solo
     /// para el mismo servidor: nunca se manda a otro.
-    pub fn draft(&self, kind: Kind, url: &str, key: &str, model: &str) -> Result<Api, String> {
-        let url = if kind == Kind::Other {
-            normalize(url)?
-        } else {
-            kind.url().to_owned()
-        };
+    pub fn draft(&self, url: &str, key: &str, model: &str) -> Result<Api, String> {
+        let url = normalize(url)?;
         let mut key = key.trim().to_owned();
         if key.is_empty()
-            && let Some(saved) = self.get(kind)
+            && let Some(saved) = &self.api
             && host(&saved.url) == host(&url)
         {
             key.clone_from(&saved.key);
         }
         if key.chars().any(|c| !c.is_ascii_graphic()) {
             return Err("La clave no puede llevar espacios ni tildes.".into());
-        }
-        if key.is_empty() && kind != Kind::Other {
-            return Err("Falta la clave.".into());
         }
         Ok(Api {
             url,
@@ -296,29 +236,28 @@ mod tests {
 
     #[test]
     fn la_clave_no_cambia_de_servidor() {
-        let mut p = Providers::default();
-        let api = p.draft(Kind::Other, "https://a.com/v1", " k1 ", "m");
-        p.set(Kind::Other, api.unwrap_or_default());
-        let same = p.draft(Kind::Other, "https://a.com/v2", "", "m");
+        let mut p = Chosen::default();
+        let api = p.draft("https://a.com/v1", " k1 ", "m");
+        p.set(api.unwrap_or_default());
+        let same = p.draft("https://a.com/v2", "", "m");
         assert!(same.is_ok_and(|a| a.key == "k1"));
-        let moved = p.draft(Kind::Other, "https://b.com/v1", "", "m");
+        let moved = p.draft("https://b.com/v1", "", "m");
         assert!(moved.is_ok_and(|a| a.key.is_empty()));
-        assert!(p.draft(Kind::DeepSeek, "", "", "m").is_err());
     }
 
     #[test]
     fn ida_y_vuelta() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("modelo.json");
-        let mut p = Providers::default();
+        let mut p = Chosen::default();
         assert!(p.current().is_none(), "no hay ninguno de serie");
-        let api = p.draft(Kind::DeepSeek, "", "secreta", "deepseek-flash");
+        let api = p.draft("https://a.com/v1", "secreta", "deepseek-flash");
         let mut api = api.unwrap_or_default();
         api.effort = Effort::High;
-        p.set(Kind::DeepSeek, api);
+        p.set(api);
         assert!(p.current().is_some_and(|a| a.key == "secreta"));
         // Dejar de usarlo no olvida la clave.
-        p.active = None;
+        p.active = false;
         p.save(&path).unwrap();
         p.save(&path).unwrap();
         #[cfg(unix)]
@@ -327,14 +266,14 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-        let again = Providers::load(&path);
+        let again = Chosen::load(&path);
         assert!(again.current().is_none());
         assert!(
             again
-                .get(Kind::DeepSeek)
+                .api
                 .is_some_and(|a| a.key == "secreta" && a.effort == Effort::High)
         );
         std::fs::write(&path, "{roto").unwrap();
-        assert!(Providers::load(&path).current().is_none());
+        assert!(Chosen::load(&path).current().is_none());
     }
 }

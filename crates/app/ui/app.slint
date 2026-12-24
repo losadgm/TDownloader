@@ -232,12 +232,10 @@ export component App inherits Window {
 
     // Modelo de IA
     in-out property <bool> model-open;
-    in-out property <int> model-kind;
     in-out property <string> model-url;
     in-out property <string> model-key;
     in-out property <string> model-id;
     in property <bool> model-has-key;
-    in property <string> model-help;
     in property <[string]> model-list;
     in property <string> model-status;
     in property <bool> model-failed;
@@ -246,10 +244,9 @@ export component App inherits Window {
     callback model-drop();
     in property <string> model-name;
     callback open-model();
-    callback model-kind-changed(int);
-    callback model-fetch(int, string, string);
+    callback model-fetch(string, string);
     callback model-filter(string);
-    callback model-save(int, string, string, string, int);
+    callback model-save(string, string, string, int);
     callback model-picked(string);
     in property <[TabItem]> model-efforts;
     in-out property <int> model-effort;
@@ -737,12 +734,10 @@ export component App inherits Window {
     if root.model-open: ModelDialog {
         width: 100%;
         height: 100%;
-        kind <=> root.model-kind;
         url <=> root.model-url;
         key <=> root.model-key;
         model <=> root.model-id;
         has-key: root.model-has-key;
-        help: root.model-help;
         list: root.model-list;
         status: root.model-status;
         failed: root.model-failed;
@@ -752,10 +747,9 @@ export component App inherits Window {
         effort <=> root.model-effort;
         picked(m) => { root.model-picked(m); }
         drop => { root.model-drop(); }
-        kind-changed(k) => { root.model-kind-changed(k); }
-        fetch => { root.model-fetch(self.kind, self.url, self.key); }
+        fetch => { root.model-fetch(self.url, self.key); }
         filter(t) => { root.model-filter(t); }
-        save => { root.model-save(self.kind, self.url, self.key, self.model, self.effort); }
+        save => { root.model-save(self.url, self.key, self.model, self.effort); }
         closed => {
             root.model-key = "";
             root.model-open = false;

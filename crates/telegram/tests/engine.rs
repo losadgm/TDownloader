@@ -158,7 +158,9 @@ async fn se_pueden_elegir_chats_mientras_se_leen_otros() {
         r.engine.select_chat(id, true);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(r.synced(700).await, 358 + 382 + 39 + 218);
+    // Puede quedar al día un momento, antes de empezar con los últimos elegidos.
+    let total = 358 + 382 + 39 + 218;
+    assert_eq!(r.synced(total).await, total);
 }
 
 #[tokio::test(start_paused = true)]
@@ -179,6 +181,27 @@ async fn al_reabrir_pide_solo_lo_nuevo() {
     let sim = small(SimOptions::instant(), 1250);
     let mut r = start(sim, dir.path());
     assert_eq!(r.synced(1250).await, 1250);
+}
+
+#[tokio::test(start_paused = true)]
+async fn lo_que_falla_se_avisa_y_se_reintenta() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = start(small(SimOptions::instant(), 300), dir.path());
+    r.chats().await;
+    // Como si no quedara sitio en el disco.
+    let db = rusqlite::Connection::open(index_path(dir.path())).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER lleno BEFORE INSERT ON items BEGIN SELECT RAISE(ABORT, 'lleno'); END;",
+    )
+    .unwrap();
+    r.engine.select_chat(-5, true);
+    let failed = r.until("aviso", |e| match e {
+        Event::Sync(s) if !s.failed.is_empty() => Some(s.failed),
+        _ => None,
+    });
+    assert_eq!(failed.await, ["Cómics"]);
+    db.execute_batch("DROP TRIGGER lleno").unwrap();
+    assert_eq!(r.synced(300).await, 300);
 }
 
 #[tokio::test(start_paused = true)]
