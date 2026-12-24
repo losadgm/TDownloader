@@ -16,6 +16,7 @@ use grammers_client::{Client, SignInError, tl};
 use grammers_session::Session as _;
 use grammers_session::types::{PeerId, PeerInfo, PeerRef};
 use grammers_session::updates::UpdatesLike;
+use serde::{Deserialize, Serialize};
 use tdl_core::{FileInfo, Link, Message, Picture};
 use tl::enums::{InputPeer, MessageMedia};
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
@@ -34,11 +35,27 @@ const PATIENCE: Duration = Duration::from_secs(45);
 const WINDOW: usize = 3;
 const DIALOGS: i32 = 100;
 
-/// Las que identifican la aplicación en <https://my.telegram.org>.
-#[derive(Clone)]
+/// Las que da <https://my.telegram.org> a cada persona.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Credentials {
     pub id: i32,
     pub hash: String,
+}
+
+impl Credentials {
+    /// Lo escrito a mano o pegado, si tiene la forma que debe.
+    pub fn parse(id: &str, hash: &str) -> ApiResult<Self> {
+        let said = |s: &str| ApiError::Rejected(s.to_owned());
+        let id = id.trim().parse().ok().filter(|n| *n > 0);
+        let id = id.ok_or_else(|| said("El api_id es un número, sin letras ni espacios."))?;
+        let hash = hash.trim().to_lowercase();
+        if hash.len() != 32 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(said(
+                "El api_hash tiene 32 letras y números. Cópialo entero.",
+            ));
+        }
+        Ok(Self { id, hash })
+    }
 }
 
 /// Lo que devolvió Telegram al pedir el código.
@@ -77,7 +94,7 @@ impl Drop for Conn {
 }
 
 pub struct Real {
-    credentials: Credentials,
+    keys: AsyncMutex<Option<Credentials>>,
     vault: Arc<Vault>,
     conn: AsyncMutex<Option<Arc<Conn>>>,
 }
@@ -106,7 +123,7 @@ fn translate(e: InvocationError) -> ApiError {
             said("Demasiados intentos. Telegram no deja probar más por ahora.")
         }
         (_, "API_ID_INVALID" | "API_ID_PUBLISHED_FLOOD") => {
-            said("Telegram no acepta el api_id y el api_hash de la aplicación.")
+            said("Telegram no acepta el api_id y el api_hash. Cámbialos y vuelve a probar.")
         }
         (_, "PHONE_CODE_EXPIRED") => said("El código ha caducado. Pide otro."),
         (_, n)
@@ -136,7 +153,7 @@ fn translate(e: InvocationError) -> ApiError {
 }
 
 impl Conn {
-    fn open(credentials: &Credentials, session: Session) -> Self {
+    fn open(api_id: i32, session: Session) -> Self {
         let session = Arc::new(session);
         let params = ConnectionParams {
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -152,7 +169,7 @@ impl Conn {
             runner,
             handle,
             updates,
-        } = SenderPool::with_configuration(session.clone(), credentials.id, params);
+        } = SenderPool::with_configuration(session.clone(), api_id, params);
         let pool = handle.thin.clone();
         // Los permisos de los chats se guardan al listarlos; sin esto se
         // guardaría también a cada persona que escriba en un grupo.
@@ -667,35 +684,58 @@ fn news(u: tl::enums::Update) -> Option<Update> {
 
 impl Real {
     /// No toca la red ni el llavero hasta que haga falta.
-    pub fn new(credentials: Credentials, dir: &Path) -> Self {
-        Self::with_vault(credentials, Vault::new(dir, true))
+    pub fn new(dir: &Path) -> Self {
+        Self::with_vault(Vault::new(dir, true))
     }
 
-    fn with_vault(credentials: Credentials, vault: Vault) -> Self {
+    fn with_vault(vault: Vault) -> Self {
         Self {
-            credentials,
+            keys: AsyncMutex::default(),
             vault: Arc::new(vault),
             conn: AsyncMutex::default(),
         }
     }
 
+    /// Trabajo con el disco y el llavero, que puede hacer esperar.
+    async fn stored<R: Send + 'static>(
+        &self,
+        work: impl FnOnce(Arc<Vault>) -> Result<R, String> + Send + 'static,
+    ) -> ApiResult<R> {
+        let vault = self.vault.clone();
+        tokio::task::spawn_blocking(move || work(vault))
+            .await
+            .map_err(|e| ApiError::Rejected(e.to_string()))?
+            .map_err(ApiError::Rejected)
+    }
+
+    async fn keys(&self) -> ApiResult<Credentials> {
+        let mut slot = self.keys.lock().await;
+        if slot.is_none() {
+            let read = |v: Arc<Vault>| {
+                v.keys()
+                    .map_err(|e| format!("No se pudieron leer el api_id y el api_hash: {e}."))
+            };
+            *slot = self.stored(read).await?;
+        }
+        slot.clone().ok_or(ApiError::NoKeys)
+    }
+
     async fn conn(&self) -> ApiResult<Arc<Conn>> {
+        let keys = self.keys().await?;
         let mut slot = self.conn.lock().await;
         if let Some(c) = &*slot {
             return Ok(c.clone());
         }
-        let vault = self.vault.clone();
-        let session = tokio::task::spawn_blocking(move || Session::open(vault))
-            .await
-            .map_err(|e| ApiError::Rejected(e.to_string()))?
-            .map_err(|e| ApiError::Rejected(format!("No se pudo recuperar la sesión: {e}.")))?;
-        Ok(slot
-            .insert(Arc::new(Conn::open(&self.credentials, session)))
-            .clone())
+        let open =
+            |v| Session::open(v).map_err(|e| format!("No se pudo recuperar la sesión: {e}."));
+        let session = self.stored(open).await?;
+        Ok(slot.insert(Arc::new(Conn::open(keys.id, session))).clone())
     }
 
     /// Para entrar vale una sesión nueva aunque la guardada no se pueda abrir.
     async fn conn_to_enter(&self) -> ApiResult<Arc<Conn>> {
+        // Si lo que falla son las claves, la sesión no tiene la culpa.
+        self.keys().await?;
         match self.conn().await {
             Err(ApiError::Rejected(_)) => {
                 self.forget().await?;
@@ -719,6 +759,26 @@ impl Real {
 impl Telegram for Real {
     type Download = RealDownload;
 
+    async fn set_keys(&self, id: &str, hash: &str) -> ApiResult<()> {
+        let new = Credentials::parse(id, hash)?;
+        let old = self.keys().await.ok();
+        if old.as_ref() == Some(&new) {
+            return Ok(());
+        }
+        let keep = new.clone();
+        let save = move |v: Arc<Vault>| {
+            v.set_keys(&keep)
+                .map_err(|e| format!("No se pudieron guardar: {e}."))
+        };
+        self.stored(save).await?;
+        *self.keys.lock().await = Some(new);
+        // La sesión se abrió con las de antes.
+        if old.is_some() {
+            self.forget().await?;
+        }
+        Ok(())
+    }
+
     /// Sin preguntar a Telegram: así se puede buscar sin conexión. Si la sesión
     /// ya no valiera, lo dirá la primera petición.
     async fn account(&self) -> ApiResult<Option<String>> {
@@ -728,14 +788,15 @@ impl Telegram for Real {
     async fn request_code(&self, phone: &str) -> ApiResult<()> {
         use tl::enums::auth::{SentCode, SentCodeType};
         let conn = self.conn_to_enter().await?;
+        let keys = self.keys().await?;
         let phone: String = phone
             .chars()
             .filter(|c| c.is_ascii_digit() || *c == '+')
             .collect();
         let request = tl::functions::auth::SendCode {
             phone_number: phone.clone(),
-            api_id: self.credentials.id,
-            api_hash: self.credentials.hash.clone(),
+            api_id: keys.id,
+            api_hash: keys.hash,
             settings: tl::types::CodeSettings {
                 allow_flashcall: false,
                 current_number: false,
@@ -1278,17 +1339,53 @@ mod tests {
         ));
     }
 
+    /// Las de cada persona se recuerdan; cambiarlas cierra la sesión, y ponerlas por
+    /// primera vez no.
+    #[tokio::test]
+    async fn claves_de_cada_persona() {
+        let hash = "0123456789abcdef0123456789abcdef";
+        let dir = tempfile::tempdir().unwrap();
+        let vault = || Vault::new(dir.path(), false);
+        let real = Real::with_vault(vault());
+        for (id, hash) in [
+            ("", hash),
+            ("x1", hash),
+            ("-4", hash),
+            ("12", "abc"),
+            ("12", ""),
+        ] {
+            let refused = real.set_keys(id, hash).await;
+            assert!(matches!(refused, Err(ApiError::Rejected(_))), "{id} {hash}");
+        }
+        assert_eq!(real.account().await, Err(ApiError::NoKeys));
+        assert_eq!(real.request_code("+34").await, Err(ApiError::NoKeys));
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+
+        let session = Session::open(Arc::new(vault())).unwrap();
+        session.signed_in("Persona").unwrap();
+        let pasted = format!(" {}\n", hash.to_uppercase());
+        real.set_keys(" 1234567 ", &pasted).await.unwrap();
+        assert_eq!(real.account().await, Ok(Some("Persona".into())));
+        let sealed = std::fs::read(dir.path().join("telegram.app")).unwrap();
+        assert!(!sealed.windows(8).any(|w| w == b"01234567"));
+
+        let again = Real::with_vault(vault());
+        assert_eq!(again.account().await, Ok(Some("Persona".into())));
+        again.set_keys("1234567", hash).await.unwrap();
+        assert_eq!(again.account().await, Ok(Some("Persona".into())));
+        again.set_keys("7654321", hash).await.unwrap();
+        assert_eq!(again.account().await, Ok(None));
+    }
+
     /// Habla con Telegram sin entrar en ninguna cuenta: comprueba la conexión, el
     /// cifrado y que una respuesta de verdad se entiende.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "usa la red"]
     async fn conecta() {
         let dir = tempfile::tempdir().unwrap();
-        let anyone = Credentials {
-            id: 1,
-            hash: String::new(),
-        };
-        let real = Real::with_vault(anyone, Vault::new(dir.path(), false));
+        let real = Real::with_vault(Vault::new(dir.path(), false));
+        assert_eq!(real.account().await, Err(ApiError::NoKeys));
+        real.set_keys("1", &"0".repeat(32)).await.unwrap();
         assert_eq!(real.account().await, Ok(None));
         let conn = real.conn().await.unwrap();
         let dc = conn
@@ -1306,7 +1403,7 @@ mod tests {
         let refused = real.request_code("+34").await;
         assert!(matches!(refused, Err(ApiError::Rejected(_))), "{refused:?}");
         eprintln!("{refused:?}");
-        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+        assert!(!dir.path().join("telegram.sesion").exists());
     }
 
     /// La clave en el llavero de este equipo.

@@ -13,6 +13,7 @@ use crate::api::{
     Update, is_channel,
 };
 use crate::lock;
+use crate::real::Credentials;
 
 pub const CODE: &str = "12345";
 pub const PASSWORD: &str = "demo";
@@ -30,6 +31,8 @@ pub struct SimOptions {
     pub news_every: Duration,
     /// Archivo que recuerda la sesión; sin él, se entra directamente.
     pub session: Option<PathBuf>,
+    /// Empieza sin `api_id` ni `api_hash`.
+    pub keyless: bool,
 }
 
 impl SimOptions {
@@ -41,6 +44,7 @@ impl SimOptions {
             fail_every: 0,
             news_every: Duration::ZERO,
             session: None,
+            keyless: false,
         }
     }
     /// Parecido a una conexión normal.
@@ -51,6 +55,7 @@ impl SimOptions {
             fail_every: 40,
             news_every: Duration::from_secs(20),
             session: Some(session),
+            keyless: false,
         }
     }
 }
@@ -69,6 +74,7 @@ pub struct Sim {
     pending: Mutex<Vec<Update>>,
     news: AtomicU64,
     expired: AtomicBool,
+    keyless: AtomicBool,
 }
 
 /// Contenido previsible: cada byte depende del mensaje y de su posición.
@@ -85,6 +91,7 @@ impl Sim {
             .map(|(info, messages)| Chat { info, messages })
             .collect();
         Self {
+            keyless: AtomicBool::new(options.keyless),
             options,
             chats: Mutex::new(chats),
             calls: AtomicU64::new(0),
@@ -182,7 +189,16 @@ impl Chunks for SimDownload {
 impl Telegram for Sim {
     type Download = SimDownload;
 
+    async fn set_keys(&self, id: &str, hash: &str) -> ApiResult<()> {
+        Credentials::parse(id, hash)?;
+        self.keyless.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
     async fn account(&self) -> ApiResult<Option<String>> {
+        if self.keyless.load(Ordering::Relaxed) {
+            return Err(ApiError::NoKeys);
+        }
         let inside = self.options.session.as_ref().is_none_or(|p| p.exists());
         Ok(inside.then(|| NAME.to_owned()))
     }

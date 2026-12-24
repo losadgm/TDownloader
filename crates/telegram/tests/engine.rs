@@ -230,6 +230,7 @@ async fn acceso_completo_y_con_errores() {
     let session = dir.path().join("sesion");
     let options = SimOptions {
         session: Some(session.clone()),
+        keyless: true,
         ..SimOptions::instant()
     };
     let mut r = start(Sim::demo(options), dir.path());
@@ -238,6 +239,10 @@ async fn acceso_completo_y_con_errores() {
         Event::LoginError(e) => Some(Err(e)),
         _ => None,
     };
+    assert_eq!(r.until("claves", login).await, Ok(Login::Keys));
+    r.engine.set_keys("12".into(), "corta".into());
+    assert!(r.until("rechazo", login).await.is_err());
+    r.engine.set_keys("12".into(), "0f".repeat(16));
     assert_eq!(r.until("teléfono", login).await, Ok(Login::Phone));
     r.engine.request_code("12".into());
     assert!(r.until("rechazo", login).await.is_err());

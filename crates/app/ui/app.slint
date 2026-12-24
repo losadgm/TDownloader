@@ -152,6 +152,11 @@ export component App inherits Window {
     in property <string> login-help;
     in-out property <bool> login-busy;
     callback login-submit(Stage, string);
+    // Ya hay un api_id y un api_hash puestos.
+    in property <bool> login-keyed;
+    callback login-keys(string, string);
+    callback login-change-keys();
+    callback login-get-keys();
     callback login-again();
 
     // Búsqueda
@@ -750,6 +755,10 @@ export component App inherits Window {
         demo-help: root.login-help;
         busy <=> root.login-busy;
         submit(s, t) => { root.login-submit(s, t); }
+        keyed: root.login-keyed;
+        keys(id, hash) => { root.login-keys(id, hash); }
+        change-keys => { root.login-change-keys(); }
+        get-keys => { root.login-get-keys(); }
         again => { root.login-again(); }
     }
 

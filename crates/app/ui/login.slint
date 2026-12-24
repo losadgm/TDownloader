@@ -1,7 +1,7 @@
 import { Theme, Icons } from "theme.slint";
 import { Button, ButtonKind, Entry, Spinner } from "widgets.slint";
 
-export enum Stage { loading, phone, code, password, inside }
+export enum Stage { loading, keys, phone, code, password, inside }
 
 export component Login inherits Rectangle {
     in property <Stage> stage;
@@ -10,20 +10,36 @@ export component Login inherits Rectangle {
     in property <string> demo-help;
     in-out property <bool> busy;
     callback submit(Stage, string);
+    // Ya hay un api_id y un api_hash puestos: se puede volver sin cambiarlos.
+    in property <bool> keyed;
+    callback keys(string, string);
+    callback change-keys();
+    // Abrir la página que los da.
+    callback get-keys();
     // Volver a pedir el teléfono.
     callback again();
 
     background: Theme.window-bg;
 
+    // En una ventana baja, lo que hay que rellenar va antes que el título.
+    property <bool> low: root.height < 520px;
+    property <bool> with-keys: root.stage == Stage.keys;
+    property <bool> filled: field.text != "" && (!root.with-keys || hash.text != "");
+
     function send() {
-        if (!root.busy && field.text != "") {
+        if (!root.busy && root.filled) {
             root.busy = true;
-            root.submit(root.stage, field.text);
+            if (root.with-keys) {
+                root.keys(field.text, hash.text);
+            } else {
+                root.submit(root.stage, field.text);
+            }
         }
     }
 
     changed stage => {
         field.text = "";
+        hash.text = "";
         root.busy = false;
         if (root.stage != Stage.loading && root.stage != Stage.inside) { field.focus(); }
     }
@@ -42,9 +58,9 @@ export component Login inherits Rectangle {
         drop-shadow-color: #00000080;
 
         form := VerticalLayout {
-            padding: 24px;
-            spacing: 12px;
-            HorizontalLayout {
+            padding: root.low ? 14px : 24px;
+            spacing: root.low ? 8px : 12px;
+            if !root.low || !root.with-keys: HorizontalLayout {
                 spacing: 14px;
                 Image {
                     source: @image-url("tdownloader.svg");
@@ -52,20 +68,31 @@ export component Login inherits Rectangle {
                     height: 48px;
                 }
                 Text {
-                    text: "Entrar en Telegram";
+                    text: root.with-keys ? "Conectar con Telegram" : "Entrar en Telegram";
                     color: Theme.window-fg;
                     font-size: Theme.title-size;
                     font-weight: 700;
                     vertical-alignment: center;
                 }
             }
-            Text {
+            if !root.with-keys: Text {
                 text: "Busca y descarga cómics de tus propios chats. Es un cliente no oficial que usa la API de Telegram: el índice se guarda solo en este equipo.";
                 color: Theme.dim-fg;
                 font-size: Theme.small-size;
                 wrap: word-wrap;
             }
-            Text {
+            if root.with-keys: Text {
+                text: "Telegram pide a cada persona dos claves propias. Son gratuitas y solo se ponen una vez:\n\n1. Abre my.telegram.org y entra con tu número. El código llega a tu Telegram.\n2. Entra en «API development tools». En «App title» y «Short name» pon lo que quieras y crea la aplicación.\n3. Copia aquí «App api_id» y «App api_hash».";
+                color: Theme.window-fg;
+                font-size: Theme.small-size;
+                wrap: word-wrap;
+            }
+            if root.with-keys: Button {
+                text: "Abrir my.telegram.org";
+                pill: true;
+                clicked => { root.get-keys(); }
+            }
+            if !root.with-keys: Text {
                 text: root.stage == Stage.code ? "Código que te ha enviado Telegram. Suele llegar como mensaje dentro de la propia aplicación, no por SMS"
                     : root.stage == Stage.password ? "Contraseña de la verificación en dos pasos"
                     : "Tu número de teléfono, con prefijo";
@@ -73,10 +100,29 @@ export component Login inherits Rectangle {
                 font-size: Theme.font-size;
                 wrap: word-wrap;
             }
-            field := Entry {
-                placeholder: root.stage == Stage.phone ? "+34 600 000 000" : "";
-                secret: root.stage == Stage.password;
-                accepted => { root.send(); }
+            VerticalLayout {
+                spacing: root.with-keys ? 8px : 0px;
+                field := Entry {
+                    placeholder: root.with-keys ? "App api_id" : root.stage == Stage.phone ? "+34 600 000 000" : "";
+                    secret: root.stage == Stage.password;
+                    accepted => {
+                        if (root.with-keys && hash.text == "") { hash.focus(); } else { root.send(); }
+                    }
+                }
+                hash := Entry {
+                    visible: root.with-keys;
+                    enabled: root.with-keys;
+                    min-height: root.with-keys ? 34px : 0px;
+                    max-height: root.with-keys ? 34px : 0px;
+                    placeholder: "App api_hash";
+                    accepted => { root.send(); }
+                }
+            }
+            if root.with-keys && root.error == "": Text {
+                text: "Son personales: no las compartas. Se guardan cifradas en este equipo.";
+                color: Theme.dim-fg;
+                font-size: Theme.caption-size;
+                wrap: word-wrap;
             }
             if root.stage == Stage.password && root.hint != "": Text {
                 text: "Pista: " + root.hint;
@@ -94,7 +140,7 @@ export component Login inherits Rectangle {
                 text: root.busy ? "Un momento…" : root.stage == Stage.phone ? "Enviar código" : "Continuar";
                 kind: ButtonKind.suggested;
                 pill: true;
-                enabled: !root.busy && field.text != "";
+                enabled: !root.busy && root.filled;
                 clicked => { root.send(); }
             }
             if root.stage == Stage.code || root.stage == Stage.password: Button {
@@ -104,7 +150,21 @@ export component Login inherits Rectangle {
                 enabled: !root.busy;
                 clicked => { root.again(); }
             }
-            if root.demo-help != "": Text {
+            if root.stage == Stage.phone && root.demo-help == "": Button {
+                text: "Cambiar api_id y api_hash";
+                kind: ButtonKind.flat;
+                pill: true;
+                enabled: !root.busy;
+                clicked => { root.change-keys(); }
+            }
+            if root.with-keys && root.keyed: Button {
+                text: "Volver sin cambiarlos";
+                kind: ButtonKind.flat;
+                pill: true;
+                enabled: !root.busy;
+                clicked => { root.again(); }
+            }
+            if root.demo-help != "" && !root.with-keys: Text {
                 text: root.demo-help;
                 color: Theme.dim-fg;
                 font-size: Theme.caption-size;

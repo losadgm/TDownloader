@@ -486,7 +486,7 @@ async fn fetch<T: Telegram>(
             }
             Err(Trouble::Api(ApiError::Rejected(e))) => return Outcome::Failed(e),
             // Se podrá seguir al volver a entrar.
-            Err(Trouble::Api(ApiError::Expired)) => return Outcome::Stopped,
+            Err(Trouble::Api(ApiError::Expired | ApiError::NoKeys)) => return Outcome::Stopped,
         };
         tokio::select! {
             biased;

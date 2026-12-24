@@ -20,7 +20,7 @@ use slint::ComponentHandle;
 use tdl_metadata::{Net, Web};
 use tdl_telegram::engine::index_path;
 use tdl_telegram::sim::SimOptions;
-use tdl_telegram::{Client, Credentials, Engine, Real, Sim};
+use tdl_telegram::{Client, Engine, Real, Sim};
 
 use prefs::Prefs;
 use provider::Chosen;
@@ -31,8 +31,8 @@ pub type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Options {
-    /// Sin ellas, los chats son inventados.
-    pub telegram: Option<Credentials>,
+    /// Chats inventados en lugar de los de Telegram.
+    pub demo: Option<SimOptions>,
     /// Índice, estado y sesión.
     pub data: PathBuf,
     /// Carpeta de descargas mientras no se elija otra.
@@ -41,14 +41,6 @@ pub struct Options {
     pub net: Arc<dyn Net>,
     /// De dónde salen las versiones nuevas.
     pub hub: Arc<dyn Hub>,
-}
-
-/// Las que se pusieron al compilar.
-fn built_in() -> Option<Credentials> {
-    Some(Credentials {
-        id: option_env!("TDL_ID")?.parse().ok()?,
-        hash: option_env!("TDL_HASH")?.to_owned(),
-    })
 }
 
 /// Lo elegido en la demostración sigue valiendo con la cuenta de verdad.
@@ -70,7 +62,7 @@ fn inherit(from: &Path, to: &Path) {
 impl Options {
     pub fn from_args(mut args: impl Iterator<Item = OsString>) -> Result<Self, Failure> {
         let mut data = None;
-        let mut telegram = built_in();
+        let mut demo = false;
         while let Some(a) = args.next() {
             match a.to_str() {
                 Some("--datos") => {
@@ -78,7 +70,7 @@ impl Options {
                         args.next().ok_or("falta la carpeta tras --datos")?,
                     ))
                 }
-                Some("--demostracion") => telegram = None,
+                Some("--demostracion") => demo = true,
                 _ => {
                     return Err(format!(
                         "opción desconocida: {}\nUso: tdownloader [--demostracion] [--datos CARPETA] [--version]",
@@ -94,22 +86,22 @@ impl Options {
             None => {
                 let dirs = directories::ProjectDirs::from("", "", "TDownloader")
                     .ok_or("no se encuentra la carpeta personal")?;
-                let demo = dirs.data_local_dir().join("demostracion");
-                if telegram.is_none() {
-                    demo
+                let invented = dirs.data_local_dir().join("demostracion");
+                if demo {
+                    invented
                 } else {
                     let real = dirs.data_local_dir().join("cuenta");
-                    inherit(&demo, &real);
+                    inherit(&invented, &real);
                     real
                 }
             }
         };
         let mine = directories::UserDirs::new()
             .and_then(|u| Some(u.download_dir()?.join("TDownloader")))
-            .filter(|_| telegram.is_some());
+            .filter(|_| !demo);
         Ok(Self {
             downloads: mine.unwrap_or_else(|| data.join("descargas")),
-            telegram,
+            demo: demo.then(|| SimOptions::demo(data.join("sesion"))),
             net: Arc::new(Web::default()),
             hub: Arc::new(GitHub::new(std::env::current_exe()?)),
             data,
@@ -169,7 +161,7 @@ pub fn open(options: Options) -> Result<Running, Failure> {
     app.window()
         .set_size(slint::LogicalSize::new(prefs.width, prefs.height));
     app.set_version(env!("CARGO_PKG_VERSION").into());
-    if options.telegram.is_none() {
+    if options.demo.is_some() {
         app.set_banner("Modo demostración: los chats y los archivos son inventados.".into());
         app.set_login_help(
             "Modo demostración: vale cualquier teléfono, el código es 12345 y la contraseña es «demo»."
@@ -211,9 +203,9 @@ pub fn open(options: Options) -> Result<Running, Failure> {
     let handle = runtime.handle().clone();
     runtime.spawn_blocking(move || {
         let _inside = handle.enter();
-        let client = match options.telegram {
-            Some(c) => Client::Real(Real::new(c, &options.data)),
-            None => Client::Demo(Sim::demo(SimOptions::demo(options.data.join("sesion")))),
+        let client = match options.demo {
+            Some(o) => Client::Demo(Sim::demo(o)),
+            None => Client::Real(Real::new(&options.data)),
         };
         let events = |e| on_ui(move |ui| ui.event(e));
         match Engine::start(client, &options.data, &options.downloads, events) {

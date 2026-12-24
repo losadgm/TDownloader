@@ -10,10 +10,12 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use grammers_session::types::{DcOption, PeerId, PeerInfo, PeerKind, UpdateState, UpdatesState};
 use grammers_session::{BoxFuture, SessionData};
 use keyring_core::{CredentialStore, Entry};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tdl_core::write_private;
 
 use crate::lock;
+use crate::real::Credentials;
 
 type Fallible<T> = Result<T, String>;
 
@@ -113,8 +115,8 @@ impl Vault {
         Ok((Place::File, key))
     }
 
-    fn load(&self) -> Fallible<Option<Saved>> {
-        let bytes = match std::fs::read(&self.path) {
+    fn open(&self, path: &Path) -> Fallible<Option<Vec<u8>>> {
+        let bytes = match std::fs::read(path) {
             Ok(b) => b,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.to_string()),
@@ -122,7 +124,7 @@ impl Vault {
         let place = match bytes.first() {
             Some(b'L') => Place::Keyring,
             Some(b'A') => Place::File,
-            _ => return Err("el archivo de la sesión está dañado".into()),
+            _ => return Err("el archivo está dañado".into()),
         };
         let key = self.read_key(place)?;
         let plain = bytes
@@ -133,26 +135,49 @@ impl Vault {
                     .decrypt(&nonce, &bytes[1 + NONCE..])
                     .ok()
             })
-            .ok_or("la sesión guardada no se puede descifrar")?;
+            .ok_or("lo guardado no se puede descifrar")?;
         *lock(&self.key) = Some((place, key));
-        serde_json::from_slice(&plain)
-            .map(Some)
-            .map_err(|_| "la sesión guardada no se entiende".into())
+        Ok(Some(plain))
     }
 
-    fn save(&self, saved: &Saved) -> Fallible<()> {
+    fn seal(&self, path: &Path, plain: &[u8]) -> Fallible<()> {
         let mut slot = lock(&self.key);
         let (place, key) = match *slot {
             Some(k) => k,
             None => *slot.insert(self.make_key()?),
         };
         let nonce = XNonce::generate();
-        let plain = serde_json::to_vec(saved).map_err(|e| e.to_string())?;
         let secret = XChaCha20Poly1305::new(&key.into())
-            .encrypt(&nonce, plain.as_slice())
-            .map_err(|_| "no se pudo cifrar la sesión")?;
+            .encrypt(&nonce, plain)
+            .map_err(|_| "no se pudo cifrar")?;
         let bytes = [&[place as u8], nonce.as_slice(), &secret].concat();
-        write_private(&self.path, &bytes).map_err(|e| e.to_string())
+        write_private(path, &bytes).map_err(|e| e.to_string())
+    }
+
+    fn load<D: DeserializeOwned>(&self, path: &Path) -> Fallible<Option<D>> {
+        let plain = self.open(path)?;
+        plain
+            .map(|p| serde_json::from_slice(&p))
+            .transpose()
+            .map_err(|_| "lo guardado no se entiende".into())
+    }
+
+    fn save(&self, path: &Path, what: &impl Serialize) -> Fallible<()> {
+        let plain = serde_json::to_vec(what).map_err(|e| e.to_string())?;
+        self.seal(path, &plain)
+    }
+
+    /// El `api_id` y el `api_hash`. Van aparte: cerrar la sesión no los borra.
+    fn keys_path(&self) -> PathBuf {
+        self.path.with_extension("app")
+    }
+
+    pub fn keys(&self) -> Fallible<Option<Credentials>> {
+        self.load(&self.keys_path())
+    }
+
+    pub fn set_keys(&self, keys: &Credentials) -> Fallible<()> {
+        self.save(&self.keys_path(), keys)
     }
 
     /// Olvida la sesión. La clave se queda: sin el archivo no abre nada.
@@ -191,7 +216,7 @@ impl Session {
     pub fn open(vault: Arc<Vault>) -> Fallible<Self> {
         let mut data = SessionData::default();
         let mut name = String::new();
-        if let Some(s) = vault.load()? {
+        if let Some(s) = vault.load::<Saved>(&vault.path)? {
             name = s.name;
             data.home_dc = s.home;
             data.dc_options.extend(s.dcs.into_iter().map(|d| (d.id, d)));
@@ -231,7 +256,7 @@ impl Session {
             dcs: inner.data.dc_options.values().cloned().collect(),
             peers: inner.data.peer_infos.values().cloned().collect(),
         };
-        self.vault.save(&saved).map_err(SaveError)
+        self.vault.save(&self.vault.path, &saved).map_err(SaveError)
     }
 }
 

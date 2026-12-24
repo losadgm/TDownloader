@@ -2,6 +2,7 @@
 
 ## 0.3.0
 
+- Cada persona pone su `api_id` y su `api_hash` al abrir la aplicación por primera vez.
 - Conexión con tu cuenta de Telegram: teléfono, código y verificación en dos pasos.
   La sesión se guarda cifrada, con la clave en el llavero del sistema.
 - Lee tus chats, recomienda los que tienen cómics y descarga de ellos. Se puede buscar

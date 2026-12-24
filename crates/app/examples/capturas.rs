@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Model, Timer};
 use tdl_metadata::{Failure, Net};
+use tdl_telegram::sim::SimOptions;
 use tdownloader::update::{Hub, Release};
 use tdownloader::{App, Fetch, Options, Phase, Stage, View};
 
@@ -609,6 +610,24 @@ fn save(app: &App, folder: &Path, name: &str) {
 }
 
 async fn tour(app: App, out: PathBuf) {
+    until(&app, "pide las claves", || app.get_stage() == Stage::Keys).await;
+    sleep(200).await;
+    write(&app, "1234567\nmal\n");
+    until(&app, "rechaza un api_hash falso", || {
+        !app.get_login_error().is_empty()
+    })
+    .await;
+    save(&app, &out, "0-claves");
+    let size = app.window().size();
+    app.window().set_size(slint::PhysicalSize::new(640, 400));
+    sleep(300).await;
+    save(&app, &out, "0-claves-pequena");
+    app.window().set_size(size);
+    sleep(300).await;
+    // El panel ha cedido sitio en la ventana estrecha.
+    app.set_panel_width(390.0);
+    clear(&app);
+    write(&app, "0123456789abcdef0123456789abcdef\n");
     until(&app, "pide el teléfono", || {
         app.get_stage() == Stage::Phone
     })
@@ -778,7 +797,10 @@ fn main() {
     std::fs::write(&layout, "barra_ancho = 236\npanel_ancho = 401\n").unwrap();
     let hub = std::sync::Arc::new(Shelf::default());
     let options = Options {
-        telegram: None,
+        demo: Some(SimOptions {
+            keyless: true,
+            ..SimOptions::demo(data.path().join("sesion"))
+        }),
         data: data.path().into(),
         downloads: data.path().join("descargas"),
         net: std::sync::Arc::new(Encyclopedia),

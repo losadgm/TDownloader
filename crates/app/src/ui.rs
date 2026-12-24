@@ -274,6 +274,16 @@ impl Ui {
         });
 
         app.on_login_submit(|stage, text| with(|ui| ui.submit(stage, text.into())));
+        app.on_login_keys(|id, hash| {
+            with(|ui| {
+                ui.app(|a| a.set_login_error("".into()));
+                if let Some(e) = ui.engine.get() {
+                    e.set_keys(id.into(), hash.into());
+                }
+            })
+        });
+        app.on_login_change_keys(|| with(|ui| ui.login(Login::Keys)));
+        app.on_login_get_keys(|| with(|ui| ui.browse("https://my.telegram.org/apps")));
         app.on_login_again(|| with(|ui| ui.login(Login::Phone)));
         app.on_search(|t| {
             with(|ui| {
@@ -545,7 +555,7 @@ impl Ui {
             Stage::Phone => e.request_code(text),
             Stage::Code => e.sign_in(text),
             Stage::Password => e.check_password(text),
-            Stage::Loading | Stage::Inside => {}
+            Stage::Loading | Stage::Keys | Stage::Inside => {}
         }
     }
 
@@ -559,7 +569,11 @@ impl Ui {
             a.set_login_busy(false);
             a.set_login_error("".into());
             a.set_stage(match l {
-                Login::Phone => Stage::Phone,
+                Login::Keys => Stage::Keys,
+                Login::Phone => {
+                    a.set_login_keyed(true);
+                    Stage::Phone
+                }
                 Login::Code => Stage::Code,
                 Login::Password { hint } => {
                     a.set_login_hint(hint.into());

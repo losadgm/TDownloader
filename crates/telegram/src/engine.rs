@@ -27,6 +27,8 @@ const BREATH: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Login {
+    /// Hay que pedir el `api_id` y el `api_hash`.
+    Keys,
     /// Hay que pedir el teléfono.
     Phone,
     Code,
@@ -157,6 +159,7 @@ impl<T: Telegram> Engine<T> {
             match patiently(|| e.inner.client.account(), waiting).await {
                 Ok(Some(name)) => e.enter(name),
                 Ok(None) => e.emit(Event::Login(Login::Phone)),
+                Err(ApiError::NoKeys) => e.emit(Event::Login(Login::Keys)),
                 Err(err) => {
                     e.emit(Event::Login(Login::Phone));
                     e.emit(Event::LoginError(err.to_string()));
@@ -181,6 +184,17 @@ impl<T: Telegram> Engine<T> {
                 Ok(l) => e.emit(Event::Login(l)),
                 Err(err) => e.emit(Event::LoginError(err.to_string())),
             }
+        });
+    }
+
+    /// Con ellos puede que ya valga la sesión que hubiera.
+    pub fn set_keys(&self, id: String, hash: String) {
+        self.login_step(async move |c: Arc<T>| {
+            c.set_keys(&id, &hash).await?;
+            Ok(match c.account().await? {
+                Some(name) => Login::Ready(name),
+                None => Login::Phone,
+            })
         });
     }
 

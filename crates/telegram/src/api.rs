@@ -17,6 +17,8 @@ pub enum ApiError {
     Rejected(String),
     /// La sesión ya no vale: se cerró desde otro dispositivo o caducó.
     Expired,
+    /// Aún no se han puesto el `api_id` y el `api_hash`.
+    NoKeys,
 }
 
 impl std::fmt::Display for ApiError {
@@ -27,6 +29,7 @@ impl std::fmt::Display for ApiError {
             ApiError::Gone => write!(f, "ya no está disponible en Telegram"),
             ApiError::Rejected(e) => write!(f, "{e}"),
             ApiError::Expired => write!(f, "Telegram ha cerrado esta sesión; vuelve a entrar"),
+            ApiError::NoKeys => write!(f, "faltan el api_id y el api_hash"),
         }
     }
 }
@@ -99,6 +102,8 @@ pub const CHUNK: u64 = 512 * 1024;
 pub trait Telegram: Send + Sync + 'static {
     type Download: Chunks;
 
+    /// Pone el `api_id` y el `api_hash`, tal como se han escrito, y los recuerda.
+    fn set_keys(&self, id: &str, hash: &str) -> impl Future<Output = ApiResult<()>> + Send;
     /// Nombre de la cuenta si la sesión guardada sigue valiendo.
     fn account(&self) -> impl Future<Output = ApiResult<Option<String>>> + Send;
     fn request_code(&self, phone: &str) -> impl Future<Output = ApiResult<()>> + Send;

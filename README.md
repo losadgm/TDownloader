@@ -14,18 +14,10 @@ En la demostración vale cualquier teléfono, el código es `12345` y la contras
 
 ## Conectar con Telegram
 
-Hacen falta un `api_id` y un `api_hash`, que se sacan una sola vez en
-<https://my.telegram.org>, en «API development tools». Se ponen al compilar, en
-`credenciales.toml`, junto a este archivo. Git lo ignora.
-
-```toml
-api_id = 1234567
-api_hash = "0123456789abcdef0123456789abcdef"
-```
-
-Sin ese archivo, el programa solo ofrece la demostración. Para que también lo lleven las
-versiones que compila GitHub: `packaging/claves-a-github.sh`, que las guarda como
-secretos del repositorio sin enseñarlas.
+Cada persona usa su propio `api_id` y su propio `api_hash`. Se sacan una sola vez en
+<https://my.telegram.org>, en «API development tools», y la aplicación los pide al abrirse
+por primera vez. Se cambian en la pantalla del teléfono, y quedan cifrados en
+`cuenta/telegram.app`. El programa no lleva ninguno dentro.
 
 La sesión queda en la carpeta de datos, en `cuenta/telegram.sesion`, cifrada; la clave
 está en el llavero del sistema o, si no hay, en un archivo que solo puede leer tu

@@ -35,6 +35,9 @@ macro_rules! either {
 impl Telegram for Client {
     type Download = Download;
 
+    async fn set_keys(&self, id: &str, hash: &str) -> ApiResult<()> {
+        either!(self, c => c.set_keys(id, hash))
+    }
     async fn account(&self) -> ApiResult<Option<String>> {
         either!(self, c => c.account())
     }
