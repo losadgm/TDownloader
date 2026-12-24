@@ -1,0 +1,7 @@
+/target
+# Credenciales y sesión de Telegram: nunca al repositorio
+/credenciales.toml
+*.session
+*.db
+*.db-wal
+*.db-shm

@@ -1,0 +1,364 @@
+//! Consultas de referencia sobre un corpus pequeño con las trampas habituales.
+
+use tdl_core::{FileInfo, Filter, Link, Message, Outcome, Searcher, Store, Tier};
+use tempfile::TempDir;
+
+struct Corpus {
+    _dir: TempDir,
+    store: Store,
+    searcher: Searcher,
+}
+
+fn file(id: i64, name: &str) -> Message {
+    Message {
+        id,
+        date: 1_700_000_000 + id,
+        file: Some(FileInfo {
+            name: name.into(),
+            size: 1000,
+        }),
+        ..Default::default()
+    }
+}
+
+fn text(id: i64, text: &str) -> Message {
+    Message {
+        id,
+        date: 1_700_000_000 + id,
+        text: text.into(),
+        ..Default::default()
+    }
+}
+
+const DC: i64 = -1001;
+const EUROPA: i64 = -1002;
+const MANGA: i64 = 7;
+
+fn corpus() -> Corpus {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let mut store = Store::open(&path).unwrap();
+    for (id, title) in [(DC, "Cómics DC"), (EUROPA, "BD europea"), (MANGA, "Manga")] {
+        store.add_chat(id, title).unwrap();
+    }
+    let mut dc: Vec<Message> = (1..=12)
+        .map(|n| file(n, &format!("Batman {n:03} (2011) [CRG].cbr")))
+        .collect();
+    dc.extend([
+        file(20, "Batman - Año Uno (Completo).cbr"),
+        file(21, "Watchmen (Completo) [Español].cbz"),
+        file(22, "Before Watchmen - Rorschach 01.cbr"),
+        file(23, "Ultimate Spider-Man 005.cbr"),
+        file(24, "Spiderman Azul.cbr"),
+        file(25, "Spider Man Blue ENG.pdf"),
+        file(26, "300.cbr"),
+        file(27, "Batman 1-50.rar"),
+        text(
+            300,
+            "Superman: Hijo Rojo\n¿Y si la nave de Kal-El hubiera caído en la Unión Soviética?",
+        ),
+        file(301, "SHR_completo.cbr"),
+        text(600, "Sandman integral https://mega.nz/file/abc"),
+    ]);
+    store.upsert(DC, &dc).unwrap();
+    store
+        .upsert(
+            EUROPA,
+            &[
+                file(1, "Astérix - 05 - La vuelta a la Galia.pdf"),
+                file(2, "Asterix 05.cbr"),
+                file(3, "Astérix - 06 - Astérix y Cleopatra.pdf"),
+                file(4, "Blacksad 01 Un lugar entre las sombras.cbr"),
+                file(5, "Batman 003 (2011).cbz"),
+            ],
+        )
+        .unwrap();
+    store
+        .upsert(
+            MANGA,
+            &[
+                file(1, "One Piece Tomo 45.cbz"),
+                file(2, "One Piece Tomo 46.cbz"),
+                file(3, "Akira.part1.rar"),
+                file(4, "Akira.part2.rar"),
+                file(5, "Akira.part4.rar"),
+                file(6, "Dragon Ball 1-42.zip"),
+            ],
+        )
+        .unwrap();
+    let searcher = Searcher::open(&path).unwrap();
+    Corpus {
+        _dir: dir,
+        store,
+        searcher,
+    }
+}
+
+impl Corpus {
+    fn find(&self, q: &str) -> Outcome {
+        self.searcher.search(q, &Filter::default()).unwrap()
+    }
+    fn first(&self, q: &str) -> String {
+        first(&self.find(q))
+    }
+}
+
+fn first(o: &Outcome) -> String {
+    o.results
+        .first()
+        .map_or_else(String::new, |r| r.sources[0].parts[0].name.clone())
+}
+
+#[test]
+fn encuentra_lo_pedido() {
+    let c = corpus();
+    let cases = [
+        ("batman 5", "Batman 005 (2011) [CRG].cbr"),
+        ("Batman #005", "Batman 005 (2011) [CRG].cbr"),
+        ("batman número 5", "Batman 005 (2011) [CRG].cbr"),
+        ("quiero el cómic de batman 5", "Batman 005 (2011) [CRG].cbr"),
+        ("batman año uno", "Batman - Año Uno (Completo).cbr"),
+        ("año uno", "Batman - Año Uno (Completo).cbr"),
+        ("watchmen", "Watchmen (Completo) [Español].cbz"),
+        ("wathcmen", "Watchmen (Completo) [Español].cbz"),
+        (
+            "la vuelta a la galia",
+            "Astérix - 05 - La vuelta a la Galia.pdf",
+        ),
+        ("vuelta galia", "Astérix - 05 - La vuelta a la Galia.pdf"),
+        (
+            "asterix cleopatra",
+            "Astérix - 06 - Astérix y Cleopatra.pdf",
+        ),
+        ("ultimate spiderman 5", "Ultimate Spider-Man 005.cbr"),
+        ("ultimate spider man 5", "Ultimate Spider-Man 005.cbr"),
+        ("spider-man azul", "Spiderman Azul.cbr"),
+        ("spiderman blue", "Spider Man Blue ENG.pdf"),
+        ("300", "300.cbr"),
+        ("one piece 45", "One Piece Tomo 45.cbz"),
+        ("one piece tomo 46", "One Piece Tomo 46.cbz"),
+        ("dragon ball 7", "Dragon Ball 1-42.zip"),
+        ("blacksad", "Blacksad 01 Un lugar entre las sombras.cbr"),
+        ("sandman", "Sandman integral"),
+        ("superman hijo rojo", "SHR_completo.cbr"),
+        ("kal-el unión soviética", "SHR_completo.cbr"),
+    ];
+    let wrong: Vec<String> = cases
+        .iter()
+        .filter(|(q, want)| c.first(q) != *want)
+        .map(|(q, want)| format!("«{q}»: esperado {want}, obtenido {}", c.first(q)))
+        .collect();
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn muestra_uno_solo_cuando_no_hay_duda() {
+    let c = corpus();
+    for q in [
+        "batman 5",
+        "batman año uno",
+        "watchmen",
+        "la vuelta a la galia",
+        "300",
+        "wathcmen",
+        "one piece 45",
+    ] {
+        assert!(c.find(q).confident, "«{q}» debería ser inequívoca");
+    }
+    for q in ["batman", "one piece", "asterix", "spiderman"] {
+        assert!(!c.find(q).confident, "«{q}» es ambigua");
+    }
+}
+
+#[test]
+fn una_serie_sale_en_orden() {
+    let c = corpus();
+    let o = c.find("batman");
+    let numbers: Vec<u32> = o
+        .results
+        .iter()
+        .filter(|r| r.tier == Tier::Series)
+        .filter_map(|r| r.info.issue)
+        .filter(|r| r.start == r.end)
+        .map(|r| r.start)
+        .collect();
+    assert_eq!(numbers, (1..=12).collect::<Vec<_>>());
+}
+
+#[test]
+fn numero_inexistente_no_se_da_por_bueno() {
+    let c = corpus();
+    let o = c.find("one piece 99");
+    assert!(!o.confident);
+    assert!(o.results.iter().all(|r| r.tier == Tier::Approx));
+}
+
+#[test]
+fn junta_copias_y_partes() {
+    let c = corpus();
+    let o = c.find("batman 3");
+    assert_eq!(o.results[0].sources.len(), 2, "una copia en cada chat");
+
+    // «Asterix 05» y «Astérix - 05 - La vuelta a la Galia» son el mismo.
+    let o = c.find("asterix 5");
+    assert!(o.confident);
+    assert_eq!(o.results[0].sources.len(), 2);
+
+    let o = c.find("akira");
+    assert_eq!(o.results.len(), 1);
+    let s = &o.results[0].sources[0];
+    assert_eq!(s.parts.len(), 3);
+    assert!(s.incomplete, "falta la parte 3");
+}
+
+#[test]
+fn zip_partido_completo() {
+    let mut c = corpus();
+    c.store
+        .upsert(
+            MANGA,
+            &[
+                file(10, "Berserk.z01"),
+                file(11, "Berserk.z02"),
+                file(12, "Berserk.zip"),
+            ],
+        )
+        .unwrap();
+    let o = c.find("berserk");
+    let s = &o.results[0].sources[0];
+    let names: Vec<&str> = s.parts.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["Berserk.z01", "Berserk.z02", "Berserk.zip"]);
+    assert!(!s.incomplete);
+}
+
+#[test]
+fn filtra_por_chats() {
+    let c = corpus();
+    let only = |chats: Vec<i64>| {
+        c.searcher
+            .search("batman 3", &Filter { chats, limit: 0 })
+            .unwrap()
+    };
+    let o = only(vec![EUROPA]);
+    assert_eq!(first(&o), "Batman 003 (2011).cbz");
+    assert!(
+        o.results
+            .iter()
+            .flat_map(|r| &r.sources)
+            .all(|s| s.chat_id == EUROPA)
+    );
+    assert!(only(vec![MANGA]).results.is_empty());
+    assert_eq!(only(vec![DC, EUROPA]).results[0].sources.len(), 2);
+}
+
+#[test]
+fn idioma_y_formato_desempatan() {
+    let mut c = corpus();
+    c.store
+        .upsert(
+            EUROPA,
+            &[
+                file(50, "Maus [ENG].cbr"),
+                file(51, "Maus [ESP].cbr"),
+                file(52, "Maus [ESP].pdf"),
+            ],
+        )
+        .unwrap();
+    assert_eq!(c.first("maus español pdf"), "Maus [ESP].pdf");
+    assert_eq!(c.first("maus inglés"), "Maus [ENG].cbr");
+}
+
+#[test]
+fn el_corpus_esta_vivo() {
+    let mut c = corpus();
+    assert!(c.find("persepolis").results.is_empty());
+
+    // Lo nuevo aparece sin recargar nada.
+    c.store
+        .upsert(EUROPA, &[file(100, "Persépolis.pdf")])
+        .unwrap();
+    assert_eq!(c.first("persepolis"), "Persépolis.pdf");
+
+    // Repetir un lote no duplica.
+    let before = c.store.item_count().unwrap();
+    c.store
+        .upsert(EUROPA, &[file(100, "Persépolis.pdf")])
+        .unwrap();
+    assert_eq!(c.store.item_count().unwrap(), before);
+
+    // Una edición sustituye y un borrado elimina.
+    c.store
+        .upsert(EUROPA, &[file(100, "Pyongyang.pdf")])
+        .unwrap();
+    assert!(c.find("persepolis").results.is_empty());
+    assert_eq!(c.first("pyongyang"), "Pyongyang.pdf");
+    c.store.delete(EUROPA, &[100]).unwrap();
+    assert!(c.find("pyongyang").results.is_empty());
+
+    c.store.remove_chat(EUROPA).unwrap();
+    assert!(c.find("cleopatra").results.is_empty());
+}
+
+#[test]
+fn el_texto_puede_llegar_despues_que_los_archivos() {
+    let mut c = corpus();
+    c.store
+        .upsert(EUROPA, &[file(201, "tomo_unico_v2_final.cbr")])
+        .unwrap();
+    assert!(c.find("detective gato noir").results.is_empty());
+    c.store
+        .upsert(EUROPA, &[text(200, "Un detective gato en un mundo noir")])
+        .unwrap();
+    assert_eq!(c.first("detective gato noir"), "tomo_unico_v2_final.cbr");
+    c.store
+        .upsert(EUROPA, &[text(200, "Otra cosa distinta")])
+        .unwrap();
+    assert!(c.find("detective gato noir").results.is_empty());
+}
+
+#[test]
+fn enlaces_externos() {
+    let mut c = corpus();
+    let m = Message {
+        id: 400,
+        text: "Hoy traemos cosas".into(),
+        links: vec![Link {
+            label: "Corto Maltés 03".into(),
+            url: "https://www.mediafire.com/file/x".into(),
+        }],
+        ..Default::default()
+    };
+    c.store.upsert(EUROPA, &[m]).unwrap();
+    let o = c.find("corto maltes 3");
+    assert!(o.confident);
+    assert_eq!(o.results[0].sources[0].ext, "mediafire.com");
+    assert!(o.results[0].sources[0].parts[0].url.is_some());
+}
+
+#[test]
+fn entradas_raras_no_fallan() {
+    let c = corpus();
+    for q in [
+        "",
+        " ",
+        "\"",
+        "* OR (",
+        "NEAR(a b)",
+        "title:batman",
+        "-",
+        "#",
+        "a",
+        "de la",
+        "日本",
+        "%_'",
+        "0",
+        "99999999999",
+        "batman 1 al 4000",
+        "x".repeat(5000).as_str(),
+        "a b c d e f g h i j k l m n",
+    ] {
+        c.searcher
+            .search(q, &Filter::default())
+            .unwrap_or_else(|e| panic!("«{q}»: {e}"));
+    }
+}

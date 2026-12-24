@@ -1,0 +1,13 @@
+[package]
+name = "tdl-core"
+description = "Parser de nombres, índice local y búsqueda. No usa la red."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+unicode-normalization = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

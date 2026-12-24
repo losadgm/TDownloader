@@ -1,0 +1,369 @@
+//! Base de datos local: chats, mensajes con texto, archivos y enlaces, y el
+//! índice de texto completo. Un solo proceso escribe; los demás solo leen.
+
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+
+use crate::parser::{self, ParsedName, Range};
+use crate::text::index_tokens;
+use crate::{Error, Result, links};
+
+const SCHEMA: i64 = 1;
+
+/// Hasta dónde llega el texto que encabeza una tanda de archivos.
+const HEADER_WINDOW: i64 = 120;
+const HEADER_SECONDS: i64 = 3 * 3600;
+/// Separación máxima entre mensajes de un mismo álbum (Telegram admite 10).
+const ALBUM_SPAN: i64 = 10;
+/// Un «ok» entre medias no cuenta como encabezado.
+const MIN_HEADER: usize = 5;
+const MAX_CONTEXT: usize = 1500;
+/// Un «1-900» no debe llenar el índice de números.
+const MAX_RANGE: u32 = 300;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileInfo {
+    pub name: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    pub label: String,
+    pub url: String,
+}
+
+/// Mensaje tal como lo entrega la ingesta.
+#[derive(Debug, Clone, Default)]
+pub struct Message {
+    pub id: i64,
+    /// Segundos desde 1970.
+    pub date: i64,
+    pub album: Option<i64>,
+    /// Texto o pie de foto.
+    pub text: String,
+    pub file: Option<FileInfo>,
+    /// Enlaces con etiqueta; los escritos en `text` se detectan solos.
+    pub links: Vec<Link>,
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+pub(crate) fn open_connection(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.pragma_update(None, "journal_mode", "wal")?;
+    conn.pragma_update(None, "synchronous", "normal")?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    conn.pragma_update(None, "cache_size", -8192)?;
+    Ok(conn)
+}
+
+/// Número por el que se ordena una serie.
+fn sort_number(p: &ParsedName) -> Option<u32> {
+    p.number().map(|r| r.start)
+}
+
+/// Une los trozos de un mismo archivo partido.
+pub(crate) fn set_key(name: &str) -> Option<String> {
+    let (stem, ext, part) = parser::split_extension(name);
+    // «x.rar» es la primera parte de «x.r00», «x.r01»…
+    (part.is_some() || matches!(ext.as_str(), "rar" | "zip"))
+        .then(|| format!("{}.{ext}", crate::text::fold(stem)))
+}
+
+/// Token que limita la búsqueda a un chat sin salir del índice.
+pub(crate) fn chat_token(chat: i64) -> String {
+    if chat < 0 {
+        format!("cn{}", chat.unsigned_abs())
+    } else {
+        format!("cp{chat}")
+    }
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut conn = open_connection(path)?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version > SCHEMA {
+            return Err(Error::NewerSchema(version));
+        }
+        if version == 0 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE chats(id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+                 CREATE TABLE messages(
+                   id INTEGER PRIMARY KEY,
+                   chat_id INTEGER NOT NULL REFERENCES chats(id),
+                   msg_id INTEGER NOT NULL, date INTEGER NOT NULL, album INTEGER,
+                   has_file INTEGER NOT NULL, text TEXT NOT NULL,
+                   UNIQUE(chat_id, msg_id));
+                 CREATE TABLE items(
+                   id INTEGER PRIMARY KEY,
+                   chat_id INTEGER NOT NULL REFERENCES chats(id),
+                   msg_id INTEGER NOT NULL, pos INTEGER NOT NULL,
+                   date INTEGER NOT NULL, album INTEGER,
+                   name TEXT NOT NULL, url TEXT, size INTEGER NOT NULL,
+                   title_key TEXT NOT NULL, num INTEGER, set_key TEXT,
+                   UNIQUE(chat_id, msg_id, pos));
+                 CREATE INDEX items_title ON items(title_key, num);
+                 CREATE INDEX items_set ON items(set_key, chat_id) WHERE set_key IS NOT NULL;
+                 -- Nombres y textos van aparte: una sinopsis se indexa una vez,
+                 -- no por cada archivo de su tanda, y no frena la búsqueda por nombre.
+                 CREATE VIRTUAL TABLE names USING fts5(
+                   title, name, nums, chat,
+                   content='', contentless_delete=1, prefix='2 3',
+                   tokenize='unicode61 remove_diacritics 0');
+                 INSERT INTO names(names, rank) VALUES('rank', 'bm25(10.0, 4.0, 1.0, 0.0)');
+                 CREATE VIRTUAL TABLE texts USING fts5(
+                   text, chat, content='', contentless_delete=1,
+                   tokenize='unicode61 remove_diacritics 0');
+                 INSERT INTO texts(texts, rank) VALUES('rank', 'bm25(1.0, 0.0)');
+                 CREATE VIRTUAL TABLE vocab USING fts5vocab('names', 'row');",
+            )?;
+            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.commit()?;
+        }
+        Ok(Self { conn })
+    }
+
+    pub fn add_chat(&mut self, id: i64, title: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO chats VALUES(?1, ?2) ON CONFLICT(id) DO UPDATE SET title = ?2",
+            params![id, title],
+        )?;
+        Ok(())
+    }
+
+    /// Quita un chat del corpus con todo lo suyo.
+    pub fn remove_chat(&mut self, id: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM names WHERE rowid IN (SELECT id FROM items WHERE chat_id = ?1)",
+            [id],
+        )?;
+        tx.execute(
+            "DELETE FROM texts WHERE rowid IN (SELECT id FROM messages WHERE chat_id = ?1)",
+            [id],
+        )?;
+        tx.execute("DELETE FROM items WHERE chat_id = ?1", [id])?;
+        tx.execute("DELETE FROM messages WHERE chat_id = ?1", [id])?;
+        tx.execute("DELETE FROM chats WHERE id = ?1", [id])?;
+        Ok(tx.commit()?)
+    }
+
+    /// Añade mensajes nuevos o sustituye los editados. Se puede repetir sin
+    /// duplicar nada, y los lotes pueden llegar en cualquier orden.
+    pub fn upsert(&mut self, chat: i64, messages: &[Message]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for m in messages {
+            write_text(&tx, chat, m)?;
+            write_items(&tx, chat, m)?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    pub fn delete(&mut self, chat: i64, msg_ids: &[i64]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for &id in msg_ids {
+            drop_items(&tx, chat, id)?;
+            drop_text(&tx, chat, id)?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    /// Archivos y enlaces indexados.
+    pub fn item_count(&self) -> Result<u64> {
+        Ok(self
+            .conn
+            .query_row("SELECT count(*) FROM items", [], |r| r.get(0))?)
+    }
+
+    /// Compacta el índice. Conviene tras la primera ingesta.
+    pub fn optimize(&mut self) -> Result<()> {
+        self.conn.execute_batch(
+            "INSERT INTO names(names) VALUES('optimize'); INSERT INTO texts(texts) VALUES('optimize');
+             PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);",
+        )?;
+        Ok(())
+    }
+}
+
+fn write_text(tx: &Transaction, chat: i64, m: &Message) -> Result<()> {
+    let text = m.text.trim();
+    let old: Option<String> = tx
+        .prepare_cached("SELECT text FROM messages WHERE chat_id = ?1 AND msg_id = ?2")?
+        .query_row([chat, m.id], |r| r.get(0))
+        .optional()?;
+    if old.as_deref().unwrap_or("") == text {
+        return Ok(());
+    }
+    drop_text(tx, chat, m.id)?;
+    if !text.is_empty() {
+        let id = tx
+            .prepare_cached(
+                "INSERT INTO messages(chat_id, msg_id, date, album, has_file, text) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            )?
+            .insert(params![chat, m.id, m.date, m.album, m.file.is_some(), text])?;
+        tx.prepare_cached("INSERT INTO texts(rowid, text, chat) VALUES(?1, ?2, ?3)")?
+            .execute(params![id, index_tokens(text).join(" "), chat_token(chat)])?;
+    }
+    Ok(())
+}
+
+fn drop_text(tx: &Transaction, chat: i64, msg: i64) -> Result<()> {
+    tx.prepare_cached(
+        "DELETE FROM texts WHERE rowid IN (SELECT id FROM messages WHERE chat_id = ?1 AND msg_id = ?2)",
+    )?
+    .execute([chat, msg])?;
+    tx.prepare_cached("DELETE FROM messages WHERE chat_id = ?1 AND msg_id = ?2")?
+        .execute([chat, msg])?;
+    Ok(())
+}
+
+fn write_items(tx: &Transaction, chat: i64, m: &Message) -> Result<()> {
+    let mut new: Vec<(String, Option<String>, u64)> = Vec::new();
+    if let Some(f) = &m.file {
+        new.push((f.name.clone(), None, f.size));
+    }
+    for l in links::extract(&m.text, &m.links) {
+        new.push((l.label, Some(l.url), 0));
+    }
+
+    let old: Vec<(String, Option<String>, u64)> = tx
+        .prepare_cached(
+            "SELECT name, url, size FROM items WHERE chat_id = ?1 AND msg_id = ?2 ORDER BY pos",
+        )?
+        .query_map([chat, m.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    if old == new {
+        return Ok(());
+    }
+    drop_items(tx, chat, m.id)?;
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO items(chat_id, msg_id, pos, date, album, name, url, size, title_key, num, set_key)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+    )?;
+    let mut index = tx.prepare_cached(
+        "INSERT INTO names(rowid, title, name, nums, chat) VALUES(?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for (pos, (name, url, size)) in new.iter().enumerate() {
+        let p = parser::parse(name);
+        let set = if url.is_none() { set_key(name) } else { None };
+        let id = insert.insert(params![
+            chat,
+            m.id,
+            pos as i64,
+            m.date,
+            m.album,
+            name,
+            url,
+            size,
+            p.title_key(),
+            sort_number(&p),
+            set
+        ])?;
+        let title = index_tokens(&format!("{} {}", p.title, p.subtitle)).join(" ");
+        index.execute(params![
+            id,
+            title,
+            index_tokens(name).join(" "),
+            numbers(&p),
+            chat_token(chat)
+        ])?;
+    }
+    Ok(())
+}
+
+fn drop_items(tx: &Transaction, chat: i64, msg: i64) -> Result<()> {
+    tx.prepare_cached(
+        "DELETE FROM names WHERE rowid IN (SELECT id FROM items WHERE chat_id = ?1 AND msg_id = ?2)",
+    )?
+    .execute([chat, msg])?;
+    tx.prepare_cached("DELETE FROM items WHERE chat_id = ?1 AND msg_id = ?2")?
+        .execute([chat, msg])?;
+    Ok(())
+}
+
+/// Todos los números que cubre: «1-3» → «1 2 3».
+fn numbers(p: &ParsedName) -> String {
+    let expand = |r: Range| r.start..=r.end.min(r.start.saturating_add(MAX_RANGE));
+    let all: Vec<String> = [p.issue, p.volume]
+        .into_iter()
+        .flatten()
+        .flat_map(expand)
+        .map(|n| n.to_string())
+        .collect();
+    all.join(" ")
+}
+
+/// Texto que acompaña a un archivo: su mensaje, su álbum y los dos últimos
+/// mensajes de texto anteriores, donde suelen ir el título y la sinopsis.
+pub(crate) fn context(conn: &Connection, item: i64) -> Result<String> {
+    let (chat, msg, date, album): (i64, i64, i64, Option<i64>) = conn
+        .prepare_cached("SELECT chat_id, msg_id, date, album FROM items WHERE id = ?1")?
+        .query_row([item], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    let mut texts: Vec<String> = conn
+        .prepare_cached(
+            "SELECT text FROM messages WHERE chat_id = ?1 AND msg_id BETWEEN ?2 - ?4 AND ?2 + ?4
+             AND (msg_id = ?2 OR album = ?3) ORDER BY msg_id <> ?2, msg_id",
+        )?
+        .query_map(params![chat, msg, album, ALBUM_SPAN], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let headers: Vec<String> = conn
+        .prepare_cached(&format!(
+            "SELECT text FROM messages WHERE chat_id = ?1 AND msg_id < ?2 AND msg_id >= ?2 - ?4
+             AND has_file = 0 AND length(text) >= {MIN_HEADER} AND date >= ?3 - ?5 AND (album IS NULL OR album IS NOT ?6)
+             ORDER BY msg_id DESC LIMIT 2"
+        ))?
+        .query_map(params![chat, msg, date, HEADER_WINDOW, HEADER_SECONDS, album], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    texts.extend(headers);
+    let mut out = texts.join("\n");
+    if let Some((cut, _)) = out.char_indices().nth(MAX_CONTEXT) {
+        out.truncate(cut);
+    }
+    Ok(out)
+}
+
+/// La inversa de [`context`]: archivos a los que acompaña el mensaje `message`.
+pub(crate) fn items_near(conn: &Connection, message: i64) -> rusqlite::Result<Vec<i64>> {
+    let (chat, msg, date, album, has_file): (i64, i64, i64, Option<i64>, bool) = conn
+        .prepare_cached(
+            "SELECT chat_id, msg_id, date, album, has_file FROM messages WHERE id = ?1",
+        )?
+        .query_row([message], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?;
+    let mut ids: Vec<i64> = conn
+        .prepare_cached(
+            "SELECT id FROM items WHERE chat_id = ?1 AND msg_id BETWEEN ?2 - ?4 AND ?2 + ?4
+             AND (msg_id = ?2 OR album = ?3)",
+        )?
+        .query_map(params![chat, msg, album, ALBUM_SPAN], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if has_file {
+        return Ok(ids);
+    }
+    // Encabeza lo que sigue hasta el segundo texto posterior.
+    let end: Option<i64> = conn
+        .prepare_cached(&format!(
+            "SELECT msg_id FROM messages WHERE chat_id = ?1 AND msg_id > ?2 AND msg_id <= ?2 + {HEADER_WINDOW}
+             AND has_file = 0 AND length(text) >= {MIN_HEADER} ORDER BY msg_id LIMIT 1 OFFSET 1"
+        ))?
+        .query_row([chat, msg], |r| r.get(0))
+        .optional()?;
+    let end = end.unwrap_or(msg + HEADER_WINDOW);
+    let below = conn
+        .prepare_cached("SELECT id FROM items WHERE chat_id = ?1 AND msg_id > ?2 AND msg_id <= ?3 AND date <= ?4")?
+        .query_map([chat, msg, end, date + HEADER_SECONDS], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    ids.extend(below);
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
