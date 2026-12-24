@@ -218,8 +218,8 @@ impl Cards {
         issues::edition(&self.conn, w)
     }
 
-    pub fn issue(&self, e: &Edition, num: Option<u32>) -> Result<Option<Issue>> {
-        issues::issue(&self.conn, e, num)
+    pub fn issue(&self, e: &Edition, w: &Wanted) -> Result<Option<Issue>> {
+        issues::issue(&self.conn, e, w)
     }
 
     pub fn save_edition(&self, w: &Wanted, e: &Edition) -> Result<()> {

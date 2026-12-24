@@ -3,6 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::Result;
+use crate::text::key;
 
 /// Una publicación: «Blacksad», de Norma, desde el 2000.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -124,15 +125,31 @@ fn read(r: &Row) -> rusqlite::Result<Issue> {
     })
 }
 
-/// El número pedido dentro de su edición.
-pub(crate) fn issue(conn: &Connection, e: &Edition, num: Option<u32>) -> Result<Option<Issue>> {
+/// El número pedido dentro de su edición. Los álbumes suelen llamarse por su título
+/// y sin número: «Astérix el Galo» es el 1 de «Astérix».
+pub(crate) fn issue(conn: &Connection, e: &Edition, w: &Wanted) -> Result<Option<Issue>> {
+    let columns =
+        "id, number, title, date, pages, isbn, detailed, summary, writers, artists, characters";
+    if w.num.is_none() && e.issues > 1 {
+        let sql =
+            format!("SELECT {columns} FROM issues WHERE edition = ?1 AND title <> '' ORDER BY id");
+        let mut all = conn.prepare_cached(&sql)?;
+        for i in all.query_map([e.id], read)? {
+            let i = i?;
+            if key(&i.title) == w.series {
+                return Ok(Some(i));
+            }
+        }
+        return Ok(None);
+    }
     // Un tomo único no lleva número en el catálogo, aunque el archivo diga «01».
-    let single = e.issues == 1 && num.is_none_or(|n| n == 1);
-    let sql = "SELECT id, number, title, date, pages, isbn, detailed, summary, writers, artists, characters
-               FROM issues WHERE edition = ?1 AND (num = ?2 OR ?3) ORDER BY id LIMIT 1";
+    let single = e.issues == 1 && w.num.is_none_or(|n| n == 1);
+    let sql = format!(
+        "SELECT {columns} FROM issues WHERE edition = ?1 AND (num = ?2 OR ?3) ORDER BY id LIMIT 1"
+    );
     Ok(conn
-        .prepare_cached(sql)?
-        .query_row(params![e.id, num, single], read)
+        .prepare_cached(&sql)?
+        .query_row(params![e.id, w.num, single], read)
         .optional()?)
 }
 

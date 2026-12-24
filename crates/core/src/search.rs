@@ -674,7 +674,7 @@ impl Searcher {
         let Some(e) = issues::edition(&self.conn, w)? else {
             return Ok(None);
         };
-        let issue = issues::issue(&self.conn, &e, w.num)?;
+        let issue = issues::issue(&self.conn, &e, w)?;
         Ok(Some((e, issue)))
     }
 

@@ -32,8 +32,16 @@ fn distinctive(title: &str) -> &str {
     parts.max_by_key(|p| p.len()).unwrap_or(title)
 }
 
+/// Una edición que podría ser la buscada.
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub edition: Edition,
+    ended: Option<u32>,
+    country: String,
+}
+
 /// `filter`: «&language=es», «&year_began=2011»…
-pub fn editions(net: &dyn Net, title: &str, filter: &str) -> Result<Vec<Edition>, Failure> {
+pub fn editions(net: &dyn Net, title: &str, filter: &str) -> Result<Vec<Candidate>, Failure> {
     let url = format!(
         "{API}/series/?page_size={PAGE}&name={}{filter}",
         quoted(distinctive(title))
@@ -42,46 +50,51 @@ pub fn editions(net: &dyn Net, title: &str, filter: &str) -> Result<Vec<Edition>
     let wanted = key(title);
     let all = list(&reply["results"]).filter(|s| key(str(&s["name"])) == wanted);
     let read = all.filter_map(|s| {
-        Some(Edition {
+        let edition = Edition {
             id: s["id"].as_i64()?,
             name: str(&s["name"]).to_owned(),
             publisher: str(&s["publisher"]["name"]).to_owned(),
             year: year(&s["year_began"]),
             language: str(&s["language"]).to_owned(),
             issues: s["issue_count"].as_u64()?.try_into().ok()?,
+        };
+        Some(Candidate {
+            edition,
+            ended: year(&s["year_ended"]),
+            country: str(&s["country"]).to_owned(),
         })
     });
-    Ok(read.filter(|e| e.issues > 0).collect())
+    Ok(read.filter(|c| c.edition.issues > 0).collect())
 }
 
-/// Meses entre el número que tocaría por la fecha y el que es: con «Batman 605
-/// (2003)», la colección que empezó en 1940 se acerca más que la de 2011.
-fn drift(e: &Edition, w: &Wanted) -> Option<u32> {
-    let (year, began) = (w.year?, e.year?);
-    if began > year + 1 {
-        return Some(u32::MAX);
+impl Candidate {
+    /// Si se publicaba el año que dice el archivo.
+    pub fn plausible(&self, w: &Wanted) -> bool {
+        let Some(year) = w.year else { return true };
+        self.edition.year.is_none_or(|began| began <= year + 1)
+            && self.ended.is_none_or(|ended| year <= ended + 1)
     }
-    let months = 12 * year.saturating_sub(began);
-    Some(w.num.map_or(months, |n| months.abs_diff(n)))
+
+    /// Meses entre el número que tocaría por la fecha y el que es: el 5 de 2012 va
+    /// mejor con la colección que empezó en 2011 que con la de 1987.
+    fn drift(&self, w: &Wanted) -> Option<u32> {
+        let months = 12 * w.year?.abs_diff(self.edition.year?);
+        Some(w.num.map_or(months, |n| months.abs_diff(n)))
+    }
 }
 
-/// Si el año del archivo cuadra con esa edición.
-pub fn plausible(e: &Edition, w: &Wanted) -> bool {
-    drift(e, w).is_none_or(|d| d <= 36)
-}
-
-pub fn best(all: &[Edition], w: &Wanted, rejected: &[i64]) -> Option<Edition> {
-    let all = all.iter().filter(|e| !rejected.contains(&e.id));
-    all.min_by_key(|e| {
+pub fn best<'a>(all: &'a [Candidate], w: &Wanted, rejected: &[i64]) -> Option<&'a Candidate> {
+    let all = all.iter().filter(|c| !rejected.contains(&c.edition.id));
+    all.min_by_key(|c| {
         (
-            w.num.is_some_and(|n| n > e.issues),
-            !plausible(e, w),
-            e.language != "es",
-            drift(e, w),
-            Reverse(e.issues),
+            w.num.is_some_and(|n| n > c.edition.issues),
+            !c.plausible(w),
+            c.edition.language != "es",
+            c.edition.language == "es" && c.country != "es",
+            c.drift(w),
+            Reverse(c.edition.issues),
         )
     })
-    .cloned()
 }
 
 /// Los números de una edición y dónde está hoy la portada de cada uno.
@@ -152,23 +165,25 @@ pub fn issue(net: &dyn Net, id: i64) -> Result<(Issue, String), Failure> {
 mod tests {
     use super::*;
 
-    fn edition(id: i64, year: u32, issues: u32, language: &str) -> Edition {
-        Edition {
-            id,
-            year: Some(year),
-            issues,
-            language: language.into(),
-            ..Edition::default()
-        }
-    }
-
     #[test]
     fn elige_la_edicion() {
+        let one = |id, (began, ended): (u32, Option<u32>), issues, country: &str| Candidate {
+            edition: Edition {
+                id,
+                year: Some(began),
+                issues,
+                language: if country == "us" { "en" } else { "es" }.into(),
+                ..Edition::default()
+            },
+            ended,
+            country: country.into(),
+        };
         let all = [
-            edition(1, 1940, 713, "en"),
-            edition(2, 2011, 52, "en"),
-            edition(3, 1987, 70, "es"),
-            edition(4, 2012, 60, "es"),
+            one(1, (1940, Some(2011)), 713, "us"),
+            one(2, (2011, Some(2016)), 52, "us"),
+            one(3, (1954, Some(1982)), 1301, "mx"),
+            one(4, (1987, Some(1994)), 70, "es"),
+            one(5, (2012, None), 60, "es"),
         ];
         let pick = |num, year, rejected: &[i64]| {
             let w = Wanted {
@@ -176,15 +191,21 @@ mod tests {
                 year,
                 ..Wanted::default()
             };
-            best(&all, &w, rejected).map(|e| e.id)
+            best(&all, &w, rejected).map(|c| (c.edition.id, c.plausible(&w)))
         };
-        // Sin año, la española; con él, la que cuadra.
-        assert_eq!(pick(Some(5), None, &[]), Some(3));
-        assert_eq!(pick(Some(5), None, &[3]), Some(4));
-        assert_eq!(pick(Some(605), Some(1990), &[]), Some(1));
-        assert_eq!(pick(Some(5), Some(2011), &[4]), Some(2));
-        assert_eq!(pick(Some(1), Some(1950), &[1]), Some(3), "la menos mala");
-        assert_eq!(pick(None, None, &[1, 2, 3, 4]), None);
+        // Sin año, la de España; con él, la que se publicaba entonces.
+        assert_eq!(pick(Some(5), None, &[]), Some((4, true)));
+        assert_eq!(pick(Some(5), None, &[4]), Some((5, true)));
+        assert_eq!(pick(Some(605), Some(2003), &[]), Some((1, true)));
+        assert_eq!(pick(Some(605), Some(1971), &[]), Some((3, true)));
+        assert_eq!(pick(Some(5), Some(2012), &[]), Some((5, true)));
+        assert_eq!(pick(Some(5), Some(2012), &[5]), Some((2, true)));
+        assert_eq!(
+            pick(Some(650), Some(2030), &[]),
+            Some((3, false)),
+            "la menos mala"
+        );
+        assert_eq!(pick(None, None, &[1, 2, 3, 4, 5]), None);
     }
 
     #[test]

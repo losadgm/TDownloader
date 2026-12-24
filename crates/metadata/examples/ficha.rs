@@ -50,10 +50,9 @@ fn main() {
         let begin = Instant::now();
         let w = Wanted::of(&parser::parse(&name));
         ask.send(Ask::Open(w.clone())).unwrap();
-        // Tras la portada no llega nada más.
         while let Ok(e) = rx.recv_timeout(Duration::from_secs(8)) {
             match e {
-                Event::Cover(_) | Event::Unknown(_) => break,
+                Event::Done(_) => break,
                 Event::Exhausted(t) => {
                     println!("sin consultas durante {t:.0?}");
                     break;

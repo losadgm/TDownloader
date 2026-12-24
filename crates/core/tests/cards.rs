@@ -232,6 +232,15 @@ fn cada_archivo_con_su_edicion_y_su_numero() {
     assert_eq!((e, found), (norma.clone(), Some(detail)));
     let (_, other) = searcher.issue(&wanted(Some(9), None)).unwrap().unwrap();
     assert_eq!(other, None);
+    // Un álbum que se llama por su título.
+    let album = Wanted {
+        series: "arcticnation".into(),
+        title: "Arctic Nation".into(),
+        ..Wanted::default()
+    };
+    cards.save_edition(&album, &norma).unwrap();
+    let (_, by_title) = searcher.issue(&album).unwrap().unwrap();
+    assert_eq!(by_title.unwrap().number, "2");
     // Con otro año es otra edición, y una descartada no vuelve.
     assert_eq!(searcher.issue(&wanted(Some(2), Some(2010))).unwrap(), None);
     cards.reject_edition(&wanted(None, None), 7).unwrap();

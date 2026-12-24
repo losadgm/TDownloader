@@ -45,8 +45,8 @@ pub enum Event {
     Cover(Wanted),
     /// Se sabe algo nuevo de este.
     Issue(Wanted),
-    /// De este no se sabe más.
-    Unknown(Wanted),
+    /// De este ya se ha mirado todo.
+    Done(Wanted),
     /// Se han acabado las consultas; habrá más dentro de este tiempo.
     Exhausted(Duration),
     /// El catálogo ya no acepta la clave.
@@ -334,10 +334,10 @@ impl Catalog {
         let edition = self.edition(w, 0.0)?;
         if let Some(e) = &edition {
             (self.tell)(Event::Issue(w.clone()));
-            if self.cards.issue(e, w.num)?.is_none() {
+            if self.cards.issue(e, w)?.is_none() {
                 self.list(e, w.num, 0.0)?;
             }
-            if let Some(i) = self.cards.issue(e, w.num)?.filter(|i| !i.detailed) {
+            if let Some(i) = self.cards.issue(e, w)?.filter(|i| !i.detailed) {
                 let id = i.id;
                 let (whole, cover) = self.gcd(0.0, |net| gcd::issue(net, id))?.unwrap_or((
                     Issue {
@@ -353,9 +353,8 @@ impl Catalog {
                 }
             }
         }
-        if !self.cover(w, 0.0)? && edition.is_none() {
-            (self.tell)(Event::Unknown(w.clone()));
-        }
+        self.cover(w, 0.0)?;
+        (self.tell)(Event::Done(w.clone()));
         Ok(())
     }
 
@@ -373,7 +372,7 @@ impl Catalog {
         }
         if let Some(e) = self.edition(w, reserve)? {
             let list = self.list(&e, w.num, reserve)?;
-            let known = self.cards.issue(&e, w.num)?.map(|i| i.id);
+            let known = self.cards.issue(&e, w)?.map(|i| i.id);
             // Una serie entera se representa con su primer número.
             let first = || w.num.is_none().then(|| list.first()).flatten();
             let entry = list.iter().find(|(i, _)| Some(i.id) == known);
@@ -474,13 +473,13 @@ impl Catalog {
         let mut all = self.editions(title, "&language=es", reserve)?;
         let mut found = gcd::best(&all, w, &rejected);
         if let Some(year) = w.year
-            && !found.as_ref().is_some_and(|e| gcd::plausible(e, w))
+            && !found.is_some_and(|c| c.plausible(w))
         {
             // El año es de la edición original.
             all.extend(self.editions(title, &format!("&year_began={year}"), reserve)?);
             found = gcd::best(&all, w, &rejected);
         }
-        if found.is_none() {
+        if !found.is_some_and(|c| c.plausible(w)) {
             all.extend(self.editions(title, "", reserve)?);
             found = gcd::best(&all, w, &rejected);
         }
@@ -497,6 +496,7 @@ impl Catalog {
                 }
             }
         }
+        let found = found.map(|c| c.edition.clone());
         match &found {
             Some(e) => self.cards.save_edition(w, e)?,
             None => self.cards.save(&w.series, &asked(w), &[])?,
@@ -504,7 +504,12 @@ impl Catalog {
         Ok(found)
     }
 
-    fn editions(&mut self, title: &str, filter: &str, reserve: f32) -> Result<Vec<Edition>, Stop> {
+    fn editions(
+        &mut self,
+        title: &str,
+        filter: &str,
+        reserve: f32,
+    ) -> Result<Vec<gcd::Candidate>, Stop> {
         let found = self.gcd(reserve, |net| gcd::editions(net, title, filter))?;
         Ok(found.unwrap_or_default())
     }
@@ -729,10 +734,10 @@ mod tests {
         };
         s.ask.send(Ask::Enable(true)).unwrap();
         s.ask.send(Ask::Open(w.clone())).unwrap();
-        s.until(&Event::Unknown(w.clone()));
+        s.until(&Event::Done(w.clone()));
         let before = s.asked().len();
         s.ask.send(Ask::Open(w.clone())).unwrap();
-        s.until(&Event::Unknown(w));
+        s.until(&Event::Done(w));
         assert_eq!(s.asked().len(), before);
     }
 

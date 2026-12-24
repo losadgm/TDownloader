@@ -1111,7 +1111,7 @@ impl Ui {
                 }
             }
             Told::Issue(w) => self.ask_card(&w),
-            Told::Unknown(w) => {
+            Told::Done(w) => {
                 if self.seen.as_ref() == Some(&w) {
                     self.quest = Quest::Over;
                     self.show_card();
