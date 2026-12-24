@@ -192,6 +192,22 @@ async fn layout(app: &App, out: &Path) {
     app.set_panel_width(390.0);
 }
 
+/// Mira en pantalla qué interruptores de los chats se ven encendidos.
+async fn switches(app: &App, expected: &[bool]) {
+    sleep(300).await;
+    let image = app.window().take_snapshot().expect("captura");
+    let on = |i: usize| {
+        let (x, y) = (727, 259 + 65 * i);
+        let p = image.as_slice()[y * image.width() as usize + x];
+        // Encendido, ahí está el color de realce; apagado, el botón blanco.
+        p.r.abs_diff(p.b) > 40
+    };
+    let seen: Vec<bool> = (0..expected.len()).map(on).collect();
+    let real: Vec<bool> = app.get_chats().iter().map(|c| c.selected).collect();
+    assert_eq!(real, expected, "lo elegido");
+    assert_eq!(seen, expected, "lo que se ve");
+}
+
 /// Sin escribir nada sale todo, y se va cargando al bajar.
 async fn catalogue(app: &App, out: &Path) {
     clear(app);
@@ -248,9 +264,57 @@ async fn model(app: &App, out: &Path) {
     })
     .await;
     save(app, out, "6d-modelo");
+    chooser(app, out).await;
     app.invoke_focus_search();
     clear(app);
     until(app, "retira la ayuda", || app.get_advice().is_empty()).await;
+}
+
+/// Cambia el modelo gratuito por otro servicio.
+async fn chooser(app: &App, out: &Path) {
+    let free = app.get_model_name();
+    app.invoke_open_model();
+    sleep(200).await;
+    save(app, out, "6e-modelo-gratis");
+    app.invoke_model_kind_changed(1);
+    sleep(100).await;
+    save(app, out, "6f-deepseek");
+    app.invoke_model_save(1, "".into(), "".into(), "deepseek-flash".into());
+    assert!(app.get_model_failed(), "sin clave no se puede guardar");
+
+    let url: slint::SharedString = SERVICE.with_borrow(|s| s.as_str().into());
+    app.invoke_model_kind_changed(3);
+    app.set_model_url(url.clone());
+    app.invoke_model_fetch(3, url.clone(), "clave".into());
+    until(app, "lista de modelos", || {
+        app.get_model_list().row_count() == 2
+    })
+    .await;
+    app.invoke_model_filter("MINI".into());
+    assert_eq!(app.get_model_list().row_count(), 1);
+    app.invoke_model_filter("".into());
+    app.set_model_id("modelo-mini".into());
+    sleep(100).await;
+    save(app, out, "6g-otro");
+    app.invoke_model_save(3, url, "clave".into(), "modelo-mini".into());
+    until(app, "modelo guardado", || {
+        app.get_model_status().starts_with("Listo")
+    })
+    .await;
+    assert!(app.get_model_has_key() && app.get_model_key().is_empty());
+    assert_eq!(app.get_model_name(), "modelo-mini");
+    app.invoke_model_kind_changed(0);
+    app.invoke_model_save(0, "".into(), "".into(), "".into());
+    until(app, "de vuelta al gratuito", || {
+        app.get_model_name() == free
+    })
+    .await;
+    app.set_model_open(false);
+    sleep(100).await;
+}
+
+thread_local! {
+    static SERVICE: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 /// Hace de proxy de Hermes: contesta siempre lo mismo.
@@ -259,15 +323,20 @@ fn fake_hermes(home: &Path) -> Hermes {
     std::fs::write(home.join("proxy_token"), "clave").unwrap();
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
-    let body = r#"{"choices":[{"message":{"content":"{\"titulos\":[\"Superman: Hijo Rojo\",\"Superman: Red Son\"],\"palabras\":[]}"}}]}"#;
+    let answer = r#"{"choices":[{"message":{"content":"{\"obras\":[{\"original\":\"Superman: Red Son\",\"es\":\"Superman: Hijo Rojo\"}],\"palabras\":[]}"}}]}"#;
+    let models = r#"{"data":[{"id":"modelo-grande"},{"id":"modelo-mini"}]}"#;
     std::thread::spawn(move || {
         for stream in server.incoming() {
             let mut stream = stream.unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_millis(300)))
                 .unwrap();
-            let mut buf = [0; 8192];
-            while stream.read(&mut buf).is_ok_and(|n| n > 0) {}
+            let (mut buf, mut got) = ([0; 8192], Vec::new());
+            while let Ok(n @ 1..) = stream.read(&mut buf) {
+                got.extend_from_slice(&buf[..n]);
+            }
+            let list = got.starts_with(b"GET /v1/models");
+            let body = if list { models } else { answer };
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -275,6 +344,7 @@ fn fake_hermes(home: &Path) -> Hermes {
             );
         }
     });
+    SERVICE.set(format!("http://127.0.0.1:{port}/v1"));
     Hermes {
         command: "/no/existe".into(),
         home: home.into(),
@@ -327,7 +397,19 @@ async fn tour(app: App, out: PathBuf) {
     save(&app, &out, "3-recomendados");
     assert!(!app.get_chats_hint().is_empty(), "sin pista en los chats");
     let first = app.get_chats().row_data(0).unwrap().key;
+    app.invoke_select_chat(first.clone(), true);
+    switches(&app, &[true, false, false, false]).await;
+    // Pulsados con el ratón, que es como se estropeaban.
+    click(&app, 740.0, 259.0);
+    click(&app, 740.0, 389.0);
+    switches(&app, &[false, false, true, false]).await;
+    app.invoke_select_all_chats();
+    switches(&app, &[true; 4]).await;
+    app.invoke_select_all_chats();
+    switches(&app, &[false, false, true, false]).await;
+    click(&app, 740.0, 389.0);
     app.invoke_select_chat(first, true);
+    switches(&app, &[true, false, false, false]).await;
     let total = app.get_chats().row_count() as i32;
     let left = format!("Seleccionar todos ({})", total - 1);
     assert_eq!(app.get_all_action(), left);

@@ -271,3 +271,34 @@ async fn no_repite_peticiones_de_mas() {
         "al día: basta con mirar lo último"
     );
 }
+
+/// Elegir mientras aún se analizan los chats: ningún aviso posterior puede
+/// volver a dar por no elegido lo que ya lo está.
+#[tokio::test(start_paused = true)]
+async fn elegir_varios_no_se_desdice() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = start(Sim::demo(SimOptions::instant()), dir.path());
+    let rows = r
+        .until("primeros chats", |e| match e {
+            Event::Chats { rows, .. } => Some(rows),
+            _ => None,
+        })
+        .await;
+    let ids: Vec<i64> = rows.iter().map(|c| c.info.id).collect();
+    // Lo anunciado hasta aquí es de antes de elegir.
+    while r.events.try_recv().is_ok() {}
+    r.engine.select_chats(ids[1..].to_vec(), true);
+    loop {
+        let (rows, analysing) = r
+            .until("más chats", |e| match e {
+                Event::Chats { rows, analysing } => Some((rows, analysing)),
+                _ => None,
+            })
+            .await;
+        let on: Vec<bool> = rows.iter().map(|c| c.selected).collect();
+        assert!(!on[0] && on[1..].iter().all(|s| *s), "{on:?}");
+        if !analysing {
+            break;
+        }
+    }
+}

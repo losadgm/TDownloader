@@ -1,0 +1,156 @@
+// Elección del modelo de lenguaje que ayuda a buscar por el argumento.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, Icons } from "theme.slint";
+import { Button, ButtonKind, Entry, Spinner, ToggleGroup } from "widgets.slint";
+
+component Label inherits Text {
+    color: Theme.dim-fg;
+    font-size: Theme.small-size;
+}
+
+export component ModelDialog inherits Rectangle {
+    in-out property <int> kind;
+    in-out property <string> url;
+    in-out property <string> key;
+    in-out property <string> model;
+    in property <bool> has-key;
+    in property <string> help;
+    in property <[string]> list;
+    in property <string> status;
+    in property <bool> failed;
+    in property <bool> busy;
+    callback kind-changed(int);
+    callback fetch();
+    callback filter(string);
+    callback save();
+    callback closed();
+
+    property <bool> free: root.kind == 0;
+
+    background: #00000080;
+    TouchArea {
+        clicked => { root.closed(); }
+    }
+    Rectangle {
+        width: min(500px, parent.width - 32px);
+        height: min(box.preferred-height, parent.height - 16px);
+        clip: true;
+        border-radius: 16px;
+        background: Theme.popover-bg;
+        border-width: 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 24px;
+        drop-shadow-color: #00000080;
+        TouchArea { }
+        FocusScope {
+            key-pressed(e) => {
+                if e.text == Key.Escape {
+                    root.closed();
+                    return accept;
+                }
+                reject
+            }
+        }
+        box := VerticalLayout {
+            padding: 20px;
+            spacing: 10px;
+            Text {
+                text: "Modelo de IA";
+                color: Theme.window-fg;
+                font-size: Theme.title-size;
+                font-weight: 700;
+            }
+            ToggleGroup {
+                items: [{ title: "Gratis" }, { title: "DeepSeek" }, { title: "OpenRouter" }, { title: "Otro" }];
+                current: root.kind;
+                changed-tab(i) => { root.kind-changed(i); }
+            }
+            Label {
+                text: root.help;
+                wrap: word-wrap;
+            }
+            if root.kind == 3: Entry {
+                placeholder: "Dirección, por ejemplo https://api.openai.com/v1";
+                text <=> root.url;
+            }
+            if !root.free: Entry {
+                placeholder: root.has-key ? "Clave guardada; escribe otra para cambiarla" : "Clave de la API";
+                secret: true;
+                text <=> root.key;
+            }
+            if !root.free: HorizontalLayout {
+                spacing: 8px;
+                Entry {
+                    placeholder: "Modelo";
+                    text <=> root.model;
+                    edited(t) => { root.filter(t); }
+                    accepted => { root.save(); }
+                }
+                Button {
+                    text: "Ver modelos";
+                    enabled: !root.busy;
+                    clicked => { root.fetch(); }
+                }
+            }
+            if !root.free && root.list.length > 0: ListView {
+                height: min(140px, root.list.length * 28px);
+                for m in root.list: Rectangle {
+                    height: 28px;
+                    border-radius: 6px;
+                    background: m == root.model ? Theme.flat-active : ta.has-hover ? Theme.flat-hover : transparent;
+                    Text {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: 100%;
+                        text: m;
+                        color: Theme.window-fg;
+                        font-size: Theme.small-size;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.model = m; }
+                    }
+                }
+            }
+            Label {
+                text: "Al preguntar se envía solo la frase que escribes; nunca nada de tus chats.";
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                if root.busy: VerticalLayout {
+                    alignment: center;
+                    Spinner { }
+                }
+                Text {
+                    text: root.status;
+                    color: root.failed ? Theme.warning : Theme.window-fg;
+                    font-size: Theme.small-size;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: "Cerrar";
+                        kind: ButtonKind.flat;
+                        clicked => { root.closed(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        text: "Probar y guardar";
+                        kind: ButtonKind.suggested;
+                        enabled: !root.busy;
+                        clicked => { root.save(); }
+                    }
+                }
+            }
+        }
+    }
+}

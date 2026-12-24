@@ -6,6 +6,7 @@ mod finder;
 mod format;
 mod hints;
 mod prefs;
+mod provider;
 mod theme;
 mod ui;
 
@@ -21,6 +22,7 @@ use tdl_telegram::{Engine, Sim};
 use assistant::Assistant;
 pub use assistant::Hermes;
 use prefs::Prefs;
+use provider::Providers;
 pub use ui::*;
 
 pub type Failure = Box<dyn std::error::Error + Send + Sync>;
@@ -129,14 +131,16 @@ pub fn open(options: Options) -> Result<Running, Failure> {
 
     let finder = finder::start(|text, found| on_ui(move |ui| ui.found(&text, found)));
     let slot = Arc::new(std::sync::OnceLock::new());
-    let assistant = Assistant::start(options.hermes, |text, ideas| {
-        on_ui(move |ui| ui.advised(&text, ideas))
-    });
+    let models = options.data.join("modelo.json");
+    let providers = Providers::load(&models);
+    let api = providers.current().cloned();
+    let assistant = Assistant::start(options.hermes, api, |a| on_ui(move |ui| ui.assisted(a)));
     Ui::install(
         &app,
         slot.clone(),
         finder.clone(),
-        assistant.questions(),
+        assistant.asks(),
+        (providers, models),
         &prefs,
     );
     app.show()?;

@@ -142,6 +142,7 @@ export component SearchView inherits VerticalLayout {
     // Ayuda del modelo de lenguaje.
     in property <string> advice;
     in property <string> advice-action;
+    in property <string> advice-tip;
     in property <bool> advice-busy;
     in property <string> hint;
     callback ask-model();
@@ -203,7 +204,7 @@ export component SearchView inherits VerticalLayout {
                 alignment: center;
                 Button {
                     text: root.advice-action;
-                    tooltip: "Envía solo esta frase, por Hermes (Intro)";
+                    tooltip: root.advice-tip;
                     clicked => { root.ask-model(); }
                 }
             }

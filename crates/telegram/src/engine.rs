@@ -2,6 +2,7 @@
 //! órdenes que nunca bloquea y un flujo de avisos.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use tdl_core::Store;
@@ -70,6 +71,7 @@ struct Inner<T: Telegram> {
     wake: Arc<Notify>,
     sync: Arc<Sync<T>>,
     chats: Mutex<Vec<ChatRow>>,
+    analysing: AtomicBool,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     sink: Sink,
 }
@@ -129,6 +131,7 @@ impl<T: Telegram> Engine<T> {
                 wake,
                 sync,
                 chats: Mutex::default(),
+                analysing: AtomicBool::new(false),
                 tasks: Mutex::default(),
                 sink,
             }),
@@ -274,8 +277,17 @@ impl<T: Telegram> Engine<T> {
     }
 
     fn publish_chats(&self, analysing: bool) {
-        let rows = lock(&self.inner.chats).clone();
-        self.emit(Event::Chats { rows, analysing });
+        self.inner.analysing.store(analysing, Relaxed);
+        self.announce(&lock(&self.inner.chats));
+    }
+
+    /// Se llama con la lista bloqueada, para que los avisos salgan en orden: uno
+    /// antiguo que llegase después dejaría en pantalla lo que ya no es.
+    fn announce(&self, chats: &[ChatRow]) {
+        self.emit(Event::Chats {
+            rows: chats.to_vec(),
+            analysing: self.inner.analysing.load(Relaxed),
+        });
     }
 
     /// Añade un chat al corpus o lo quita con todo lo indexado.
@@ -285,6 +297,7 @@ impl<T: Telegram> Engine<T> {
 
     /// Lo mismo con varios de una vez.
     pub fn select_chats(&self, ids: Vec<i64>, on: bool) {
+        self.mark(&ids, on);
         let e = self.clone();
         // Quitar un chat grande tarda; fuera del hilo de la interfaz.
         self.rt.spawn_blocking(move || {
@@ -296,15 +309,20 @@ impl<T: Telegram> Engine<T> {
         });
     }
 
-    fn select_one(&self, id: i64, on: bool) {
-        let info = {
-            let mut chats = lock(&self.inner.chats);
-            let Some(r) = chats.iter_mut().find(|r| r.info.id == id) else {
-                return;
-            };
+    fn mark(&self, ids: &[i64], on: bool) {
+        let mut chats = lock(&self.inner.chats);
+        for r in chats.iter_mut().filter(|r| ids.contains(&r.info.id)) {
             r.selected = on;
-            r.info.clone()
-        };
+        }
+        self.announce(&chats);
+    }
+
+    fn select_one(&self, id: i64, on: bool) {
+        let info = lock(&self.inner.chats)
+            .iter()
+            .find(|r| r.info.id == id)
+            .map(|r| r.info.clone());
+        let Some(info) = info else { return };
         let result = (|| -> tdl_core::Result<()> {
             let mut store = lock(&self.inner.store);
             let state = lock(&self.inner.state);
@@ -320,6 +338,7 @@ impl<T: Telegram> Engine<T> {
             Ok(())
         })();
         if let Err(err) = result {
+            self.mark(&[id], !on);
             self.emit(Event::Error(format!(
                 "No se pudo cambiar el chat «{}»: {err}",
                 info.title

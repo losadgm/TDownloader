@@ -17,10 +17,17 @@ En la demostración vale cualquier teléfono, el código es `12345` y la contras
 
 ## Preguntar por el argumento
 
-Si lo escrito no encaja claramente con nada, Intro se lo pregunta a Solar Mini 4.5
-(gratuito) a través de [Hermes](https://hermes-agent.nousresearch.com). Hace falta
-tenerlo instalado y haber iniciado sesión una vez con `hermes auth add nous`. Solo
-se envía la frase escrita.
+Si lo escrito no encaja claramente con nada, Intro se lo pregunta a un modelo de
+IA, que propone títulos. Solo se le envía la frase escrita. Se elige en el menú,
+en «Modelo de IA»:
+
+- Gratis: Solar Mini 4.5 a través de [Hermes](https://hermes-agent.nousresearch.com),
+  instalado y con la sesión iniciada una vez con `hermes auth add nous`.
+- DeepSeek, OpenRouter o cualquier servicio compatible con OpenAI, con su clave;
+  también uno local, como Ollama, sin ella.
+
+La elección y las claves quedan en `modelo.json`, en la carpeta de datos. No van
+cifradas, pero solo las puede leer tu usuario.
 
 ## Partes
 

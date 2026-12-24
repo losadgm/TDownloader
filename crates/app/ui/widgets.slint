@@ -304,8 +304,10 @@ export component Entry {
     }
 }
 
+// No cambia por su cuenta: avisa, y quien lo usa decide. Si se pusiera él mismo
+// en marcha dejaría de seguir a la propiedad con la que se enlazó.
 export component Switch {
-    in-out property <bool> checked;
+    in property <bool> checked;
     in property <bool> enabled: true;
     in property <string> label;
     callback toggled(bool);
@@ -340,8 +342,7 @@ export component Switch {
         enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => {
-            root.checked = !root.checked;
-            root.toggled(root.checked);
+            root.toggled(!root.checked);
         }
     }
 }
