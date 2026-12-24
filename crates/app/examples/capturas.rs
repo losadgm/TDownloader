@@ -749,6 +749,7 @@ fn main() {
     std::fs::write(&layout, "barra_ancho = 236\npanel_ancho = 401\n").unwrap();
     let hub = std::sync::Arc::new(Shelf::default());
     let options = Options {
+        telegram: None,
         data: data.path().into(),
         downloads: data.path().join("descargas"),
         net: std::sync::Arc::new(Encyclopedia),

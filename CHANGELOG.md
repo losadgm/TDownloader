@@ -1,5 +1,13 @@
 # Novedades
 
+## 0.3.0
+
+- Conexión con tu cuenta de Telegram: teléfono, código y verificación en dos pasos.
+  La sesión se guarda cifrada, con la clave en el llavero del sistema.
+- Lee tus chats, recomienda los que tienen cómics y descarga de ellos. Se puede buscar
+  sin conexión en lo ya recogido.
+- La demostración sigue disponible con `--demostracion`.
+
 ## 0.2.0
 
 - Se actualiza sola: avisa en el escritorio cuando hay versión nueva y se instala

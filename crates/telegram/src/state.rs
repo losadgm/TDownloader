@@ -54,7 +54,9 @@ impl State {
              CREATE TABLE IF NOT EXISTS downloads(
                id INTEGER PRIMARY KEY, chat INTEGER NOT NULL, msg INTEGER NOT NULL,
                name TEXT NOT NULL, size INTEGER NOT NULL, path TEXT NOT NULL,
-               state INTEGER NOT NULL, error TEXT NOT NULL DEFAULT '');",
+               state INTEGER NOT NULL, error TEXT NOT NULL DEFAULT '');
+             CREATE TABLE IF NOT EXISTS scores(
+               chat INTEGER PRIMARY KEY, score REAL NOT NULL, at INTEGER NOT NULL);",
         )?;
         Ok(Self { conn })
     }
@@ -91,6 +93,24 @@ impl State {
     pub fn save_settings(&self, s: &Settings) -> Result<()> {
         self.set("folder", &s.folder.to_string_lossy())?;
         self.set("parallel", &s.parallel.to_string())
+    }
+
+    // ---- Recomendaciones ya calculadas: mirar cada chat cuesta una petición.
+
+    pub fn score(&self, chat: i64) -> Result<Option<f32>> {
+        self.conn
+            .prepare_cached(
+                "SELECT score FROM scores WHERE chat = ?1 AND at > unixepoch() - 7 * 86400",
+            )?
+            .query_row([chat], |r| r.get(0))
+            .optional()
+    }
+
+    pub fn save_score(&self, chat: i64, score: f32) -> Result<()> {
+        self.conn
+            .prepare_cached("INSERT OR REPLACE INTO scores VALUES(?1, ?2, unixepoch())")?
+            .execute(params![chat, score])?;
+        Ok(())
     }
 
     // ---- Chats elegidos.

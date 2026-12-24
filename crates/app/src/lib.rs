@@ -13,14 +13,14 @@ mod ui;
 pub mod update;
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use slint::ComponentHandle;
 use tdl_metadata::{Net, Web};
 use tdl_telegram::engine::index_path;
 use tdl_telegram::sim::SimOptions;
-use tdl_telegram::{Engine, Sim};
+use tdl_telegram::{Client, Credentials, Engine, Real, Sim};
 
 use prefs::Prefs;
 use provider::Chosen;
@@ -29,8 +29,10 @@ use update::{GitHub, Hub};
 
 pub type Failure = Box<dyn std::error::Error + Send + Sync>;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Options {
+    /// Sin ellas, los chats son inventados.
+    pub telegram: Option<Credentials>,
     /// Índice, estado y sesión.
     pub data: PathBuf,
     /// Carpeta de descargas mientras no se elija otra.
@@ -41,9 +43,34 @@ pub struct Options {
     pub hub: Arc<dyn Hub>,
 }
 
+/// Las que se pusieron al compilar.
+fn built_in() -> Option<Credentials> {
+    Some(Credentials {
+        id: option_env!("TDL_ID")?.parse().ok()?,
+        hash: option_env!("TDL_HASH")?.to_owned(),
+    })
+}
+
+/// Lo elegido en la demostración sigue valiendo con la cuenta de verdad.
+fn inherit(from: &Path, to: &Path) {
+    for name in ["modelo.json", "catalogo.clave", "ventana.conf"] {
+        let new = to.join(name);
+        if new.exists() {
+            continue;
+        }
+        if let Ok(bytes) = std::fs::read(from.join(name))
+            && let Err(e) =
+                std::fs::create_dir_all(to).and_then(|()| tdl_core::write_private(&new, &bytes))
+        {
+            eprintln!("TDownloader: no se pudo conservar {name}: {e}");
+        }
+    }
+}
+
 impl Options {
     pub fn from_args(mut args: impl Iterator<Item = OsString>) -> Result<Self, Failure> {
         let mut data = None;
+        let mut telegram = built_in();
         while let Some(a) = args.next() {
             match a.to_str() {
                 Some("--datos") => {
@@ -51,25 +78,38 @@ impl Options {
                         args.next().ok_or("falta la carpeta tras --datos")?,
                     ))
                 }
+                Some("--demostracion") => telegram = None,
                 _ => {
                     return Err(format!(
-                        "opción desconocida: {}\nUso: tdownloader [--datos CARPETA] [--version]",
+                        "opción desconocida: {}\nUso: tdownloader [--demostracion] [--datos CARPETA] [--version]",
                         a.display()
                     )
                     .into());
                 }
             }
         }
-        // Mientras no haya conexión real, todo queda en una carpeta aparte.
+        // Lo inventado no se mezcla con lo de verdad.
         let data = match data {
             Some(d) => d,
-            None => directories::ProjectDirs::from("", "", "TDownloader")
-                .ok_or("no se encuentra la carpeta personal")?
-                .data_local_dir()
-                .join("demostracion"),
+            None => {
+                let dirs = directories::ProjectDirs::from("", "", "TDownloader")
+                    .ok_or("no se encuentra la carpeta personal")?;
+                let demo = dirs.data_local_dir().join("demostracion");
+                if telegram.is_none() {
+                    demo
+                } else {
+                    let real = dirs.data_local_dir().join("cuenta");
+                    inherit(&demo, &real);
+                    real
+                }
+            }
         };
+        let mine = directories::UserDirs::new()
+            .and_then(|u| Some(u.download_dir()?.join("TDownloader")))
+            .filter(|_| telegram.is_some());
         Ok(Self {
-            downloads: data.join("descargas"),
+            downloads: mine.unwrap_or_else(|| data.join("descargas")),
+            telegram,
             net: Arc::new(Web::default()),
             hub: Arc::new(GitHub::new(std::env::current_exe()?)),
             data,
@@ -129,17 +169,19 @@ pub fn open(options: Options) -> Result<Running, Failure> {
     app.window()
         .set_size(slint::LogicalSize::new(prefs.width, prefs.height));
     app.set_version(env!("CARGO_PKG_VERSION").into());
-    app.set_banner("Modo demostración: los chats y los archivos son inventados.".into());
-    app.set_login_help(
-        "Modo demostración: vale cualquier teléfono, el código es 12345 y la contraseña es «demo»."
-            .into(),
-    );
+    if options.telegram.is_none() {
+        app.set_banner("Modo demostración: los chats y los archivos son inventados.".into());
+        app.set_login_help(
+            "Modo demostración: vale cualquier teléfono, el código es 12345 y la contraseña es «demo»."
+                .into(),
+        );
+    }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(8)
         .thread_name("telegram")
-        .enable_time()
+        .enable_all()
         .build()?;
 
     let covers = options.data.join("portadas");
@@ -169,9 +211,12 @@ pub fn open(options: Options) -> Result<Running, Failure> {
     let handle = runtime.handle().clone();
     runtime.spawn_blocking(move || {
         let _inside = handle.enter();
-        let sim = Sim::demo(SimOptions::demo(options.data.join("sesion")));
+        let client = match options.telegram {
+            Some(c) => Client::Real(Real::new(c, &options.data)),
+            None => Client::Demo(Sim::demo(SimOptions::demo(options.data.join("sesion")))),
+        };
         let events = |e| on_ui(move |ui| ui.event(e));
-        match Engine::start(sim, &options.data, &options.downloads, events) {
+        match Engine::start(client, &options.data, &options.downloads, events) {
             Ok(engine) => {
                 let index = index_path(&options.data);
                 let _ = finder.send(finder::Ask::Open(index.clone()));

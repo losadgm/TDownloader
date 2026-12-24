@@ -1,28 +1,11 @@
 //! La clave de la cuenta en el catálogo de cómics, solo para quien usa el equipo.
 
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::Path;
 
-pub const SIGN_UP: &str = "https://www.comics.org/accounts/register/";
+use tdl_core::write_private;
 
-/// Escribe un archivo que solo puede leer su dueño.
-pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let part = path.with_extension("part");
-    // Los permisos se ponen al crearlo: lo que hubiera de antes no vale.
-    match std::fs::remove_file(&part) {
-        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(&part)?.write_all(bytes)?;
-    std::fs::rename(part, path)
-}
+pub const SIGN_UP: &str = "https://www.comics.org/accounts/register/";
 
 pub fn load(path: &Path) -> Option<String> {
     let token = std::fs::read_to_string(path).ok()?;

@@ -10,6 +10,8 @@ export component Login inherits Rectangle {
     in property <string> demo-help;
     in-out property <bool> busy;
     callback submit(Stage, string);
+    // Volver a pedir el teléfono.
+    callback again();
 
     background: Theme.window-bg;
 
@@ -64,11 +66,12 @@ export component Login inherits Rectangle {
                 wrap: word-wrap;
             }
             Text {
-                text: root.stage == Stage.code ? "Código que te ha enviado Telegram"
+                text: root.stage == Stage.code ? "Código que te ha enviado Telegram. Suele llegar como mensaje dentro de la propia aplicación, no por SMS"
                     : root.stage == Stage.password ? "Contraseña de la verificación en dos pasos"
                     : "Tu número de teléfono, con prefijo";
                 color: Theme.window-fg;
                 font-size: Theme.font-size;
+                wrap: word-wrap;
             }
             field := Entry {
                 placeholder: root.stage == Stage.phone ? "+34 600 000 000" : "";
@@ -93,6 +96,13 @@ export component Login inherits Rectangle {
                 pill: true;
                 enabled: !root.busy && field.text != "";
                 clicked => { root.send(); }
+            }
+            if root.stage == Stage.code || root.stage == Stage.password: Button {
+                text: "Cambiar el número o pedir otro código";
+                kind: ButtonKind.flat;
+                pill: true;
+                enabled: !root.busy;
+                clicked => { root.again(); }
             }
             if root.demo-help != "": Text {
                 text: root.demo-help;

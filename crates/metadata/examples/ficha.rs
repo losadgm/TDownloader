@@ -44,6 +44,12 @@ fn main() {
         let _ = tx.send(e);
     })
     .unwrap();
+    // Con cuenta caben más consultas: CLAVE=…/catalogo.clave
+    let token = std::env::var("CLAVE")
+        .ok()
+        .map(|p| std::fs::read_to_string(p).expect("la clave"));
+    ask.send(Ask::Token(token.map(|t| t.trim().to_owned())))
+        .unwrap();
     ask.send(Ask::Enable(true)).unwrap();
     let searcher = Searcher::open(&path).unwrap();
     for name in names {

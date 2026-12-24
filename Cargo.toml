@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 publish = false
 repository = "https://github.com/losadgm/TDownloader"
@@ -20,3 +20,10 @@ inherits = "release"
 lto = "off"
 codegen-units = 16
 incremental = true
+
+# Sin datos de depuración completos, `target` ocupa mucho menos.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

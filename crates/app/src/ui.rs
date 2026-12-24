@@ -21,7 +21,7 @@ use tdl_metadata::covers::Pixels;
 use tdl_metadata::{Ask as Cards, Failure as Refused};
 use tdl_telegram::state::{MAX_PARALLEL, Settings};
 use tdl_telegram::{
-    ChatKind, ChatRow, DownloadState, DownloadView, Engine, Event, Login, NewDownload, Sim,
+    ChatKind, ChatRow, Client, DownloadState, DownloadView, Engine, Event, Login, NewDownload,
     SyncStatus,
 };
 
@@ -36,7 +36,7 @@ use crate::update::{Ask as Renew, Hub, Told as Renewed};
 
 slint::include_modules!();
 
-type Slot = Arc<OnceLock<Engine<Sim>>>;
+type Slot = Arc<OnceLock<Engine<Client>>>;
 
 thread_local! {
     static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
@@ -248,6 +248,7 @@ impl Ui {
         });
 
         app.on_login_submit(|stage, text| with(|ui| ui.submit(stage, text.into())));
+        app.on_login_again(|| with(|ui| ui.login(Login::Phone)));
         app.on_search(|t| {
             with(|ui| {
                 if t != ui.query {
@@ -1236,17 +1237,20 @@ impl Ui {
                 self.show_seen();
                 self.want_covers();
             }
-            Told::Login(Err(e)) => self.account_status(
-                false,
-                Err(match e {
+            Told::Login(Err(e)) => {
+                let why = match e {
                     Refused::Denied | Refused::Missing => {
-                        "No reconoce ese usuario o esa contraseña."
+                        "No reconoce ese usuario o esa contraseña.".to_owned()
                     }
-                    Refused::Later | Refused::Busy(_) => {
-                        "El catálogo no responde. Prueba dentro de un rato."
-                    }
-                }),
-            ),
+                    Refused::Later => "El catálogo no responde. Prueba dentro de un rato.".into(),
+                    // Entrar gasta de las consultas sin cuenta, que pueden estar agotadas.
+                    Refused::Busy(t) => format!(
+                        "Las consultas de esta hora están agotadas, y entrar también cuenta. Prueba dentro de {} min.",
+                        t.as_secs().div_ceil(60).max(1)
+                    ),
+                };
+                self.account_status(false, Err(&why));
+            }
         }
     }
 

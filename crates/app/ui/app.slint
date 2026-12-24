@@ -152,6 +152,7 @@ export component App inherits Window {
     in property <string> login-help;
     in-out property <bool> login-busy;
     callback login-submit(Stage, string);
+    callback login-again();
 
     // Búsqueda
     in property <[Row]> rows;
@@ -749,6 +750,7 @@ export component App inherits Window {
         demo-help: root.login-help;
         busy <=> root.login-busy;
         submit(s, t) => { root.login-submit(s, t); }
+        again => { root.login-again(); }
     }
 
     // --- Aviso emergente ------------------------------------------------------

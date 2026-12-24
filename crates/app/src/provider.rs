@@ -85,7 +85,7 @@ impl Chosen {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        crate::account::write_private(path, &serde_json::to_vec_pretty(self)?)
+        tdl_core::write_private(path, &serde_json::to_vec_pretty(self)?)
     }
 
     /// El que está en uso.

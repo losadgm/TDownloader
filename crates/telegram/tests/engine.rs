@@ -325,3 +325,51 @@ async fn elegir_varios_no_se_desdice() {
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn lo_de_otros_chats_no_cuenta() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = start(small(SimOptions::instant(), 3), dir.path());
+    r.chats().await;
+    let sim = r.engine.client();
+    // El chat aún no está elegido.
+    sim.post(-5, sim::file(4, 4, "Saga 004.cbz", 10));
+    sim.delete(-5, &[1]);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    while let Ok(e) = r.events.try_recv() {
+        assert!(!matches!(e, Event::Changed), "avisó de un chat sin elegir");
+    }
+    r.engine.select_chat(-5, true);
+    assert_eq!(r.synced(3).await, 3);
+    let second = Some("Saga 002.cbz".to_owned());
+    assert_eq!(first(dir.path(), "saga 2"), second);
+    // Borrado sin que Telegram diga de qué chat era.
+    r.engine.client().delete(-5, &[2]);
+    r.until("borrado", |e| matches!(e, Event::Changed).then_some(()))
+        .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_ne!(first(dir.path(), "saga 2"), second);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sesion_cerrada_desde_fuera() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = start(small(SimOptions::instant(), 3), dir.path());
+    r.chats().await;
+    r.engine.select_chat(-5, true);
+    r.synced(3).await;
+    r.engine.client().expire();
+    r.until("pide entrar", |e| {
+        matches!(e, Event::Login(Login::Phone)).then_some(())
+    })
+    .await;
+    let why = r
+        .until("dice por qué", |e| match e {
+            Event::LoginError(e) => Some(e),
+            _ => None,
+        })
+        .await;
+    assert!(why.contains("cerrado"), "{why}");
+    // Lo indexado sigue ahí.
+    assert!(first(dir.path(), "saga 2").is_some());
+}

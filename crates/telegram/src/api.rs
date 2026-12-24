@@ -15,6 +15,8 @@ pub enum ApiError {
     Gone,
     /// Teléfono, código o contraseña no válidos. El texto se enseña tal cual.
     Rejected(String),
+    /// La sesión ya no vale: se cerró desde otro dispositivo o caducó.
+    Expired,
 }
 
 impl std::fmt::Display for ApiError {
@@ -24,6 +26,7 @@ impl std::fmt::Display for ApiError {
             ApiError::Network(e) => write!(f, "fallo de red: {e}"),
             ApiError::Gone => write!(f, "ya no está disponible en Telegram"),
             ApiError::Rejected(e) => write!(f, "{e}"),
+            ApiError::Expired => write!(f, "Telegram ha cerrado esta sesión; vuelve a entrar"),
         }
     }
 }
@@ -66,14 +69,10 @@ pub struct Page {
 #[derive(Debug, Clone)]
 pub enum Update {
     /// Mensaje nuevo o editado.
-    Message {
-        chat: i64,
-        message: Message,
-    },
-    Deleted {
-        chat: i64,
-        ids: Vec<i64>,
-    },
+    Message { chat: i64, message: Message },
+    /// Fuera de los canales y supergrupos, Telegram no dice de qué chat eran:
+    /// allí cada identificador es único en toda la cuenta.
+    Deleted { chat: Option<i64>, ids: Vec<i64> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +81,11 @@ pub enum SignIn {
     Done(String),
     /// Falta la contraseña de la verificación en dos pasos.
     PasswordNeeded { hint: String },
+}
+
+/// Si el identificador es de un canal o supergrupo, que numeran sus mensajes aparte.
+pub fn is_channel(chat: i64) -> bool {
+    chat < -1_000_000_000_000
 }
 
 pub trait Chunks: Send {

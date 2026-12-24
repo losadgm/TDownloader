@@ -8,7 +8,7 @@ use std::time::Duration;
 use tdl_core::{Message, Store};
 use tokio::sync::Notify;
 
-use crate::api::{ApiError, History, Telegram, Update, patiently};
+use crate::api::{ApiError, History, Telegram, Update, is_channel, patiently};
 use crate::lock;
 use crate::state::{Progress, State};
 
@@ -262,23 +262,31 @@ impl<T: Telegram> Sync<T> {
 
     /// Aplica las novedades según llegan. `changed` avisa de que hay algo nuevo
     /// que buscar. Termina si se pierde la sesión.
-    pub async fn follow(&self, changed: impl Fn()) {
+    pub async fn follow(&self, changed: impl Fn()) -> ApiError {
         loop {
             let update = match patiently(|| self.client.next_update(), |_| {}).await {
                 Ok(u) => u,
-                Err(e) => {
-                    eprintln!("se dejaron de recibir novedades: {e}");
-                    return;
-                }
+                Err(e) => return e,
             };
-            let (Update::Message { chat, .. } | Update::Deleted { chat, .. }) = update;
-            if let Err(Stop::Local(e)) = self.apply(update) {
-                eprintln!("no se pudo guardar una novedad: {e}");
-                // Ya no está al día: se recoge en otra vuelta.
-                lock(&self.live).remove(&chat);
-                self.wake.notify_one();
+            let chat = match &update {
+                Update::Message { chat, .. } => Some(*chat),
+                Update::Deleted { chat, .. } => *chat,
+            };
+            match self.apply(update) {
+                Ok(()) => changed(),
+                // Llegan novedades de todos los chats de la cuenta.
+                Err(Stop::Unselected) => {}
+                Err(Stop::Api(e)) => eprintln!("no se pudo aplicar una novedad: {e}"),
+                Err(Stop::Local(e)) => {
+                    eprintln!("no se pudo guardar una novedad: {e}");
+                    // Ya no está al día: se recoge en otra vuelta.
+                    match chat {
+                        Some(c) => drop(lock(&self.live).remove(&c)),
+                        None => lock(&self.live).clear(),
+                    }
+                    self.wake.notify_one();
+                }
             }
-            changed();
         }
     }
 
@@ -298,7 +306,21 @@ impl<T: Telegram> Sync<T> {
                     }
                 }
             }
-            Update::Deleted { chat, ids } => lock(&self.store).delete(chat, &ids)?,
+            Update::Deleted { chat, ids } => {
+                let chosen = lock(&self.state).selected()?;
+                let hit: Vec<i64> = chosen
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .filter(|&id| chat.map_or(!is_channel(id), |c| c == id))
+                    .collect();
+                if hit.is_empty() {
+                    return Err(Stop::Unselected);
+                }
+                let mut store = lock(&self.store);
+                for id in hit {
+                    store.delete(id, &ids)?;
+                }
+            }
         }
         Ok(())
     }

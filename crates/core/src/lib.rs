@@ -2,6 +2,7 @@
 //! local y busca en él. No usa la red ni sabe nada de Telegram.
 
 pub mod cards;
+mod files;
 mod issues;
 pub mod links;
 pub mod parser;
@@ -11,6 +12,7 @@ pub mod text;
 mod vocab;
 
 pub use cards::{Card, Cards, Series};
+pub use files::write_private;
 pub use issues::{Edition, Issue, Wanted};
 pub use parser::{ParsedName, Range};
 pub use search::{Cursor, Filter, Ideas, Outcome, Page, Part, ResultGroup, Searcher, Source, Tier};

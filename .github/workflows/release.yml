@@ -26,8 +26,14 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      TDL_API_ID: ${{ secrets.TDL_API_ID }}
+      TDL_API_HASH: ${{ secrets.TDL_API_HASH }}
     steps:
       - uses: actions/checkout@v7
+      - name: Están las credenciales de Telegram
+        # Sin ellas se publicaría la demostración, y sustituiría a la de verdad.
+        run: test -n "$TDL_API_ID" && test -n "$TDL_API_HASH"
       - name: La etiqueta y Cargo.toml dicen la misma versión
         if: github.ref_type == 'tag'
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml

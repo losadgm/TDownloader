@@ -3,17 +3,34 @@
 Buscador y gestor de descargas de cómics sobre tus propios chats de Telegram.
 Cliente no oficial: usa la API de Telegram, pero no pertenece a Telegram.
 
-Estado: fase 2. La aplicación completa funciona contra un Telegram simulado;
-la conexión real llega en la fase 5 del plan.
-
 ```sh
-cargo run --release -p tdownloader     # abrir la aplicación (modo demostración)
-cargo test                             # pruebas
+cargo run --release -p tdownloader                      # abrir la aplicación
+cargo run --release -p tdownloader -- --demostracion    # con chats inventados
+cargo test                                              # pruebas
 ```
 
 En la demostración vale cualquier teléfono, el código es `12345` y la contraseña
-`demo`. Los datos quedan en la carpeta de datos del usuario, bajo
-`tdownloader/demostracion`; con `--datos CARPETA` se usa otra.
+`demo`. Con `--datos CARPETA` se usa otra carpeta de datos.
+
+## Conectar con Telegram
+
+Hacen falta un `api_id` y un `api_hash`, que se sacan una sola vez en
+<https://my.telegram.org>, en «API development tools». Se ponen al compilar, en
+`credenciales.toml`, junto a este archivo. Git lo ignora.
+
+```toml
+api_id = 1234567
+api_hash = "0123456789abcdef0123456789abcdef"
+```
+
+Sin ese archivo, el programa solo ofrece la demostración. Para que también lo lleven las
+versiones que compila GitHub: `packaging/claves-a-github.sh`, que las guarda como
+secretos del repositorio sin enseñarlas.
+
+La sesión queda en la carpeta de datos, en `cuenta/telegram.sesion`, cifrada; la clave
+está en el llavero del sistema o, si no hay, en un archivo que solo puede leer tu
+usuario. Al cerrar sesión se borra. De los chats que no permiten guardar su contenido no
+se descarga nada.
 
 ## Preguntar por el argumento
 

@@ -3,13 +3,14 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use tdl_core::{FileInfo, Message};
 
 use crate::api::{
-    ApiError, ApiResult, CHUNK, ChatInfo, ChatKind, Chunks, History, Page, SignIn, Telegram, Update,
+    ApiError, ApiResult, CHUNK, ChatInfo, ChatKind, Chunks, History, Page, SignIn, Telegram,
+    Update, is_channel,
 };
 use crate::lock;
 
@@ -67,6 +68,7 @@ pub struct Sim {
     pub calls: AtomicU64,
     pending: Mutex<Vec<Update>>,
     news: AtomicU64,
+    expired: AtomicBool,
 }
 
 /// Contenido previsible: cada byte depende del mensaje y de su posición.
@@ -88,6 +90,7 @@ impl Sim {
             calls: AtomicU64::new(0),
             pending: Mutex::default(),
             news: AtomicU64::new(0),
+            expired: AtomicBool::new(false),
         }
     }
 
@@ -124,9 +127,14 @@ impl Sim {
             c.messages.retain(|m| !ids.contains(&m.id));
         }
         lock(&self.pending).push(Update::Deleted {
-            chat,
+            chat: is_channel(chat).then_some(chat),
             ids: ids.to_vec(),
         });
+    }
+
+    /// Como si se cerrara la sesión desde otro dispositivo.
+    pub fn expire(&self) {
+        self.expired.store(true, Ordering::Relaxed);
     }
 
     fn publish_news(&self) {
@@ -252,6 +260,9 @@ impl Telegram for Sim {
         let mut waited = Duration::ZERO;
         let step = Duration::from_millis(100);
         loop {
+            if self.expired.swap(false, Ordering::Relaxed) {
+                return Err(ApiError::Expired);
+            }
             {
                 let mut pending = lock(&self.pending);
                 if !pending.is_empty() {

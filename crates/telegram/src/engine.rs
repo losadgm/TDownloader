@@ -1,16 +1,18 @@
 //! Une sesión, ingesta y descargas, y ofrece a la interfaz una puerta de
 //! órdenes que nunca bloquea y un flujo de avisos.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tdl_core::Store;
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use crate::api::{ApiResult, ChatInfo, ChatKind, History, SignIn, Telegram, patiently};
+use crate::api::{ApiError, ApiResult, ChatInfo, ChatKind, History, SignIn, Telegram, patiently};
 use crate::downloads::{DownloadView, Downloads, NewDownload};
 use crate::state::{Settings, State};
 use crate::sync::{Sync, SyncStatus};
@@ -18,6 +20,8 @@ use crate::{lock, recommend};
 
 /// Archivos recientes que se miran para recomendar un chat.
 const SAMPLE: usize = 50;
+/// Descanso entre chat y chat al recomendar: una cuenta puede tener cientos.
+const BREATH: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Login {
@@ -139,7 +143,7 @@ impl<T: Telegram> Engine<T> {
         };
         let e = engine.clone();
         engine.rt.spawn(async move {
-            let waiting = |err: &crate::api::ApiError| e.emit(Event::LoginError(err.to_string()));
+            let waiting = |err: &ApiError| e.emit(Event::LoginError(err.to_string()));
             match patiently(|| e.inner.client.account(), waiting).await {
                 Ok(Some(name)) => e.enter(name),
                 Ok(None) => e.emit(Event::Login(Login::Phone)),
@@ -189,12 +193,7 @@ impl<T: Telegram> Engine<T> {
 
     /// Cierra la sesión. El índice y las descargas se conservan.
     pub fn sign_out(&self) {
-        for t in lock(&self.inner.tasks).drain(..) {
-            t.abort();
-        }
-        self.inner.downloads.pause(None);
-        lock(&self.inner.sync.live).clear();
-        lock(&self.inner.chats).clear();
+        self.halt();
         let e = self.clone();
         self.rt.spawn(async move {
             if let Err(err) = e.inner.client.sign_out().await {
@@ -206,6 +205,29 @@ impl<T: Telegram> Engine<T> {
         });
     }
 
+    /// Detiene todo lo que necesita la sesión.
+    fn halt(&self) {
+        for t in lock(&self.inner.tasks).drain(..) {
+            t.abort();
+        }
+        self.inner.downloads.pause(None);
+        lock(&self.inner.sync.live).clear();
+        lock(&self.inner.chats).clear();
+    }
+
+    /// Ya no llegarán novedades.
+    fn lost(&self, why: &ApiError) {
+        if *why == ApiError::Expired {
+            self.halt();
+            self.emit(Event::Login(Login::Phone));
+            self.emit(Event::LoginError(format!("{why}.")));
+        } else {
+            self.emit(Event::Error(format!(
+                "Se dejaron de recibir novedades: {why}"
+            )));
+        }
+    }
+
     /// Ya hay sesión: empieza todo lo que la necesita.
     fn enter(&self, name: String) {
         self.emit(Event::Login(Login::Ready(name)));
@@ -214,12 +236,14 @@ impl<T: Telegram> Engine<T> {
             self.inner.sync.clone(),
             self.inner.sync.clone(),
         );
-        let sink = self.inner.sink.clone();
+        let (sink, me) = (self.inner.sink.clone(), self.clone());
         let tasks = vec![
             self.rt.spawn(async move { e.load_chats().await }),
             self.rt.spawn(sync.run()),
-            self.rt
-                .spawn(async move { follow.follow(|| sink(Event::Changed)).await }),
+            self.rt.spawn(async move {
+                let why = follow.follow(|| sink(Event::Changed)).await;
+                me.lost(&why);
+            }),
         ];
         for old in std::mem::replace(&mut *lock(&self.inner.tasks), tasks) {
             old.abort();
@@ -243,8 +267,16 @@ impl<T: Telegram> Engine<T> {
             .into_iter()
             .map(|(id, _)| id)
             .collect();
+        let known: HashMap<i64, f32> = {
+            let state = lock(&self.inner.state);
+            let score = |i: &ChatInfo| Some((i.id, state.score(i.id).ok()??));
+            infos.iter().filter_map(score).collect()
+        };
         let rows = infos.into_iter().map(|info| ChatRow {
-            score: recommend::score(&info.title, None),
+            score: match known.get(&info.id) {
+                Some(s) => *s,
+                None => recommend::score(&info.title, None),
+            },
             selected: selected.contains(&info.id),
             info,
         });
@@ -253,6 +285,7 @@ impl<T: Telegram> Engine<T> {
 
         let mut order: Vec<(i64, String, ChatKind, f32)> = lock(&self.inner.chats)
             .iter()
+            .filter(|r| !known.contains_key(&r.info.id))
             .map(|r| (r.info.id, r.info.title.clone(), r.info.kind, r.score))
             .collect();
         // Los prometedores primero; en los privados rara vez hay un archivo de cómics.
@@ -268,10 +301,12 @@ impl<T: Telegram> Engine<T> {
             .await;
             let Ok(page) = page else { continue };
             let score = recommend::score(&title, Some(&page.messages));
+            let _ = lock(&self.inner.state).save_score(id, score);
             if let Some(r) = lock(&self.inner.chats).iter_mut().find(|r| r.info.id == id) {
                 r.score = score;
             }
             self.publish_chats(true);
+            tokio::time::sleep(BREATH).await;
         }
         self.publish_chats(false);
     }
@@ -344,6 +379,10 @@ impl<T: Telegram> Engine<T> {
                 info.title
             )));
         }
+    }
+
+    pub fn client(&self) -> &T {
+        &self.inner.client
     }
 
     pub fn settings(&self) -> Settings {
