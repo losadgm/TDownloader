@@ -10,6 +10,7 @@ mod prefs;
 mod provider;
 mod theme;
 mod ui;
+pub mod update;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -24,6 +25,7 @@ use tdl_telegram::{Engine, Sim};
 use prefs::Prefs;
 use provider::Chosen;
 pub use ui::*;
+use update::{GitHub, Hub};
 
 pub type Failure = Box<dyn std::error::Error + Send + Sync>;
 
@@ -35,6 +37,8 @@ pub struct Options {
     pub downloads: PathBuf,
     /// De dónde salen las fichas.
     pub net: Arc<dyn Net>,
+    /// De dónde salen las versiones nuevas.
+    pub hub: Arc<dyn Hub>,
 }
 
 impl Options {
@@ -49,7 +53,7 @@ impl Options {
                 }
                 _ => {
                     return Err(format!(
-                        "opción desconocida: {}\nUso: tdownloader [--datos CARPETA]",
+                        "opción desconocida: {}\nUso: tdownloader [--datos CARPETA] [--version]",
                         a.display()
                     )
                     .into());
@@ -67,6 +71,7 @@ impl Options {
         Ok(Self {
             downloads: data.join("descargas"),
             net: Arc::new(Web::default()),
+            hub: Arc::new(GitHub::new(std::env::current_exe()?)),
             data,
         })
     }
@@ -74,10 +79,19 @@ impl Options {
 
 /// Abre la ventana y no vuelve hasta que se cierra.
 pub fn run(options: Options) -> Result<(), Failure> {
+    // Tras actualizarse, preguntarlo daría el archivo que ya no existe.
+    let exe = std::env::current_exe()?;
     let running = open(options)?;
     running.app.run()?;
     if let Err(e) = running.save_layout() {
         eprintln!("TDownloader: no se pudo guardar la disposición de la ventana: {e}");
+    }
+    let again = running.app.get_restart();
+    drop(running);
+    if again {
+        std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .spawn()?;
     }
     Ok(())
 }
@@ -145,6 +159,8 @@ pub fn open(options: Options) -> Result<Running, Failure> {
         options.data.join("catalogo.clave"),
         &prefs,
     );
+    let updater = update::start(options.hub.clone(), |t| on_ui(move |ui| ui.updated(t)));
+    ui::with(|ui| ui.updates_ready(updater, options.hub));
     app.show()?;
     slint::Timer::single_shot(std::time::Duration::ZERO, || {
         ui::with(|ui| ui.check_scale())

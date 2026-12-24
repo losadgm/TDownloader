@@ -4,6 +4,7 @@ description = "Buscador y gestor de descargas de cómics sobre tus chats de Tele
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+repository.workspace = true
 
 [features]
 # Dibujar con OpenGL en lugar de la CPU: animaciones más fluidas, mucha más memoria.
@@ -22,6 +23,9 @@ slint = { version = "1.19", default-features = false, features = [
     "std", "compat-1-2", "backend-winit", "renderer-software", "accessibility",
 ] }
 tokio = { version = "1.55", features = ["rt-multi-thread", "time"] }
+sha2 = "0.11"
+notify-rust = "4"
+tempfile = "3"
 ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
 
 # Para leer el tema del escritorio; las dos venían ya con la ventana y el portal.
@@ -35,4 +39,3 @@ slint-build = "1.19"
 [dev-dependencies]
 serde_json = "1"
 png = "0.18"
-tempfile = "3"

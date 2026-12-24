@@ -46,8 +46,9 @@ autores y personajes. Lo da [Grand Comics Database](https://www.comics.org/), qu
 cataloga más de dos millones y medio de números de todo el mundo; para el manga se
 usa además MangaDex, que tiene las portadas de cada tomo.
 
-El catálogo admite 30 consultas por hora sin cuenta y 2.000 al día con una gratuita,
-que se pone en el menú, en «Catálogo de cómics». Se guarda la clave que da, no la
+El catálogo admite 30 consultas por hora sin cuenta y 2.000 al día con una gratuita
+([crear cuenta](https://www.comics.org/accounts/register/)), que se pone en el menú, en
+«Catálogo de cómics». Se guarda la clave que da, no la
 contraseña. Las portadas quedan en la carpeta de datos, en `portadas`.
 
 De Wikipedia, MangaUpdates y Open Library salen otros títulos y argumentos, que
@@ -61,6 +62,28 @@ Para ver qué cómic se cree que es cada archivo:
 ```sh
 cargo run -p tdl-metadata --example ficha -- CARPETA "Blacksad 02.cbr" "Akira 03.cbz"
 ```
+
+## Instalar y actualizar
+
+En Debian, Ubuntu y derivadas, con [`gh`](https://cli.github.com/) y la sesión iniciada:
+
+```sh
+gh release download --repo losadgm/TDownloader --pattern '*.deb' --dir /tmp
+sudo apt install /tmp/tdownloader_*_amd64.deb
+```
+
+En los demás sistemas basta con el programa suelto de cada versión.
+
+Mientras está abierta, la aplicación mira cada hora si hay versión nueva. Si la hay,
+avisa en el escritorio, y se instala al pulsar el aviso o desde el menú. Como el
+repositorio es privado, usa la sesión de `gh`; no guarda ninguna clave.
+
+## Publicar una versión
+
+1. Cambiar `version` en `Cargo.toml` y contar lo nuevo en `CHANGELOG.md`.
+2. `git commit`, `git tag vX.Y.Z` y `git push origin main vX.Y.Z`.
+
+GitHub compila y prueba en Linux, Windows y macOS, y publica solo si todo va bien.
 
 ## Partes
 

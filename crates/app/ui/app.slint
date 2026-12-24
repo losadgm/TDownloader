@@ -17,6 +17,7 @@ export enum View { search, chats }
 component MenuRow inherits Rectangle {
     in property <string> text;
     in property <image> icon;
+    in property <bool> accent;
     callback activated();
     height: max(36px, label.preferred-height + 12px);
     border-radius: 6px;
@@ -30,11 +31,11 @@ component MenuRow inherits Rectangle {
         spacing: 10px;
         VerticalLayout {
             alignment: center;
-            Icon { source: root.icon; }
+            Icon { source: root.icon; color: root.accent ? Theme.accent : Theme.window-fg; }
         }
         label := Text {
             text: root.text;
-            color: Theme.window-fg;
+            color: root.accent ? Theme.accent : Theme.window-fg;
             font-size: Theme.font-size;
             vertical-alignment: center;
             overflow: elide;
@@ -216,6 +217,13 @@ export component App inherits Window {
     in property <int> max-parallel: 8;
     in property <string> account;
     in property <string> version;
+    // Versión nueva: el texto dice lo que hace la opción del menú.
+    in property <string> update-text;
+    in property <bool> update-busy;
+    in property <bool> update-pending;
+    // Al salir hay que volver a abrir.
+    in-out property <bool> restart;
+    callback renew();
     callback set-parallel(int);
     in property <bool> hints-on: true;
     callback set-hints(bool);
@@ -460,6 +468,15 @@ export component App inherits Window {
                     }
                 }
                 Separator { y: parent.height - 1px; }
+                // Hay una versión nueva esperando en el menú.
+                if root.update-pending: Rectangle {
+                    x: parent.width - 20px;
+                    y: 11px;
+                    width: 9px;
+                    height: 9px;
+                    border-radius: 4.5px;
+                    background: Theme.accent-bg;
+                }
 
                 menu := PopupWindow {
                     x: parent.width - self.width - 10px;
@@ -549,6 +566,15 @@ export component App inherits Window {
                                 activated => {
                                     menu.close();
                                     root.open-model();
+                                }
+                            }
+                            MenuRow {
+                                text: root.update-text;
+                                icon: root.update-pending ? Icons.download : Icons.refresh;
+                                accent: root.update-pending;
+                                activated => {
+                                    menu.close();
+                                    root.renew();
                                 }
                             }
                             MenuRow {
@@ -669,6 +695,7 @@ export component App inherits Window {
                     close => { root.close-card(); }
                     visit => { root.visit-card(); }
                     reject => { root.reject-card(); }
+                    open-account => { root.open-account(); }
                 }
                 if root.panel-open && !root.card-open: DownloadsPanel {
                     width: root.panel-w;

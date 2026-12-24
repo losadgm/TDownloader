@@ -6,6 +6,8 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -13,6 +15,7 @@ use serde_json::{Value, json};
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Model, Timer};
 use tdl_metadata::{Failure, Net};
+use tdownloader::update::{Hub, Release};
 use tdownloader::{App, Fetch, Options, Phase, Stage, View};
 
 async fn sleep(ms: u64) {
@@ -168,7 +171,7 @@ async fn layout(app: &App, out: &Path) {
     click(app, w - 25.0, 26.0);
     sleep(300).await;
     save(app, out, "14-menu");
-    click(app, w - 180.0, 246.0);
+    click(app, w - 180.0, 392.0);
     sleep(300).await;
     save(app, out, "14b-acerca-de");
     click(app, 20.0, 700.0);
@@ -340,6 +343,75 @@ impl Encyclopedia {
             json!({"results": []})
         }
     }
+}
+
+/// Unas versiones publicadas que no salen de aquí.
+#[derive(Debug, Default)]
+struct Shelf {
+    version: Mutex<Option<String>>,
+    announced: Mutex<Vec<String>>,
+    broken: AtomicBool,
+}
+
+impl Hub for Shelf {
+    fn latest(&self) -> Result<Option<Release>, String> {
+        let version = self.version.lock().unwrap().clone();
+        Ok(version.map(|version| Release {
+            version,
+            file: "x".into(),
+            sum: "x".into(),
+        }))
+    }
+    fn install(&self, _: &Release) -> Result<(), String> {
+        std::thread::sleep(Duration::from_millis(200));
+        if self.broken.load(Ordering::Relaxed) {
+            return Err("La descarga ha llegado dañada. Prueba otra vez.".into());
+        }
+        Ok(())
+    }
+    fn announce(&self, version: &str, _: Box<dyn FnOnce() + Send>) {
+        self.announced.lock().unwrap().push(version.into());
+    }
+}
+
+thread_local! {
+    static HUB: RefCell<Option<std::sync::Arc<Shelf>>> = const { RefCell::new(None) };
+}
+
+/// Buscar una versión nueva, que falle al instalarla, e instalarla.
+async fn updates(app: &App, out: &Path) {
+    let hub = HUB.with_borrow(Clone::clone).unwrap();
+    assert!(!app.get_update_pending());
+    app.invoke_renew();
+    until(app, "no hay versión nueva", || {
+        app.get_toast_text().contains("última versión")
+    })
+    .await;
+    *hub.version.lock().unwrap() = Some("99.0.0".into());
+    app.invoke_renew();
+    until(app, "hay versión nueva", || app.get_update_pending()).await;
+    assert_eq!(app.get_update_text(), "Actualizar a la versión 99.0.0");
+    // Se había pedido mirarlo: no hace falta avisar en el escritorio.
+    assert!(hub.announced.lock().unwrap().is_empty());
+    click(app, 1180.0 - 25.0, 26.0);
+    sleep(300).await;
+    save(app, out, "14c-version-nueva");
+    click(app, 600.0, 600.0);
+    hub.broken.store(true, Ordering::Relaxed);
+    app.invoke_renew();
+    until(app, "falla y se puede repetir", || {
+        app.get_toast_text().contains("dañada") && !app.get_update_busy()
+    })
+    .await;
+    hub.broken.store(false, Ordering::Relaxed);
+    app.invoke_renew();
+    until(app, "la vuelve a encontrar", || app.get_update_pending()).await;
+    app.invoke_renew();
+    until(app, "versión instalada", || {
+        app.get_update_text().starts_with("Reiniciar")
+    })
+    .await;
+    assert!(!app.get_restart());
 }
 
 /// La ficha de una serie: se busca por otro título, se abre y se descarta.
@@ -664,6 +736,7 @@ async fn tour(app: App, out: PathBuf) {
     save(&app, &out, "10-filtro");
     app.invoke_pick_none();
     layout(&app, &out).await;
+    updates(&app, &out).await;
     slint::quit_event_loop().unwrap();
 }
 
@@ -674,12 +747,15 @@ fn main() {
     // Restos de una sesión anterior: se abre con ellos.
     let layout = data.path().join("ventana.conf");
     std::fs::write(&layout, "barra_ancho = 236\npanel_ancho = 401\n").unwrap();
+    let hub = std::sync::Arc::new(Shelf::default());
     let options = Options {
         data: data.path().into(),
         downloads: data.path().join("descargas"),
         net: std::sync::Arc::new(Encyclopedia),
+        hub: hub.clone(),
     };
     fake_service();
+    HUB.set(Some(hub));
     let running = tdownloader::open(options).expect("la aplicación no abre");
     assert_eq!(running.app.get_panel_width(), 401.0);
     running.app.set_panel_width(390.0);

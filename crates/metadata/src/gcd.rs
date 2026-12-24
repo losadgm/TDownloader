@@ -12,7 +12,7 @@ use crate::sources::{list, quoted, str, unique, year};
 pub const HOST: &str = "www.comics.org";
 const API: &str = "https://www.comics.org/api/v2";
 /// Los que caben en una respuesta.
-const PAGE: u32 = 200;
+pub const PAGE: u32 = 200;
 
 /// Cambia el usuario y la contraseña por una clave, que es lo que se guarda.
 pub fn login(net: &dyn Net, user: &str, password: &str) -> Result<String, Failure> {
@@ -97,19 +97,13 @@ pub fn best<'a>(all: &'a [Candidate], w: &Wanted, rejected: &[i64]) -> Option<&'
     })
 }
 
-/// Los números de una edición y dónde está hoy la portada de cada uno.
-pub fn issues(
-    net: &dyn Net,
-    e: &Edition,
-    num: Option<u32>,
-) -> Result<Vec<(Issue, String)>, Failure> {
-    let mut url = format!(
-        "{API}/issues/?series={}&page_size={PAGE}&variant_of=false",
+/// Los números de una edición y dónde está hoy la portada de cada uno. `which` elige
+/// un tramo, «&page=2», o un número, «&number=5».
+pub fn issues(net: &dyn Net, e: &Edition, which: &str) -> Result<Vec<(Issue, String)>, Failure> {
+    let url = format!(
+        "{API}/issues/?series={}&page_size={PAGE}&variant_of=false{which}",
         e.id
     );
-    if let Some(n) = num.filter(|_| e.issues > PAGE) {
-        url.push_str(&format!("&number={n}"));
-    }
     let reply = net.fetch(&url, None)?;
     Ok(list(&reply["results"]).filter_map(read_issue).collect())
 }

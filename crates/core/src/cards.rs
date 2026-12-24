@@ -182,6 +182,23 @@ impl Cards {
         Ok(series.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Los cómics de una serie que hay en los chats.
+    pub fn owned(&self, series: &str) -> Result<Vec<Wanted>> {
+        let mut all = self.conn.prepare_cached(
+            "SELECT DISTINCT name FROM items WHERE title_key = ?1 ORDER BY num LIMIT 2000",
+        )?;
+        let names = all.query_map([series], |r| r.get::<_, String>(0))?;
+        let mut seen = std::collections::HashSet::new();
+        let mut found = Vec::new();
+        for name in names {
+            let w = Wanted::of(&parser::parse(&name?));
+            if seen.insert(w.clone()) {
+                found.push(w);
+            }
+        }
+        Ok(found)
+    }
+
     pub fn asked(&self, series: &str, source: &str) -> Result<bool> {
         Ok(self
             .conn

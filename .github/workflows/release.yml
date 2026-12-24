@@ -1,0 +1,72 @@
+# Al subir una etiqueta vX.Y.Z se compila en los tres sistemas y se publica la
+# versión. La aplicación la encuentra sola.
+name: Publicar versión
+
+on:
+  push:
+    tags: ["v*"]
+  # Compila todo sin publicar nada.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # La más antigua con soporte: lo que se compila ahí funciona en las demás.
+          - { os: ubuntu-22.04, name: tdownloader-linux-x86_64 }
+          - { os: windows-latest, name: tdownloader-windows-x86_64.exe }
+          - { os: macos-latest, name: tdownloader-macos-aarch64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: La etiqueta y Cargo.toml dicen la misma versión
+        if: github.ref_type == 'tag'
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev dpkg-dev
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked -p tdownloader
+      - run: |
+          mkdir salida
+          cp "target/release/tdownloader${{ runner.os == 'Windows' && '.exe' || '' }}" "salida/${{ matrix.name }}"
+          "salida/${{ matrix.name }}" --version
+      - if: runner.os == 'Linux'
+        run: packaging/build-deb.sh && cp target/debian/*.deb salida/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: salida/*
+          if-no-files-found: error
+          retention-days: 5
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: salida
+          merge-multiple: true
+      - name: Publicar con lo que cuenta CHANGELOG.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '/^## /{on = ($2 == v)} on && !/^## /' CHANGELOG.md > notas.md
+          # Hasta que está todo subido es un borrador: así nadie encuentra media versión.
+          gh release create "$GITHUB_REF_NAME" salida/* --draft --title "TDownloader $version" --notes-file notas.md
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest

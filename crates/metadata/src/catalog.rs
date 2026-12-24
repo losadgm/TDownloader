@@ -31,7 +31,7 @@ pub enum Ask {
     /// Usuario y contraseña, para conseguir la clave. No se guardan.
     Login(String, String),
     /// Lo que se ve ahora en pantalla: hacen falta sus portadas. Si solo se está
-    /// hojeando, sin cuenta no se gastan en ello las pocas consultas que hay.
+    /// hojeando, se dejan más consultas para lo que se busque o se abra.
     Show { all: Vec<Wanted>, browsing: bool },
     /// Lo que se ha abierto: hace falta todo.
     Open(Wanted),
@@ -67,9 +67,10 @@ pub fn start(
         .name("portadas".into())
         .spawn(move || {
             let ready = std::fs::create_dir_all(&folder).and_then(|()| covers::prune(&folder));
-            if let Err(e) = ready {
+            let used = ready.unwrap_or_else(|e| {
                 eprintln!("TDownloader: no se pueden guardar portadas: {e}");
-            }
+                0
+            });
             let mut c = Catalog {
                 cards,
                 folder,
@@ -83,6 +84,9 @@ pub fn start(
                 open_at: Instant::now(),
                 show: VecDeque::new(),
                 browsing: false,
+                extras: VecDeque::new(),
+                room: covers::KEEP.saturating_sub(used),
+                candidates: HashMap::new(),
                 waiting: Vec::new(),
                 volumes: None,
                 nothing: HashSet::new(),
@@ -164,6 +168,13 @@ struct Catalog {
     open_at: Instant,
     show: VecDeque<Wanted>,
     browsing: bool,
+    /// Portadas de los demás números que se tienen de las series preguntadas: ya se
+    /// sabe dónde están, y bajarlas no gasta consultas.
+    extras: VecDeque<(Wanted, String)>,
+    /// Lo que pueden ocupar aún.
+    room: u64,
+    /// Lo que se ha respondido en esta sesión de cada título y filtro.
+    candidates: HashMap<(String, String), Vec<gcd::Candidate>>,
     /// Lo que se ve y no se pudo pedir.
     waiting: Vec<Wanted>,
     /// Portadas del último manga: se suelen pedir varios tomos seguidos.
@@ -226,12 +237,8 @@ impl Catalog {
     /// Hace una cosa y dice cuánto esperar hasta la siguiente; `None`, hasta que avisen.
     fn step(&mut self) -> tdl_core::Result<Option<Duration>> {
         // Unas cuantas consultas se guardan para lo que se abra.
-        let thrifty = self.browsing && !self.net.has_token();
-        let reserve = if thrifty {
-            f32::INFINITY
-        } else {
-            self.budget.most / 3.0
-        };
+        let part = if self.browsing { 2.0 } else { 3.0 };
+        let reserve = self.budget.most / part;
         if let Some(w) = self.open.take_if(|_| self.open_at <= Instant::now()) {
             let wait = match self.complete(&w) {
                 Ok(()) => return Ok(Some(Duration::ZERO)),
@@ -256,9 +263,16 @@ impl Catalog {
             match self.cover(&w, reserve) {
                 Ok(_) => {}
                 Err(Stop::Db(e)) => return Err(e),
-                Err(_) if thrifty => {}
                 // Las demás puede que ya se sepan o sean de otra fuente.
                 Err(_) => self.waiting.push(w),
+            }
+            return Ok(Some(Duration::ZERO));
+        }
+        if let Some((w, url)) = self.extras.pop_front() {
+            let path = covers::path(&self.folder, &w);
+            if self.room > 0 && !path.exists() && self.download(&w, &url) {
+                let size = std::fs::metadata(path).map_or(0, |m| m.len());
+                self.room = self.room.saturating_sub(size);
             }
             return Ok(Some(Duration::ZERO));
         }
@@ -299,7 +313,7 @@ impl Catalog {
             ..Wanted::default()
         };
         let found = self.edition(&w, 0.0).and_then(|e| match e {
-            Some(e) => self.list(&e, None, 0.0).map(|l| Some((e, l))),
+            Some(e) => self.list(&e, &w, 0.0).map(|l| Some((e, l))),
             None => Ok(None),
         });
         let card = match found {
@@ -335,7 +349,7 @@ impl Catalog {
         if let Some(e) = &edition {
             (self.tell)(Event::Issue(w.clone()));
             if self.cards.issue(e, w)?.is_none() {
-                self.list(e, w.num, 0.0)?;
+                self.list(e, w, 0.0)?;
             }
             if let Some(i) = self.cards.issue(e, w)?.filter(|i| !i.detailed) {
                 let id = i.id;
@@ -371,7 +385,7 @@ impl Catalog {
             return Ok(true);
         }
         if let Some(e) = self.edition(w, reserve)? {
-            let list = self.list(&e, w.num, reserve)?;
+            let list = self.list(&e, w, reserve)?;
             let known = self.cards.issue(&e, w)?.map(|i| i.id);
             // Una serie entera se representa con su primer número.
             let first = || w.num.is_none().then(|| list.first()).flatten();
@@ -510,28 +524,46 @@ impl Catalog {
         filter: &str,
         reserve: f32,
     ) -> Result<Vec<gcd::Candidate>, Stop> {
+        let what = (title.to_owned(), filter.to_owned());
+        if let Some(known) = self.candidates.get(&what) {
+            return Ok(known.clone());
+        }
         let found = self.gcd(reserve, |net| gcd::editions(net, title, filter))?;
-        Ok(found.unwrap_or_default())
+        let found = found.unwrap_or_default();
+        self.candidates.insert(what, found.clone());
+        Ok(found)
     }
 
     /// Los números de una edición, con portadas que aún se pueden bajar.
     fn list(
         &mut self,
         e: &Edition,
-        num: Option<u32>,
+        w: &Wanted,
         reserve: f32,
     ) -> Result<Vec<(Issue, String)>, Stop> {
         self.fresh.retain(|_, (at, _)| at.elapsed() < FRESH);
-        if let Some((_, list)) = self.fresh.get(&e.id) {
-            let has = |n: u32| list.iter().any(|(i, _)| i.number == n.to_string());
-            if e.issues == 1 || num.is_none_or(has) {
-                return Ok(list.clone());
-            }
+        let has = |list: &[(Issue, String)]| {
+            let number = w.num.map(|n| n.to_string());
+            e.issues == 1 || number.is_none_or(|n| list.iter().any(|(i, _)| i.number == n))
+        };
+        if let Some((_, list)) = self.fresh.get(&e.id)
+            && has(list)
+        {
+            return Ok(list.clone());
         }
-        let found = self.gcd(reserve, |net| gcd::issues(net, e, num))?;
-        let found = found.unwrap_or_default();
+        // De las largas, el tramo en el que debería estar.
+        let last = e.issues.div_ceil(gcd::PAGE).max(1);
+        let page = w.num.map_or(1, |n| n.div_ceil(gcd::PAGE).clamp(1, last));
+        let mut found = self.numbers(e, &format!("&page={page}"), reserve)?;
+        if last > 1
+            && let Some(n) = w.num
+            && !has(&found)
+        {
+            found.extend(self.numbers(e, &format!("&number={n}"), reserve)?);
+        }
         let issues: Vec<Issue> = found.iter().map(|(i, _)| i.clone()).collect();
         self.cards.save_issues(e.id, &issues)?;
+        self.gather(w, &found)?;
         let (at, list) = self
             .fresh
             .entry(e.id)
@@ -540,6 +572,34 @@ impl Catalog {
         list.retain(|(i, _)| !issues.iter().any(|n| n.id == i.id));
         list.extend(found);
         Ok(list.clone())
+    }
+
+    fn numbers(
+        &mut self,
+        e: &Edition,
+        which: &str,
+        reserve: f32,
+    ) -> Result<Vec<(Issue, String)>, Stop> {
+        let found = self.gcd(reserve, |net| gcd::issues(net, e, which))?;
+        Ok(found.unwrap_or_default())
+    }
+
+    /// Apunta las portadas de los demás números de la serie que hay en los chats.
+    fn gather(&mut self, w: &Wanted, list: &[(Issue, String)]) -> Result<(), Stop> {
+        let urls: HashMap<&str, &String> = list
+            .iter()
+            .map(|(i, url)| (i.number.as_str(), url))
+            .collect();
+        for other in self.cards.owned(&w.series)? {
+            // Con otro año puede ser otra edición.
+            let Some(number) = other.num.filter(|_| other.year == w.year && other != *w) else {
+                continue;
+            };
+            if let Some(url) = urls.get(number.to_string().as_str()) {
+                self.extras.push_back((other, (*url).clone()));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -572,7 +632,7 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::sync::Mutex;
-    use tdl_core::{Searcher, Store};
+    use tdl_core::{FileInfo, Message, Searcher, Store};
 
     #[derive(Debug, Default)]
     struct Fake {
@@ -754,14 +814,51 @@ mod tests {
     }
 
     #[test]
-    fn hojear_no_gasta_consultas() {
+    fn hojear_deja_consultas_para_lo_que_se_abra() {
         let s = setup(false);
         s.ask.send(Ask::Enable(true)).unwrap();
-        s.show(vec![blacksad(1), blacksad(2)], true);
-        assert!(s.events.recv_timeout(Duration::from_millis(300)).is_err());
-        assert!(s.asked().is_empty(), "{:?}", s.asked());
-        s.show(vec![blacksad(1)], false);
+        let unknown = |i: u32| Wanted {
+            series: format!("nada{i}"),
+            title: format!("Nada {i}"),
+            ..Wanted::default()
+        };
+        s.show((0..40).map(unknown).collect(), true);
+        std::thread::sleep(Duration::from_millis(500));
+        let spent = s.asked().len();
+        assert!((10..=14).contains(&spent), "{spent}");
+        s.ask.send(Ask::Open(blacksad(1))).unwrap();
         s.until(&Event::Cover(blacksad(1)));
+    }
+
+    #[test]
+    fn de_una_serie_llegan_las_portadas_de_todo_lo_que_hay() {
+        let s = setup(false);
+        let mut store = Store::open(&s.dir.path().join("t.db")).unwrap();
+        store.add_chat(1, "Cómics").unwrap();
+        let file = |(i, name): (i64, &str)| Message {
+            id: i,
+            file: Some(FileInfo {
+                name: name.into(),
+                size: 1,
+            }),
+            ..Message::default()
+        };
+        let all = [
+            (1, "Blacksad 01.cbr"),
+            (2, "BLACKSAD 02.cbr"),
+            (3, "Blacksad 09.cbr"),
+        ];
+        store.upsert(1, &all.map(file)).unwrap();
+        s.ask.send(Ask::Enable(true)).unwrap();
+        s.show(vec![blacksad(1)], true);
+        s.until(&Event::Cover(blacksad(2)));
+        assert!(s.has_cover(&blacksad(1)));
+        let queries = s
+            .asked()
+            .iter()
+            .filter(|a| a.contains("comics.org"))
+            .count();
+        assert_eq!(queries, 2, "{:?}", s.asked());
     }
 
     #[test]

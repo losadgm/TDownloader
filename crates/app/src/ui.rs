@@ -32,6 +32,7 @@ use crate::format::{bytes, count, duration, tidy};
 use crate::hints::{Hint, Hints};
 use crate::prefs::{MIN_HEIGHT, MIN_WIDTH, Prefs};
 use crate::provider::{Api, Chosen, Effort};
+use crate::update::{Ask as Renew, Hub, Told as Renewed};
 
 slint::include_modules!();
 
@@ -123,6 +124,10 @@ pub(crate) struct Ui {
     /// Quien completa las fichas, cuando ya está en marcha.
     cards: Option<Sender<Cards>>,
     cards_on: bool,
+    /// Quien busca versiones nuevas, y con quién se avisa de ellas.
+    updater: Option<(Sender<Renew>, Arc<dyn Hub>)>,
+    update: Update,
+
     catalog: Option<Sender<Catalog>>,
     token_file: PathBuf,
     /// El cómic cuya ficha se está viendo.
@@ -137,6 +142,16 @@ pub(crate) struct Ui {
     settle: Timer,
     /// Al teclear, menos aún: lo que se ve cambia con cada letra.
     fetch: Timer,
+}
+
+/// En qué está la versión nueva: decide qué hace la opción del menú.
+#[derive(Default, PartialEq)]
+enum Update {
+    #[default]
+    None,
+    Busy,
+    New,
+    Ready,
 }
 
 /// Cómo va la búsqueda de lo que falta de la ficha.
@@ -207,6 +222,8 @@ impl Ui {
             hushed: false,
             cards: None,
             cards_on: prefs.cards,
+            updater: None,
+            update: Update::None,
             catalog: None,
             token_file,
             seen: None,
@@ -315,6 +332,7 @@ impl Ui {
                 ui.want_covers();
             });
         });
+        app.on_renew(|| with(|ui| ui.renew()));
         app.on_open_account(|| {
             with(|ui| {
                 ui.account_status(false, Ok(""));
@@ -1075,6 +1093,91 @@ impl Ui {
         }
     }
 
+    // ---- Versiones nuevas.
+
+    pub(crate) fn updates_ready(&mut self, updater: Sender<Renew>, hub: Arc<dyn Hub>) {
+        self.updater = Some((updater, hub));
+        self.show_update(Update::None, "Buscar actualizaciones");
+    }
+
+    fn show_update(&mut self, now: Update, text: &str) {
+        self.app(|a| {
+            a.set_update_text(text.into());
+            a.set_update_busy(now == Update::Busy);
+            a.set_update_pending(matches!(now, Update::New | Update::Ready));
+        });
+        self.update = now;
+    }
+
+    /// La opción del menú: mira si la hay, la instala o vuelve a abrir con ella.
+    fn renew(&mut self) {
+        let ask = match self.update {
+            Update::Busy => return,
+            Update::None => Renew::Check,
+            Update::New => Renew::Install,
+            Update::Ready => {
+                self.app(|a| a.set_restart(true));
+                let _ = slint::quit_event_loop();
+                return;
+            }
+        };
+        if let Some((updater, _)) = &self.updater {
+            let _ = updater.send(ask);
+        }
+    }
+
+    pub(crate) fn updated(&mut self, t: Renewed) {
+        let toast = |ui: &Self, text: &str| ui.app(|a| a.invoke_show_toast(text.into()));
+        match t {
+            Renewed::Checking => {
+                self.show_update(Update::Busy, "Buscando actualizaciones…");
+                toast(self, "Buscando actualizaciones…");
+            }
+            Renewed::New { version, asked } => {
+                self.show_update(Update::New, &format!("Actualizar a la versión {version}"));
+                if asked {
+                    toast(
+                        self,
+                        &format!("Hay una versión nueva, la {version}. Se instala desde el menú."),
+                    );
+                } else if let Some((_, hub)) = &self.updater {
+                    let install = || {
+                        on_ui(|ui| {
+                            if ui.update == Update::New {
+                                ui.renew();
+                            }
+                        });
+                    };
+                    hub.announce(&version, Box::new(install));
+                }
+            }
+            Renewed::Current => {
+                self.show_update(Update::None, "Buscar actualizaciones");
+                toast(self, "Tienes la última versión.");
+            }
+            Renewed::Installing(version) => {
+                self.show_update(Update::Busy, &format!("Instalando la versión {version}…"));
+                toast(self, &format!("Descargando la versión {version}…"));
+            }
+            Renewed::Ready(version) => {
+                self.show_update(
+                    Update::Ready,
+                    &format!("Reiniciar con la versión {version}"),
+                );
+                toast(
+                    self,
+                    &format!(
+                        "Versión {version} instalada. Se usará al volver a abrir; en el menú puedes reiniciar ya."
+                    ),
+                );
+            }
+            Renewed::Failed(e) => {
+                self.show_update(Update::None, "Buscar actualizaciones");
+                toast(self, &e);
+            }
+        }
+    }
+
     // ---- Fichas.
 
     pub(crate) fn cards_ready(&mut self, cards: Sender<Cards>) {
@@ -1126,7 +1229,13 @@ impl Ui {
                 let text = "El catálogo de cómics ya no acepta la cuenta. Se puede volver a entrar desde el menú.";
                 self.app(|a| a.invoke_show_toast(text.into()));
             }
-            Told::Login(Ok(token)) => self.keep_token(Some(&token)),
+            Told::Login(Ok(token)) => {
+                self.keep_token(Some(&token));
+                // Lo que esperaba se pide ya.
+                self.quest = Quest::Going;
+                self.show_seen();
+                self.want_covers();
+            }
             Told::Login(Err(e)) => self.account_status(
                 false,
                 Err(match e {
@@ -1139,6 +1248,10 @@ impl Ui {
                 }),
             ),
         }
+    }
+
+    fn has_account(&self) -> bool {
+        self.app.upgrade().is_some_and(|a| a.get_account_active())
     }
 
     fn keep_token(&mut self, token: Option<&str>) {
@@ -1290,6 +1403,13 @@ impl Ui {
         });
     }
 
+    /// Vuelve a dibujar la ficha, si se está viendo.
+    fn show_seen(&self) {
+        if self.seen.is_some() {
+            self.show_card();
+        }
+    }
+
     fn show_card(&self) {
         let Some(w) = &self.seen else { return };
         let d = &self.details;
@@ -1308,13 +1428,17 @@ impl Ui {
             Quest::Over => String::new(),
             Quest::Until(at) => {
                 let left = at.saturating_duration_since(Instant::now()).as_secs();
-                let account = "Con una cuenta gratuita admite muchas más: está en el menú.";
-                format!(
-                    "El catálogo no admite más consultas por ahora; se volverá a intentar en {} min. {account}",
-                    left.div_ceil(60).max(1)
-                )
+                let left = left.div_ceil(60).max(1);
+                if self.has_account() {
+                    format!("El catálogo no responde. Se volverá a intentar solo en {left} min.")
+                } else {
+                    format!(
+                        "Se han gastado las 30 consultas por hora que el catálogo da sin cuenta. Seguirá solo en {left} min, o ahora mismo con una cuenta gratuita."
+                    )
+                }
             }
         };
+        card.offer = self.cards_on && !self.has_account() && matches!(self.quest, Quest::Until(_));
         if !known {
             card.missing = if !self.cards_on {
                 "Las fichas de internet están desactivadas. Se activan en el menú.".into()
@@ -1325,7 +1449,9 @@ impl Ui {
             };
         } else {
             let whole = d.issue.as_ref().is_some_and(|i| i.detailed) && d.cover.is_some();
-            if !whole {
+            if whole {
+                card.offer = false;
+            } else {
                 card.note = progress.into();
             }
             if let Some(c) = &d.card {

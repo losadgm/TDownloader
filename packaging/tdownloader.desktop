@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=TDownloader
+GenericName=Buscador de cómics en Telegram
+Comment=Busca y descarga los cómics de tus chats de Telegram
+Exec=tdownloader
+Icon=tdownloader
+Terminal=false
+Categories=Network;FileTransfer;GTK;
+Keywords=telegram;comic;cómic;manga;tebeo;descargar;
+StartupWMClass=tdownloader

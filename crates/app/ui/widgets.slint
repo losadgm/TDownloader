@@ -505,6 +505,7 @@ export component StatusPage {
     in property <string> text;
     in property <bool> busy;
     in property <string> button-text;
+    in property <image> button-icon: Icons.refresh;
     /// Segundo botón (opcional), sin icono.
     in property <string> alt-text;
     in property <length> icon-size: 72px;
@@ -549,7 +550,7 @@ export component StatusPage {
             Button {
                 text: root.button-text;
                 show-icon: true;
-                icon: Icons.refresh;
+                icon: root.button-icon;
                 clicked => { root.activated(); }
             }
             if root.alt-text != "": Button {

@@ -37,13 +37,28 @@ pub struct Issue {
 }
 
 /// Qué cómic es un archivo, según su nombre.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default)]
 pub struct Wanted {
     /// Clave del título.
     pub series: String,
     pub title: String,
     pub num: Option<u32>,
     pub year: Option<u32>,
+}
+
+/// El título puede venir escrito de varias formas: lo que cuenta es su clave.
+impl PartialEq for Wanted {
+    fn eq(&self, o: &Self) -> bool {
+        (&self.series, self.num, self.year) == (&o.series, o.num, o.year)
+    }
+}
+
+impl Eq for Wanted {}
+
+impl std::hash::Hash for Wanted {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        (&self.series, self.num, self.year).hash(h);
+    }
 }
 
 impl Wanted {

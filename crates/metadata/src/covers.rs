@@ -12,7 +12,7 @@ const WIDTH: u32 = 360;
 const HEIGHT: u32 = 560;
 const MOST: u64 = 200 << 20;
 /// Al pasarse se deja sitio de sobra, para no andar borrando siempre.
-const KEEP: u64 = 150 << 20;
+pub(crate) const KEEP: u64 = 150 << 20;
 
 /// Dónde va la portada de un cómic.
 pub fn path(folder: &Path, w: &Wanted) -> PathBuf {
@@ -82,8 +82,8 @@ fn shrink(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Quita las más antiguas si ocupan demasiado.
-pub(crate) fn prune(folder: &Path) -> std::io::Result<()> {
+/// Quita las más antiguas si ocupan demasiado, y dice cuánto ocupan las que quedan.
+pub(crate) fn prune(folder: &Path) -> std::io::Result<u64> {
     let mut all = Vec::new();
     for f in std::fs::read_dir(folder)? {
         let f = f?;
@@ -92,7 +92,7 @@ pub(crate) fn prune(folder: &Path) -> std::io::Result<()> {
     }
     let mut total: u64 = all.iter().map(|(_, len, _)| len).sum();
     if total <= MOST {
-        return Ok(());
+        return Ok(total);
     }
     all.sort_unstable();
     for (_, len, path) in all {
@@ -102,7 +102,7 @@ pub(crate) fn prune(folder: &Path) -> std::io::Result<()> {
         std::fs::remove_file(path)?;
         total -= len;
     }
-    Ok(())
+    Ok(total)
 }
 
 #[cfg(test)]

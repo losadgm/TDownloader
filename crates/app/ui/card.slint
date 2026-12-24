@@ -22,6 +22,8 @@ export struct Card {
     details: string,
     // Qué se está haciendo para completarla.
     note: string,
+    // Con una cuenta se sabría ya.
+    offer: bool,
     // Nombre del sitio de donde sale; vacío si no hay ficha.
     source: string,
     // Por qué no la hay.
@@ -50,6 +52,7 @@ export component CardPanel inherits Rectangle {
     callback close();
     callback visit();
     callback reject();
+    callback open-account();
 
     background: Theme.window-bg;
 
@@ -84,6 +87,9 @@ export component CardPanel inherits Rectangle {
                 icon-size: 56px;
                 title: root.card.title;
                 text: root.card.missing;
+                button-text: root.card.offer ? "Usar una cuenta gratuita" : "";
+                button-icon: Icons.avatar;
+                activated => { root.open-account(); }
             }
             if root.card.missing == "": Rectangle {
                 vertical-stretch: 1;
@@ -157,6 +163,15 @@ export component CardPanel inherits Rectangle {
                             color: Theme.dim-fg;
                             font-size: Theme.small-size;
                             wrap: word-wrap;
+                        }
+                        if c.offer: HorizontalLayout {
+                            alignment: start;
+                            Button {
+                                text: "Usar una cuenta gratuita";
+                                show-icon: true;
+                                icon: Icons.avatar;
+                                clicked => { root.open-account(); }
+                            }
                         }
                         if c.summary != "": Text {
                             text: c.summary;
