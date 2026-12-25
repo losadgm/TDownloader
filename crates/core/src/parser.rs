@@ -49,6 +49,8 @@ pub struct ParsedName {
     pub part: Option<u32>,
     /// El nombre dice que es la colección completa.
     pub complete: bool,
+    /// Dónde está, si el nombre no basta para saber de qué serie es: «0.cbr».
+    pub place: Option<(i64, i64)>,
 }
 
 impl ParsedName {
@@ -58,7 +60,25 @@ impl ParsedName {
     }
 
     pub fn title_key(&self) -> String {
-        key(&self.title)
+        let mut key = key(&self.title);
+        if let Some((chat, msg)) = self.place {
+            key += &format!("@{chat}_{msg}");
+        }
+        key
+    }
+
+    /// Un nombre que solo dice el número. «1984» y «52» sí son títulos.
+    fn is_bare(&self) -> bool {
+        let t = self.title.trim();
+        let mut words = t.split(|c: char| !c.is_alphabetic());
+        self.part.is_none()
+            && t.contains(|c: char| c.is_ascii_digit())
+            && words.all(|w| matches!(w, "" | "y" | "e" | "a"))
+            && !self.subtitle.contains(char::is_alphabetic)
+            && !NUMERIC.contains(&t)
+            // «1984», y «303 #003».
+            && !((t.len() == 4 || self.number().is_some())
+                && t.bytes().all(|b| b.is_ascii_digit()))
     }
 }
 
@@ -331,7 +351,10 @@ fn combine(toks: Vec<Tok>) -> Vec<Tok> {
                 let dash = matches!(toks.get(i + 1), Some(Tok::Dash));
                 let last = i + 3 == toks.len();
                 let single = range.start == range.end && r2.start == r2.end;
-                let connector = matches!(next.as_str(), "a" | "al" | "to") || (dash && last && *padded && *p2)
+                let connector = matches!(next.as_str(), "a" | "al" | "to")
+                        // «1 y 2»
+                        || (matches!(next.as_str(), "y" | "e") && r2.start == range.start + 1)
+                        || (dash && last && *padded && *p2)
                         // «001 - 025 Batman»
                         || (dash && i == 0 && !last);
                 if single && connector && range.start < r2.start && as_year(t2).is_none() {
@@ -500,6 +523,19 @@ pub fn parse(name: &str) -> ParsedName {
     p
 }
 
+/// Interpreta el nombre de un archivo que está en un mensaje. Dos «0.cbr» no son el
+/// mismo cómic.
+pub fn parse_at(name: &str, chat: i64, msg: i64) -> ParsedName {
+    let mut p = parse(name);
+    if p.is_bare() {
+        p.place = Some((chat, msg));
+        if p.number().is_none() {
+            p.issue = digits(p.title.trim()).map(Range::one);
+        }
+    }
+    p
+}
+
 /// Quita la firma del canal, «@canal», del principio o del final.
 fn unsigned(stem: &str) -> &str {
     let name = |c: char| c.is_ascii_alphanumeric() || c == '_';
@@ -541,6 +577,9 @@ pub fn parse_text(stem: &str) -> ParsedName {
         stem = rest;
     }
     let mut text = stem.replace(['_', '+'], " ");
+    // Corchetes japoneses: «｢00-10｣ Título».
+    text = text.replace(['｢', '「', '『', '【', '〔', '［'], "[");
+    text = text.replace(['｣', '」', '』', '】', '〕', '］'], "]");
     if !text.trim().contains(' ') && text.contains('.') {
         // «Superman.Red.Son.01»; las siglas («B.P.R.D.») se dejan como están.
         if text.split('.').any(|s| s.chars().count() > 1) {
@@ -603,7 +642,7 @@ pub fn parse_text(stem: &str) -> ParsedName {
     let mut issue_at = pick_issue(&toks);
     // «[Batman] 01», pero no «300 [Grupo]».
     if let ([Tok::Num { .. }], Some(_)) = (toks.as_slice(), bracket_text)
-        && stem.trim_start().starts_with(['(', '[', '{'])
+        && text.trim_start().starts_with(['(', '[', '{'])
     {
         issue_at = Some(0);
     }

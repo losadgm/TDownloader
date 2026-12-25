@@ -14,6 +14,7 @@ gpu = ["slint/renderer-femtovg"]
 tdl-core = { path = "../core" }
 tdl-metadata = { path = "../metadata" }
 tdl-telegram = { path = "../telegram" }
+base64 = "0.23"
 directories = "6"
 opener = "0.9"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }

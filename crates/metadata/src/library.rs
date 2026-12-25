@@ -1,7 +1,7 @@
 //! Catálogos abiertos a los que se puede preguntar por palabras, sin cuenta. Sirven con
 //! cualquier modelo de IA: ellos dan candidatos y él dice cuál es.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::net::{Failure, Net};
 use crate::pages::plain;
@@ -87,6 +87,27 @@ pub fn archive(net: &dyn Net, text: &str) -> Result<Vec<Hit>, Failure> {
     Ok(hits.collect())
 }
 
+/// Manga, manhwa y manhua, con portada y con los títulos en cada idioma.
+pub fn mangaupdates(net: &dyn Net, text: &str) -> Result<Vec<Hit>, Failure> {
+    let reply = net.fetch(
+        "https://api.mangaupdates.com/v1/series/search",
+        Some(&json!({"search": text, "perpage": EACH + 2})),
+    )?;
+    let hits = list(&reply["results"]).map(|r| {
+        let (of, named) = (&r["record"], str(&r["hit_title"]));
+        let facts = [str(&of["type"]), str(&of["year"]), named];
+        let facts: Vec<&str> = facts.into_iter().filter(|f| !f.is_empty()).collect();
+        let about = tidy(&plain(str(&of["description"])));
+        Hit {
+            title: str(&of["title"]).to_owned(),
+            url: str(&of["url"]).to_owned(),
+            about: format!("{}. {about}", facts.join(". ")),
+            image: of["image"]["url"]["original"].as_str().map(str::to_owned),
+        }
+    });
+    Ok(hits.collect())
+}
+
 /// Solo para saber de qué va: su imagen no suele ser la portada.
 pub fn wikipedia(net: &dyn Net, text: &str) -> Result<Vec<Hit>, Failure> {
     let url = format!(
@@ -124,6 +145,16 @@ mod tests {
             words("Spider-Man: Kraven's - Hunt (2)"),
             "Spider-Man Kraven's Hunt 2"
         );
+    }
+
+    #[test]
+    #[ignore = "sale a la red"]
+    fn responde_el_manga() {
+        let net = crate::Web::default();
+        let all = mangaupdates(&net, "Retornando del infierno").unwrap();
+        let h = all.iter().find(|h| h.title.contains("Daesung")).unwrap();
+        let cover = crate::pages::cover(&net, h.image.as_ref().unwrap());
+        println!("{h:?}\n   {:?}", cover.map(|b| b.len()));
     }
 
     #[test]

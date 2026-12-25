@@ -11,7 +11,7 @@ use crate::parser::{self, ParsedName, Range};
 use crate::text::{index_tokens, stem};
 use crate::{Error, Result, links};
 
-const SCHEMA: i64 = 8;
+const SCHEMA: i64 = 9;
 
 /// Hasta dónde llega el texto que encabeza una tanda de archivos.
 const HEADER_WINDOW: i64 = 120;
@@ -208,12 +208,16 @@ impl Store {
             drop_foreign(&tx)?;
             tx.commit()?;
         }
-        if version < 7 {
+        if version < SCHEMA {
             // Los nombres se entienden mejor, y lo que no se encontraba se busca de
             // otra manera.
             let tx = conn.transaction()?;
             reread(&tx)?;
-            tx.execute("DELETE FROM finds WHERE title = ''", [])?;
+            tx.execute(
+                "DELETE FROM finds WHERE url = ''
+                 OR title_key NOT IN (SELECT title_key FROM items)",
+                [],
+            )?;
             tx.commit()?;
         }
         if version < SCHEMA {
@@ -411,12 +415,12 @@ fn drop_text(tx: &Transaction, chat: i64, msg: i64) -> Result<()> {
 
 /// Vuelve a interpretar los nombres, y apunta los que cambian.
 fn reread(tx: &Transaction) -> Result<()> {
-    let mut all = tx.prepare("SELECT id, chat_id, name, title_key, num FROM items")?;
+    let mut all = tx.prepare("SELECT id, chat_id, name, title_key, num, msg_id FROM items")?;
     let mut changed = Vec::new();
     let mut rows = all.query([])?;
     while let Some(r) = rows.next()? {
         let name: String = r.get(2)?;
-        let p = parser::parse(&name);
+        let p = parser::parse_at(&name, r.get(1)?, r.get(5)?);
         let old: (String, Option<u32>) = (r.get(3)?, r.get(4)?);
         if old != (p.title_key(), sort_number(&p)) {
             changed.push((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, name, p));
@@ -471,7 +475,7 @@ fn write_items(tx: &Transaction, chat: i64, m: &Message) -> Result<()> {
          VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
     )?;
     for (pos, (name, url, size)) in new.iter().enumerate() {
-        let p = parser::parse(name);
+        let p = parser::parse_at(name, chat, m.id);
         let set = if url.is_none() { set_key(name) } else { None };
         let id = insert.insert(params![
             chat,

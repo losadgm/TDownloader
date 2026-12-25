@@ -363,7 +363,7 @@ impl Searcher {
         let found = stmt.query_map(range, read_row)?.map(|row| {
             let row = row?;
             Ok(Scored {
-                info: parser::parse(&row.name),
+                info: parser::parse_at(&row.name, row.chat, row.msg),
                 row,
                 tier: Tier::Series,
                 score: 0.0,
@@ -952,7 +952,7 @@ fn snippet(q: &Query, text: &str) -> String {
 /// Puntúa los candidatos nuevos y mejora los ya vistos si su contexto ayuda.
 fn collect(q: &Query, rows: Vec<Row>, near: Nearby, found: &mut HashMap<i64, Scored>) {
     for row in rows {
-        let info = parser::parse(&row.name);
+        let info = parser::parse_at(&row.name, row.chat, row.msg);
         let (tier, score) = score(q, &row, &info, near);
         let better = found
             .get(&row.id)

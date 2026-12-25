@@ -83,7 +83,8 @@ pub fn load(from: &Path, most: Option<(u32, u32)>) -> Option<Pixels> {
     })
 }
 
-fn shrink(bytes: &[u8]) -> Option<Vec<u8>> {
+/// Reduce una imagen a lo que se guarda.
+pub fn shrink(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut image = decode(bytes)?;
     if image.width() > WIDTH || image.height() > HEIGHT {
         image = image.thumbnail(WIDTH, HEIGHT);

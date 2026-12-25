@@ -1,6 +1,7 @@
 //! Nombres con los formatos habituales. Son inventados a partir de esos
 //! formatos; los reales que vayan fallando se añaden aquí.
 
+use tdl_core::Range;
 use tdl_core::parser::{ParsedName, parse};
 
 fn show(p: &ParsedName) -> String {
@@ -176,4 +177,41 @@ fn check(cases: &[(&str, &str)]) {
         .map(|(name, want, got)| format!("{name}\n  esperado: {want}\n  obtenido: {got}"))
         .collect();
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn corchetes_japoneses_y_parejas() {
+    let p = parse("｢00-10｣ Retornando del infierno.pdf");
+    assert_eq!(p.title, "Retornando del infierno");
+    assert_eq!(p.issue, Some(Range { start: 0, end: 10 }));
+    assert_eq!(parse("【81】 El faro.pdf").title, "El faro");
+    assert_eq!(
+        parse("El faro 1 y 2.cbr").issue,
+        Some(Range { start: 1, end: 2 })
+    );
+}
+
+#[test]
+fn un_numero_no_dice_de_que_serie_es() {
+    use tdl_core::parser::parse_at;
+    let zero = parse_at("0.cbr", -5, 7);
+    assert_eq!(zero.issue, Some(Range::one(0)));
+    assert_ne!(zero.title_key(), parse_at("0.cbr", -5, 90).title_key());
+    assert_ne!(
+        parse_at("1 y 2.cbr", 1, 1).title_key(),
+        parse_at("1 y 2.cbr", 1, 2).title_key()
+    );
+    for name in [
+        "52.cbr",
+        "1984.cbr",
+        "El faro 01.cbr",
+        "V.cbr",
+        "X 01.cbr",
+        "X-23 05.cbr",
+        "303 #003.cbr",
+        "L.E.G.I.O.N. '89 04.cbr",
+        "Año 1.cbr",
+    ] {
+        assert_eq!(parse_at(name, 1, 1).place, None, "{name}");
+    }
 }

@@ -38,6 +38,8 @@ pub enum Trouble {
     Web,
     /// Ha gastado la respuesta en razonar.
     Lost,
+    /// No admite imágenes.
+    Blind,
     Other(String),
 }
 
@@ -56,6 +58,7 @@ impl std::fmt::Display for Trouble {
             Self::Busy => "El modelo no admite más preguntas ahora mismo. Espera un minuto.",
             Self::Limit => "Se ha llegado al límite de gasto de este mes.",
             Self::Lost => "El modelo se ha quedado a medias. Prueba con menos razonamiento.",
+            Self::Blind => "El modelo no admite imágenes.",
             Self::Web => "No responde ninguna fuente. ¿Hay conexión?",
             Self::Other(e) => return write!(f, "El modelo no ha respondido: {e}"),
         })
@@ -156,6 +159,35 @@ pub(crate) struct Talk<'a> {
     pub effort: Effort,
     /// Que OpenRouter busque antes en internet.
     pub web: bool,
+    /// Lo que se le enseña, y qué es cada cosa.
+    pub pictures: &'a [Picture],
+}
+
+/// Una imagen JPEG con su rótulo.
+#[derive(Debug, Clone)]
+pub(crate) struct Picture {
+    pub label: String,
+    pub jpeg: Vec<u8>,
+}
+
+/// Lo que cuenta como mucho una imagen. DeepSeek no pasa de 1024:
+/// https://api-docs.deepseek.com/guides/vision (diciembre de 2026).
+const PICTURE: u64 = 1100;
+
+/// El texto solo, o con las imágenes detrás.
+fn content(t: &Talk) -> Value {
+    use base64::Engine;
+    if t.pictures.is_empty() {
+        return t.question.into();
+    }
+    let mut all = vec![json!({"type": "text", "text": t.question})];
+    for p in t.pictures {
+        let data = base64::engine::general_purpose::STANDARD.encode(&p.jpeg);
+        let url = format!("data:image/jpeg;base64,{data}");
+        all.push(json!({"type": "text", "text": p.label}));
+        all.push(json!({"type": "image_url", "image_url": {"url": url}}));
+    }
+    all.into()
 }
 
 /// Hace una pregunta, si cabe en el gasto del mes, y devuelve el mensaje de respuesta.
@@ -163,6 +195,7 @@ pub(crate) fn talk(api: &Api, meter: &Meter, t: &Talk) -> Result<Value, Trouble>
     let price = api.price();
     // Por lo alto: en español una ficha son unas cuatro letras.
     let mut input = (t.prompt.len() + t.question.len()) as u64 / 2;
+    input += PICTURE * t.pictures.len() as u64;
     let mut fixed = 0.0;
     if t.web {
         input += FOUND;
@@ -175,7 +208,7 @@ pub(crate) fn talk(api: &Api, meter: &Meter, t: &Talk) -> Result<Value, Trouble>
         "model": api.model,
         "messages": [
             {"role": "system", "content": t.prompt},
-            {"role": "user", "content": t.question},
+            {"role": "user", "content": content(t)},
         ],
         "max_tokens": held.longest,
     });
@@ -221,6 +254,10 @@ pub(crate) fn talk(api: &Api, meter: &Meter, t: &Talk) -> Result<Value, Trouble>
         Err(ureq::Error::Timeout(_)) => {}
         _ => meter.settle(&held, 0.0),
     }
+    // Cada servicio lo dice a su manera; con la clave o el saldo no tiene que ver.
+    if !t.pictures.is_empty() && matches!(reply, Ok((400 | 404 | 413 | 415 | 422 | 500 | 501, _))) {
+        return Err(Trouble::Blind);
+    }
     let reply = check(reply)?;
     let choice = &reply["choices"][0];
     match choice["message"]["content"].as_str() {
@@ -245,6 +282,7 @@ fn chat(
         patience,
         effort: api.effort,
         web: false,
+        pictures: &[],
     };
     let message = talk(api, meter, &t)?;
     Ok(message["content"].as_str().unwrap_or_default().to_owned())

@@ -2022,7 +2022,8 @@ impl Ui {
                 let mut text =
                     "No se ha encontrado nada, ni en el catálogo ni en internet.".to_owned();
                 if self.details.found().is_some() {
-                    text += " El título lo ha deducido la IA del nombre del archivo y de lo que se lee en su portada.";
+                    text +=
+                        " El título lo ha deducido la IA del nombre del archivo y de su portada.";
                 }
                 let wide = self.chosen.current().is_none_or(|a| a.engine().is_some());
                 if !wide {

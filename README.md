@@ -32,14 +32,15 @@ Es opcional, y de serie no hay ninguno. Hace tres cosas:
   le pregunta con Intro. Se le envía solo esa frase.
 - **Averiguar cómo se llama de verdad** un cómic que el catálogo no encuentra, por mal
   escrito, abreviado o traducido. Solo al abrirlo. Se le envían el título, lo que siga al
-  número, el número y el año que se leen en el nombre del archivo, y el texto de la
-  portada con la que se publicó, que a menudo dice más que el nombre. La portada la lee
-  la aplicación en el equipo, sin enviar la imagen; la primera vez baja de este
-  repositorio [los modelos](modelos/LEEME.md) que necesita, 12 MB. La ficha muestra el
+  número, el número y el año que se leen en el nombre del archivo, y la portada con la que
+  se publicó, que a menudo dice más que el nombre. Si el modelo no admite imágenes, la
+  aplicación lee en el equipo lo que pone en ella y le envía el texto; la primera vez
+  baja de este repositorio [los modelos](modelos/LEEME.md) que necesita, 12 MB. La ficha muestra el
   nombre bueno y debajo el del archivo; la lista y las descargas conservan el de Telegram.
 - **Completar la ficha** con lo que el catálogo no sepa: qué es, su portada o su
   argumento. La aplicación pregunta fuera con los nombres y las búsquedas que propone el
-  modelo, lee las páginas y se las enseña; él dice cuáles hablan de ese cómic y lo resume.
+  modelo, lee las páginas y se las enseña junto con sus portadas; él las compara con la del
+  archivo, dice cuáles hablan de ese cómic y lo resume.
   Si no hay ninguna, lo intenta otra vez con otras palabras. Las direcciones salen siempre
   de lo encontrado, y los autores, la editorial y el año valen solo si están escritos ahí.
   Se hace una vez por cómic y se puede repetir.
@@ -50,8 +51,7 @@ Buscar no depende de lo que sepa hacer el modelo:
 | --- | --- | --- |
 | DeepSeek | Toda la web, con su [API de búsqueda](https://api-docs.deepseek.com/guides/search), y los catálogos abiertos | 0,00075 $ |
 | OpenRouter | Toda la web, con su complemento, y los catálogos abiertos | Unos 0,02 $ |
-| Cualquier otro | Catálogos abiertos: Open Library, Internet Archive y Wikipedia | Nada |
-
+| Cualquier otro | Catálogos abiertos: Open Library, Internet Archive y Wikipedia; para manga, MangaUpdates | Nada |
 
 En el menú, «Modelo de IA» pide la dirección, la clave y el nombre del modelo de cualquier
 servicio compatible con la API de OpenAI, y cuánto debe razonar. Con DeepSeek:

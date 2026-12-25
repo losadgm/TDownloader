@@ -46,8 +46,16 @@ pub struct Cover {
     pub settled: bool,
     /// Es la de Telegram, y solo de este cómic.
     pub posted: bool,
-    /// Dónde está esa, o estará cuando se baje.
-    pub own: Option<PathBuf>,
+    /// Dónde está la imagen de Telegram, o estará cuando se baje.
+    pub own: Option<Own>,
+}
+
+/// La imagen con la que se publicó un cómic.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Own {
+    pub path: PathBuf,
+    /// Encabeza varios archivos: puede ser la de otro número.
+    pub shared: bool,
 }
 
 /// Sin texto se pide el catálogo.
@@ -265,18 +273,26 @@ fn cover(s: Option<&Searcher>, folder: &Path, of: &Subject, most: Option<(u32, u
             shot: None,
             settled: true,
             posted: true,
-            own: posted.clone(),
+            own: posted.clone().map(|path| Own {
+                path,
+                shared: false,
+            }),
         };
     }
     let known = known();
     let settled = known.is_some();
+    // Con la del catálogo, la compartida ya no hace falta.
+    let missing = missing.filter(|_| exact || !settled);
+    let path = posted.clone().filter(|p| missing.is_some() || p.exists());
     Cover {
         pixels: known.or_else(own),
-        // Con la del catálogo, la compartida ya no hace falta.
-        shot: missing.filter(|_| exact || !settled),
+        shot: missing,
         settled,
         posted: false,
-        own: posted.clone().filter(|_| exact),
+        own: path.map(|path| Own {
+            path,
+            shared: !exact,
+        }),
     }
 }
 

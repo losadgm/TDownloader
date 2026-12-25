@@ -528,14 +528,14 @@ fn un_indice_anterior_se_pone_al_dia() {
     old.execute_batch(
         "UPDATE items SET title_key = '1';
          INSERT INTO finds VALUES('1', 2, 0, '', '', NULL, '', '', '', 0);
-         INSERT INTO finds VALUES('2', 2, 0, 'Algo', '', NULL, '', '', '', 0);
+         INSERT INTO finds VALUES('memoriasdelfaro', 2, 0, 'Algo', '', NULL, '', '', 'https://x.es', 0);
          PRAGMA user_version = 6;",
     )
     .unwrap();
     drop(Store::open(&path).unwrap());
     let read = |sql: &str| old.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
     assert_eq!(read("SELECT title_key FROM items"), "memoriasdelfaro");
-    assert_eq!(read("SELECT group_concat(title_key) FROM finds"), "2");
+    assert_eq!(read("SELECT group_concat(title) FROM finds"), "Algo");
     let found = Searcher::open(&path).unwrap();
     let found = found.search("memorias faro", &Filter::default()).unwrap();
     assert_eq!(found.results.len(), 1);

@@ -170,7 +170,7 @@ impl Cards {
                SELECT chat_id FROM items GROUP BY chat_id
                HAVING sum(url IS NULL AND name LIKE '%.cb_') * 5 >= count(*))
              SELECT title_key, min(name) FROM items
-             WHERE title_key <> '' AND chat_id IN comics
+             WHERE title_key <> '' AND title_key NOT LIKE '%@%' AND chat_id IN comics
                AND title_key NOT IN (SELECT title_key FROM lookups WHERE source = ?1)
              GROUP BY title_key ORDER BY count(*) DESC, title_key LIMIT ?2",
         )?;
@@ -186,13 +186,19 @@ impl Cards {
     /// Los cómics de una serie que hay en los chats.
     pub fn owned(&self, series: &str) -> Result<Vec<Wanted>> {
         let mut all = self.conn.prepare_cached(
-            "SELECT DISTINCT name FROM items WHERE title_key = ?1 ORDER BY num LIMIT 2000",
+            "SELECT name, chat_id, msg_id FROM items WHERE title_key = ?1 GROUP BY name ORDER BY num LIMIT 2000",
         )?;
-        let names = all.query_map([series], |r| r.get::<_, String>(0))?;
+        let names = all.query_map([series], |r| {
+            Ok(parser::parse_at(
+                &r.get::<_, String>(0)?,
+                r.get(1)?,
+                r.get(2)?,
+            ))
+        })?;
         let mut seen = std::collections::HashSet::new();
         let mut found = Vec::new();
         for name in names {
-            let w = Wanted::of(&parser::parse(&name?));
+            let w = Wanted::of(&name?);
             if seen.insert(w.clone()) {
                 found.push(w);
             }

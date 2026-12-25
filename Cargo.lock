@@ -5736,6 +5736,7 @@ dependencies = [
 name = "tdownloader"
 version = "0.3.0"
 dependencies = [
+ "base64",
  "directories",
  "libc",
  "notify-rust",
