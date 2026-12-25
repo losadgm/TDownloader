@@ -90,7 +90,7 @@ la que se encuentre en internet, y la ficha avisa de que puede no ser la de ese 
 ### Cómo se sabe qué cómic es
 
 El nombre del archivo solo propone. Al abrir la ficha se lee por dentro el cómic, sin
-descargarlo: de un CBZ, un CBR o un PDF escaneado se piden a Telegram unos pocos megas, los
+descargarlo: de un CBZ, un CBR, un CB7 o un PDF escaneado se piden a Telegram unos pocos megas, los
 de las primeras páginas. Después se comprueba, por este orden:
 
 1. Lo que el propio archivo dice de sí mismo, si lleva un `ComicInfo.xml`.
@@ -111,8 +111,9 @@ La ficha dice cuánto hay que creerla:
 Si de un cómic hay varias copias, se comparan también entre sí. La que tenga otra portada
 queda marcada como otro cómic.
 
-No se puede mirar dentro de los enlaces, los archivos con contraseña ni los 7z. De algunos RAR
-compactos antiguos solo se saca la primera página. Lo leído queda en la carpeta de datos, en
+No se puede mirar dentro de los enlaces ni de los archivos con contraseña. De algunos RAR
+compactos antiguos solo se saca la primera página, y de un 7z compacto no se saca nada si la
+portada está demasiado lejos del principio. Lo leído queda en la carpeta de datos, en
 `portadas`, y no se vuelve a pedir.
 
 Al pulsar un cómic se ve qué número es exactamente, con su portada, fecha, páginas,

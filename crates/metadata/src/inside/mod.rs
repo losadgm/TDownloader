@@ -3,6 +3,7 @@
 
 mod pdf;
 mod rar;
+mod seven;
 mod zip;
 
 use std::collections::HashMap;
@@ -113,6 +114,8 @@ pub fn look(from: &mut dyn Bytes) -> Result<Inside> {
         zip::look(&mut w)
     } else if head.starts_with(b"Rar!\x1a\x07") {
         rar::look(&mut w)
+    } else if head.starts_with(seven::MAGIC) {
+        seven::look(&mut w)
     } else if find(&head, b"%PDF-", 0).is_some() {
         pdf::look(&mut w)
     } else {
