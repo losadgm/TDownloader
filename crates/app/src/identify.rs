@@ -13,7 +13,7 @@ use tdl_core::text::{fold, is_stopword};
 use tdl_core::{Find, Wanted};
 use tdl_metadata::library::Hit;
 use tdl_metadata::ocr::Reader;
-use tdl_metadata::{Failure, Net, covers, library, pages};
+use tdl_metadata::{Failure, Net, library, pages};
 
 use crate::assistant::{Picture, Talk, Trouble, call, check, clean, object, talk, unclear};
 use crate::finder::Own;
@@ -48,6 +48,8 @@ const SEARCHING: Duration = Duration::from_secs(30);
 const DEEPSEEK_SEARCH: f64 = 0.000_75;
 /// Resultados que se le enseñan al modelo cada vez.
 const MOST: usize = 16;
+/// De ellos, los del catálogo de manga por cada título, si puede que no lo sea.
+const MAYBE_MANGA: usize = 2;
 /// Portadas que se le enseñan para compararlas.
 const PICTURES: usize = 8;
 const FROM_WEB: usize = 7;
@@ -157,7 +159,17 @@ impl Readings {
         }
     }
 
-    fn sight(&self, api: &Api, w: &Wanted) -> Sight {
+    fn is_blind(&self, api: &Api) -> bool {
+        lock(&self.blind).contains(&(api.url.clone(), api.model.clone()))
+    }
+
+    /// Si hay portada y el modelo la puede ver.
+    fn shows(&self, api: &Api, w: &Wanted) -> bool {
+        !self.is_blind(api) && self.own(w).is_some()
+    }
+
+    /// `blind`: el modelo no admite imágenes.
+    fn sight(&self, w: &Wanted, blind: bool) -> Sight {
         let Some(Own { path, shared }) = self.own(w) else {
             return Sight::default();
         };
@@ -165,14 +177,12 @@ impl Readings {
             shared,
             ..Sight::default()
         };
-        if !lock(&self.blind).contains(&(api.url.clone(), api.model.clone())) {
+        if !blind {
             sight.image = std::fs::read(&path).ok();
         } else if let Some(text) = lock(&self.texts).get(w) {
             sight.text.clone_from(text);
-        } else if let Some(reader) = &self.reader {
-            sight.text = reader.read(&path).join(" / ");
-        }
-        if !sight.text.is_empty() {
+        } else if let Some(read) = self.reader.as_ref().and_then(|r| r.read(&path)) {
+            sight.text = read.join(" / ");
             lock(&self.texts).insert(w.clone(), sight.text.clone());
         }
         sight
@@ -186,10 +196,11 @@ impl Readings {
         (prompt, effort): (&str, Effort),
         w: &Wanted,
         rest: &str,
-        others: &[Picture],
+        mut others: &[Picture],
     ) -> Result<(Value, Sight), Trouble> {
+        let mut blind = self.is_blind(api);
         loop {
-            let sight = self.sight(api, w);
+            let sight = self.sight(w, blind);
             let question = format!("FILE\n{}\n{rest}", describe(w, &sight));
             let mut pictures = Vec::new();
             if let Some(jpeg) = sight.image.clone() {
@@ -200,10 +211,16 @@ impl Readings {
                 pictures.extend_from_slice(others);
             }
             match ask(api, meter, prompt, &question, effort, &pictures) {
-                Err(Trouble::Blind) => {
-                    lock(&self.blind).insert((api.url.clone(), api.model.clone()));
+                // Los hay que solo admiten una.
+                Err(Trouble::Blind) if !others.is_empty() => others = &[],
+                Err(Trouble::Blind) => blind = true,
+                done => {
+                    // Si tampoco contesta sin ellas, el fallo era otro.
+                    if blind && done.is_ok() {
+                        lock(&self.blind).insert((api.url.clone(), api.model.clone()));
+                    }
+                    return done.map(|v| (v, sight));
                 }
-                done => return done.map(|v| (v, sight)),
             }
         }
     }
@@ -299,11 +316,15 @@ fn ask(
     Err(trouble)
 }
 
-fn texts(v: &Value, most: usize) -> Vec<String> {
-    // Los hay que dan uno suelto en vez de una lista.
+/// Los elementos de una lista. Los hay que dan uno suelto en vez de una.
+fn several(v: &Value) -> std::slice::Iter<'_, Value> {
     let all = v.as_array().map_or(std::slice::from_ref(v), Vec::as_slice);
+    all.iter()
+}
+
+fn texts(v: &Value, most: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for t in all.iter().filter_map(clean) {
+    for t in several(v).filter_map(clean) {
         if !out.contains(&t) {
             out.push(t);
         }
@@ -343,6 +364,8 @@ pub fn search(t: &Tools, w: &Wanted, known: &[String], avoid: &[String]) -> Resu
     };
     let title = now.title.clone();
     let mut tried: Vec<String> = Vec::new();
+    // De lo preguntado, los títulos: las búsquedas llevan también autores y editoriales.
+    let mut names: Vec<String> = Vec::new();
     let mut seen: Vec<String> = avoid.to_vec();
     // Si a la primera no aparece, se prueba con otras palabras.
     for round in 0..2 {
@@ -353,14 +376,16 @@ pub fn search(t: &Tools, w: &Wanted, known: &[String], avoid: &[String]) -> Resu
             manga.extend(own.into_iter().chain(now.names.first()).cloned());
             manga.dedup();
         }
-        let mut hits = gather(t, &now, &manga)?;
-        hits.retain(|h| !seen.contains(&h.url));
-        hits.truncate(MOST);
+        // Sin buscador no queda a quién preguntar.
+        if now.names.is_empty() && manga.is_empty() && t.api.engine().is_none() {
+            break;
+        }
+        let hits = gather(t, &now, &manga, &seen)?;
         seen.extend(hits.iter().map(|h| h.url.clone()));
         tried.extend(now.names.iter().chain(&now.queries).cloned());
+        names.extend_from_slice(&now.names);
         let question = present(&title, known, &tried, &hits);
-        let sees = t.readings.sight(t.api, w).image.is_some();
-        let others = if sees {
+        let others = if t.readings.shows(t.api, w) {
             gallery(t.net, &hits)
         } else {
             Vec::new()
@@ -371,7 +396,7 @@ pub fn search(t: &Tools, w: &Wanted, known: &[String], avoid: &[String]) -> Resu
             .readings
             .ask((t.api, t.meter), how, w, &question, &others)?;
         let lead = lead(&v, &hits, &title);
-        if let Some(lead) = lead.filter(|l| akin(w, &title, &tried, &l.find.title)) {
+        if let Some(lead) = lead.filter(|l| akin(w, &title, &names, &l.find.title)) {
             return Ok(lead);
         }
         let new = |v: &Value| {
@@ -396,19 +421,20 @@ pub fn search(t: &Tools, w: &Wanted, known: &[String], avoid: &[String]) -> Resu
 
 /// Si lo elegido se llama en algo como lo que se buscaba. Para no quedarse sin respuesta,
 /// un modelo da a veces por buena otra obra del mismo autor.
-fn akin(w: &Wanted, title: &str, tried: &[String], chosen: &str) -> bool {
+fn akin(w: &Wanted, title: &str, names: &[String], chosen: &str) -> bool {
+    // «nº 5» lo llevan todos los números de todas las series.
+    const COUNT: [&str; 6] = ["no", "num", "numero", "tomo", "vol", "volumen"];
     let words = |s: &str| -> Vec<String> {
         let s = fold(s);
         let all = s.split(|c: char| !c.is_alphanumeric());
-        let all = all.filter(|w| w.chars().count() > 1 && !is_stopword(w));
+        let all = all.filter(|w| w.chars().count() > 1 && !is_stopword(w) && !COUNT.contains(w));
         // El número no dice de qué serie es.
         let all = all.filter(|w| w.contains(char::is_alphabetic) || s.trim() == *w);
         all.map(str::to_owned).collect()
     };
     let chosen = words(chosen);
-    // De lo preguntado cuentan los títulos, no lo que se añade para el buscador.
-    let names = tried.iter().filter(|t| !t.contains("cómic"));
     let known = names
+        .iter()
         .map(String::as_str)
         .chain([&*w.title, &*w.subtitle, title]);
     chosen.is_empty() || known.flat_map(words).any(|k| chosen.contains(&k))
@@ -422,10 +448,9 @@ fn gallery(net: &dyn Net, hits: &[Hit]) -> Vec<Picture> {
             .take(PICTURES)
             .map(|(i, h)| {
                 s.spawn(move || {
-                    let bytes = pages::cover(net, h.image.as_deref()?)?;
                     Some(Picture {
                         label: format!("Image of result {}:", i + 1),
-                        jpeg: covers::shrink(&bytes)?,
+                        jpeg: pages::cover(net, h.image.as_deref()?)?,
                     })
                 })
             })
@@ -436,24 +461,36 @@ fn gallery(net: &dyn Net, hits: &[Hit]) -> Vec<Picture> {
 }
 
 /// Pregunta a todos a la vez; `manga`, por qué títulos preguntar al catálogo de manga.
-/// Falla solo si nadie contesta.
-fn gather(t: &Tools, r: &Reading, manga: &[String]) -> Result<Vec<Hit>, Trouble> {
+/// `seen`: páginas que ya se han enseñado. Falla solo si nadie contesta.
+fn gather(t: &Tools, r: &Reading, manga: &[String], seen: &[String]) -> Result<Vec<Hit>, Trouble> {
     type Answer = Result<Vec<Hit>, Trouble>;
     let engine = t.api.engine();
     let open = |found: Result<Vec<Hit>, Failure>| found.map_err(|_| Trouble::Web);
     let all: Vec<Answer> = std::thread::scope(|s| {
         let mut running = Vec::new();
         if !manga.is_empty() {
-            running.push(s.spawn(move || each(manga, |n| open(library::mangaupdates(t.net, n)))));
+            // Si no consta que lo sea, que deje sitio a los demás.
+            let most = if r.manga { MOST } else { MAYBE_MANGA };
+            running.push(s.spawn(move || {
+                each(manga, |n| {
+                    let mut found = open(library::mangaupdates(t.net, n))?;
+                    found.truncate(most);
+                    Ok(found)
+                })
+            }));
         }
         for q in r.queries.iter().filter(|_| engine.is_some()) {
             running.push(s.spawn(move || web(t, q)));
         }
-        running.push(s.spawn(move || each(&r.names, |n| open(library::open_library(t.net, n)))));
-        running.push(s.spawn(move || each(&r.names, |n| open(library::archive(t.net, n)))));
-        if engine.is_none() {
+        // Con solo preguntas para un buscador, a los catálogos no hay qué decirles.
+        if !r.names.is_empty() {
+            running
+                .push(s.spawn(move || each(&r.names, |n| open(library::open_library(t.net, n)))));
+            running.push(s.spawn(move || each(&r.names, |n| open(library::archive(t.net, n)))));
+        }
+        if engine.is_none() && !r.names.is_empty() {
             // Va despacio: con otro buscador no hace falta.
-            let first = &r.names[..r.names.len().min(1)];
+            let first = &r.names[..1];
             running.push(s.spawn(move || each(first, |n| open(library::wikipedia(t.net, n)))));
         }
         let done = running.into_iter().map(|h| h.join());
@@ -466,7 +503,8 @@ fn gather(t: &Tools, r: &Reading, manga: &[String]) -> Result<Vec<Hit>, Trouble>
             Ok(found) => {
                 answered = true;
                 for h in found {
-                    if !h.title.is_empty() && !hits.iter().any(|o| o.url == h.url) {
+                    let known = seen.contains(&h.url) || hits.iter().any(|o| o.url == h.url);
+                    if !h.title.is_empty() && !known {
                         hits.push(h);
                     }
                 }
@@ -479,6 +517,8 @@ fn gather(t: &Tools, r: &Reading, manga: &[String]) -> Result<Vec<Hit>, Trouble>
     if !answered {
         return Err(Trouble::Web);
     }
+    // Solo se abren las que se van a enseñar.
+    hits.truncate(MOST);
     look_closer(t.net, &mut hits);
     Ok(hits)
 }
@@ -541,6 +581,10 @@ fn web(t: &Tools, query: &str) -> Result<Vec<Hit>, Trouble> {
     Ok(hits)
 }
 
+fn text(v: &Value) -> String {
+    v.as_str().unwrap_or_default().trim().to_owned()
+}
+
 fn deepseek(api: &Api, meter: &Meter, query: &str) -> Result<Vec<Hit>, Trouble> {
     let held = meter.hold(Price::default(), 0, LONGEST, DEEPSEEK_SEARCH);
     let held = held.ok_or(Trouble::Limit)?;
@@ -556,7 +600,6 @@ fn deepseek(api: &Api, meter: &Meter, query: &str) -> Result<Vec<Hit>, Trouble> 
     let cost = if list.is_empty() { 0.0 } else { held.dollars };
     meter.settle(&held, cost);
     check(reply)?;
-    let text = |v: &Value| v.as_str().unwrap_or_default().trim().to_owned();
     let hits = list.iter().map(|r| Hit {
         title: text(&r["title"]),
         url: text(&r["url"]),
@@ -582,7 +625,6 @@ fn openrouter(api: &Api, meter: &Meter, query: &str) -> Result<Vec<Hit>, Trouble
     };
     let message = talk(api, meter, &t)?;
     let cited = message["annotations"].as_array().into_iter().flatten();
-    let text = |v: &Value| v.as_str().unwrap_or_default().trim().to_owned();
     let hits = cited.map(|a| &a["url_citation"]).map(|c| Hit {
         title: text(&c["title"]),
         url: text(&c["url"]),
@@ -661,8 +703,7 @@ fn says(text: &str, name: &str, person: bool) -> bool {
 /// encontrado: él solo da números.
 fn lead(v: &Value, hits: &[Hit], title: &str) -> Option<Lead> {
     let chosen = |v: &Value| -> Vec<&Hit> {
-        let all = v.as_array().map_or(std::slice::from_ref(v), Vec::as_slice);
-        let places = all.iter().filter_map(whole);
+        let places = several(v).filter_map(whole);
         let places = places.filter_map(|n| usize::try_from(n).ok()?.checked_sub(1));
         places.filter_map(|i| hits.get(i)).collect()
     };
@@ -672,7 +713,7 @@ fn lead(v: &Value, hits: &[Hit], title: &str) -> Option<Lead> {
     let mut covers: Vec<String> = covers.iter().filter_map(|h| h.image.clone()).collect();
     covers.dedup();
     covers.truncate(4);
-    let summary = v["summary"].as_str().unwrap_or_default().trim();
+    let summary = text(&v["summary"]);
     // Un modelo pequeño se inventa los datos que no encuentra: solo valen los escritos.
     let written: String = found
         .iter()
@@ -709,6 +750,8 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::Arc;
+
+    use tdl_metadata::covers;
 
     use super::*;
 
@@ -1019,21 +1062,72 @@ mod tests {
     }
 
     #[test]
+    fn el_que_solo_admite_una_imagen_no_es_ciego() {
+        let (api, asked) = service(|r| {
+            if r.matches("image_url\":{").count() + r.matches("image_url\": {").count() > 1 {
+                (400, json!({"error": {"message": "at most 1 image"}}))
+            } else {
+                model(r)
+            }
+        });
+        let (dir, meter) = meter();
+        let (own, readings) = cover(dir.path());
+        let jpeg = std::fs::read(&own.path).unwrap();
+        readings.cover(&file(), Some(own));
+        let label = "Image of result 1:".to_owned();
+        let how = (CHOOSE, Effort::None);
+        let other = [Picture { label, jpeg }];
+        let (_, sight) = readings
+            .ask((&api, &meter), how, &file(), "", &other)
+            .unwrap();
+        assert!(sight.image.is_some() && !readings.is_blind(&api));
+        let last = asked.lock().unwrap().pop().unwrap();
+        assert!(last.contains("Cover of the file:") && !last.contains("Image of result 1:"));
+    }
+
+    #[test]
+    fn sin_buscador_ni_titulos_nuevos_se_queda_con_el_nombre() {
+        let (api, asked) = service(|r| {
+            if r.contains("work out which published comic") {
+                model(r)
+            } else {
+                says(json!({"found": [], "names": [], "queries": ["otra búsqueda"]}))
+            }
+        });
+        let (_dir, meter) = meter();
+        let (net, readings) = (Shop::default(), Readings::default());
+        let t = Tools {
+            api: &api,
+            meter: &meter,
+            net: &net,
+            readings: &readings,
+        };
+        let w = Wanted {
+            title: "0922".into(),
+            ..file()
+        };
+        let found = search(&t, &w, &[], &[]).unwrap();
+        assert_eq!(found.find.title, "Trazo de tiza");
+        assert_eq!(asked.lock().unwrap().len(), 2, "no se pregunta por nada");
+    }
+
+    #[test]
     fn otra_obra_no_vale() {
         let w = Wanted {
             title: "Vacaciones Carlos".into(),
             ..Wanted::default()
         };
-        let tried = ["Vacaciones", "Paracuellos Carlos Giménez cómic"].map(str::to_owned);
-        assert!(!akin(&w, "Vacaciones", &tried, "Paracuellos 3"));
-        assert!(akin(&w, "Vacaciones", &tried, "Las vacaciones"));
+        let names = ["Vacaciones".to_owned()];
+        assert!(!akin(&w, "Vacaciones", &names, "Paracuellos 3"));
+        assert!(!akin(&w, "Vacaciones nº 3", &names, "Paracuellos nº 3"));
+        assert!(akin(&w, "Vacaciones", &names, "Las vacaciones"));
         let w = Wanted {
             title: "Mata Dioses".into(),
             num: Some(5),
             ..Wanted::default()
         };
-        let tried = ["Thor: God of Thunder".to_owned()];
-        assert!(akin(&w, "", &tried, "Thor nº 5"));
+        let names = ["Thor: God of Thunder".to_owned()];
+        assert!(akin(&w, "", &names, "Thor nº 5"));
         let w = Wanted {
             title: "300".into(),
             ..Wanted::default()

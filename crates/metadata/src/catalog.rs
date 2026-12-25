@@ -508,7 +508,8 @@ impl Catalog {
         if let Some(e) = self.cards.edition(w)? {
             return Ok(Some(e));
         }
-        if self.cards.asked(&w.series, &asked(w))? {
+        // «24.cbr» no es de la serie «24».
+        if w.is_bare() || self.cards.asked(&w.series, &asked(w))? {
             return Ok(None);
         }
         let rejected = self.cards.rejected_editions(w)?;
@@ -549,7 +550,10 @@ impl Catalog {
 
     /// Si se puede preguntar al modelo por este, que no se ha encontrado.
     fn can_guess(&self, w: &Wanted) -> tdl_core::Result<bool> {
+        // De una serie hay muchas ediciones, y con solo un número no se sabe de cuál es:
+        // eso lo dice su portada, comparándola con las de internet.
         Ok(self.guess.is_some()
+            && !w.is_bare()
             && self.guess_at <= Instant::now()
             && self.cards.edition(w)?.is_none()
             && self.cards.rejected_editions(w)?.is_empty()
@@ -963,6 +967,11 @@ mod tests {
             ..Wanted::default()
         };
         s.show((0..40).map(unknown).collect(), true);
+        let start = Instant::now();
+        while s.asked().len() < 10 && start.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Y ahí se queda.
         std::thread::sleep(Duration::from_millis(500));
         let spent = s.asked().len();
         assert!((10..=14).contains(&spent), "{spent}");
@@ -1021,5 +1030,15 @@ mod tests {
             .checked_sub(Duration::from_secs(7200))
             .unwrap();
         assert!((b.left() - b.most).abs() < 0.01);
+    }
+
+    #[test]
+    fn un_numero_suelto_no_gasta_consultas() {
+        let s = setup(false);
+        s.ask.send(Ask::Enable(true)).unwrap();
+        let w = Wanted::of(&tdl_core::parser::parse_at("24.cbr", 1, 1));
+        s.ask.send(Ask::Open(w.clone())).unwrap();
+        s.until(&Event::Done(w));
+        assert!(s.net.asked.lock().unwrap().is_empty());
     }
 }

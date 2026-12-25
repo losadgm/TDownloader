@@ -31,13 +31,18 @@ pub fn posted(folder: &Path, chat: i64, msg: i64) -> PathBuf {
 
 /// Guarda una imagen recién bajada. Falso si no es una imagen.
 pub fn save(to: &Path, bytes: &[u8]) -> std::io::Result<bool> {
-    let Some(small) = shrink(bytes) else {
+    let Some(small) = decode(bytes).and_then(shrink) else {
         return Ok(false);
     };
-    let part = to.with_extension("part");
-    std::fs::write(&part, small)?;
-    std::fs::rename(part, to)?;
+    write(to, &small)?;
     Ok(true)
+}
+
+/// Escribe un archivo de una vez: nunca queda a medias.
+pub fn write(to: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let part = to.with_extension("part");
+    std::fs::write(&part, bytes)?;
+    std::fs::rename(part, to)
 }
 
 pub(crate) fn decode(bytes: &[u8]) -> Option<image::DynamicImage> {
@@ -52,12 +57,12 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<image::DynamicImage> {
     reader.decode().ok()
 }
 
-/// Si es una imagen con la forma y el tamaño de una portada, y no un logotipo.
-pub(crate) fn is_cover(bytes: &[u8]) -> bool {
-    decode(bytes).is_some_and(|i| {
-        let (w, h) = (i.width(), i.height());
-        w >= 120 && h * 10 >= w * 11 && h <= w * 2
-    })
+/// La imagen reducida, si tiene la forma y el tamaño de una portada y no de un logotipo.
+pub(crate) fn fit(bytes: &[u8]) -> Option<Vec<u8>> {
+    let image = decode(bytes)?;
+    let (w, h) = (image.width(), image.height());
+    let right = w >= 120 && h * 10 >= w * 11 && h <= w * 2;
+    right.then(|| shrink(image)).flatten()
 }
 
 /// Una portada guardada, lista para dibujar.
@@ -84,8 +89,7 @@ pub fn load(from: &Path, most: Option<(u32, u32)>) -> Option<Pixels> {
 }
 
 /// Reduce una imagen a lo que se guarda.
-pub fn shrink(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut image = decode(bytes)?;
+fn shrink(mut image: image::DynamicImage) -> Option<Vec<u8>> {
     if image.width() > WIDTH || image.height() > HEIGHT {
         image = image.thumbnail(WIDTH, HEIGHT);
     }
@@ -137,11 +141,11 @@ mod tests {
         let mut big = Vec::new();
         let image = image::RgbImage::new(1000, 1500);
         JpegEncoder::new(&mut big).encode_image(&image).unwrap();
-        assert!(is_cover(&big) && !is_cover(b"<html>"));
+        assert!(fit(&big).is_some() && fit(b"<html>").is_none());
         let mut logo = Vec::new();
         let square = image::RgbImage::new(600, 600);
         JpegEncoder::new(&mut logo).encode_image(&square).unwrap();
-        assert!(!is_cover(&logo));
+        assert!(fit(&logo).is_none());
         assert!(save(&to, &big).unwrap());
         let (w, h) = image::image_dimensions(&to).unwrap();
         assert!(w <= WIDTH && h <= HEIGHT && w >= 350, "{w}x{h}");

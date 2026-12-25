@@ -49,10 +49,9 @@ pub fn read(net: &dyn Net, url: &str) -> Option<Page> {
     })
 }
 
-/// Baja la imagen de una página, si tiene forma de portada.
+/// Baja la imagen de una página, ya reducida, si tiene forma de portada.
 pub fn cover(net: &dyn Net, image: &str) -> Option<Vec<u8>> {
-    let bytes = net.image(image).ok()?;
-    covers::is_cover(&bytes).then_some(bytes)
+    covers::fit(&net.image(image).ok()?)
 }
 
 fn about(html: &str) -> String {

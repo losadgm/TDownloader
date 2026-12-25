@@ -106,10 +106,10 @@ fn look(
     if !to.exists()
         && let Some(bytes) = lead.covers.iter().find_map(|i| pages::cover(net, i))
     {
-        let ready = std::fs::create_dir_all(&tools.folder);
-        find.cover = ready
-            .and_then(|()| covers::save(&to, &bytes))
+        std::fs::create_dir_all(&tools.folder)
+            .and_then(|()| covers::write(&to, &bytes))
             .map_err(local)?;
+        find.cover = true;
     }
     cards.save_find(w, &find).map_err(local)
 }

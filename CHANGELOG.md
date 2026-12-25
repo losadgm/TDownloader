@@ -16,7 +16,14 @@
 - La ficha muestra el nombre de verdad del cómic y debajo el de su archivo. La lista
   muestra siempre el del archivo, tal como está en Telegram.
 - Para saber qué cómic es, el modelo de IA ve su portada y la compara con las de lo que se
-  encuentra. Si no admite imágenes, se lee en el equipo lo que pone y se le cuenta. Un código como nombre ya no se toma por una serie.
+  encuentra. Si no admite imágenes, se lee en el equipo lo que pone y se le cuenta. Un código
+  como nombre ya no se toma por una serie.
+- Un archivo que se llama solo «24.cbr» va directo a su portada, sin gastar consultas del
+  catálogo.
+- Ya no se da por bueno otro cómic solo porque coincida el número, y al descartar una
+  ficha no se vuelve a buscar con el nombre descartado.
+- Al elegir un modelo o subir el límite de gasto, la ficha abierta se busca enseguida.
+- Si se cierra la sesión desde otro dispositivo, las descargas quedan en pausa.
 - Las imágenes, los vídeos y los textos sueltos ya no salen como cómics. Una imagen suelta
   sirve de portada a los archivos que la siguen.
 - Dos archivos que se llaman solo «0.cbr» ya no se toman por el mismo cómic.

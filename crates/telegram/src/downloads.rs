@@ -322,10 +322,11 @@ impl<T: Telegram> Actor<T> {
                         set_state(&self.state, i, DownloadState::Done, "");
                     }
                     Outcome::Failed(e) => set_state(&self.state, i, DownloadState::Failed, &e),
-                    // Si entretanto se pidió reanudar, ya está en cola.
-                    Outcome::Stopped if i.entry.state == DownloadState::Running => {
-                        i.entry.state = DownloadState::Queued;
+                    // Nadie la paró: no hay sesión. En cola volvería a intentarlo sin parar.
+                    Outcome::Stopped if i.entry.state == DownloadState::Running && !i.removed => {
+                        set_state(&self.state, i, DownloadState::Paused, "");
                     }
+                    // Si entretanto se pidió reanudar, ya está en cola.
                     Outcome::Stopped => {}
                 }
                 if i.removed {

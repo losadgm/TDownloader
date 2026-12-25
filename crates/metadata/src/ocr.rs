@@ -53,11 +53,11 @@ impl Reader {
     }
 
     /// Las líneas de una portada, de la letra más grande a la más pequeña. Ninguna si no
-    /// se entiende nada, o si no se puede leer.
-    pub fn read(&self, image: &Path) -> Vec<String> {
+    /// se entiende nada, y `None` si ahora no se puede leer.
+    pub fn read(&self, image: &Path) -> Option<Vec<String>> {
         let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
         if *next > Instant::now() {
-            return Vec::new();
+            return None;
         }
         // El motor se suelta al acabar: se carga en milisegundos y ocupa mucho.
         let engine = match self.engine() {
@@ -65,14 +65,11 @@ impl Reader {
             Err(e) => {
                 eprintln!("TDownloader: no se pueden leer las portadas: {e}");
                 *next = Instant::now() + REST;
-                return Vec::new();
+                return None;
             }
         };
-        std::fs::read(image)
-            .ok()
-            .and_then(|b| crate::covers::decode(&b))
-            .map(|i| lines(&engine, &i))
-            .unwrap_or_default()
+        let image = crate::covers::decode(&std::fs::read(image).ok()?)?;
+        Some(lines(&engine, &image))
     }
 
     fn engine(&self) -> Result<OcrEngine, Box<dyn std::error::Error>> {
@@ -99,10 +96,8 @@ impl Reader {
             .filter_map(|u| self.net.file(u).ok())
             .find(right);
         let new = new.ok_or("no se han podido bajar los modelos")?;
-        let part = path.with_extension("part");
         std::fs::create_dir_all(&self.folder)
-            .and_then(|()| std::fs::write(&part, &new))
-            .and_then(|()| std::fs::rename(&part, &path))
+            .and_then(|()| crate::covers::write(&path, &new))
             .map_err(|e| e.to_string())?;
         Ok(new)
     }

@@ -206,6 +206,7 @@ impl Store {
             // Las imágenes, los vídeos y demás dejan de contar como cómics.
             let tx = conn.transaction()?;
             drop_foreign(&tx)?;
+            tx.pragma_update(None, "user_version", 8)?;
             tx.commit()?;
         }
         if version < SCHEMA {
@@ -218,10 +219,8 @@ impl Store {
                  OR title_key NOT IN (SELECT title_key FROM items)",
                 [],
             )?;
+            tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
-        }
-        if version < SCHEMA {
-            conn.pragma_update(None, "user_version", SCHEMA)?;
         }
         Ok(Self { conn })
     }

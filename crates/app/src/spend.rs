@@ -100,13 +100,12 @@ impl Meter {
         self.now().0.dollars
     }
 
-    fn add(&self, dollars: f64) {
+    fn add(&self, now: &mut Month, dollars: f64) {
         if dollars == 0.0 {
             return;
         }
-        let mut now = self.now();
-        now.0.dollars = (now.0.dollars + dollars).max(0.0);
-        let saved = serde_json::to_vec(&now.0).map_err(std::io::Error::other);
+        now.dollars = (now.dollars + dollars).max(0.0);
+        let saved = serde_json::to_vec(now).map_err(std::io::Error::other);
         let saved = saved.and_then(|b| tdl_core::write_private(&self.path, &b));
         if let Err(e) = saved {
             eprintln!("TDownloader: no se pudo apuntar el gasto del modelo: {e}");
@@ -118,28 +117,26 @@ impl Meter {
     /// `fixed`: lo que cuesta además, por buscar en internet.
     pub fn hold(&self, price: Price, input: u64, longest: u32, fixed: f64) -> Option<Hold> {
         let ask = price.cost(input, 0) + fixed;
-        let (left, longest) = {
-            let now = self.now();
-            let left = now.1 - now.0.dollars - ask;
-            let fit = if price.output > 0.0 {
-                (left * 1e6 / price.output).clamp(0.0, f64::from(longest)) as u32
-            } else {
-                longest
-            };
-            (left, fit)
+        // Mirar y apartar van juntos: otra pregunta a la vez contaría con lo mismo.
+        let mut now = self.now();
+        let left = now.1 - now.0.dollars - ask;
+        let longest = if price.output > 0.0 {
+            (left * 1e6 / price.output).clamp(0.0, f64::from(longest)) as u32
+        } else {
+            longest
         };
         let free = price == Price::default() && fixed == 0.0;
         if !free && (left < 0.0 || longest < SHORTEST) {
             return None;
         }
         let dollars = price.cost(input, longest.into()) + fixed;
-        self.add(dollars);
+        self.add(&mut now.0, dollars);
         Some(Hold { dollars, longest })
     }
 
     /// Cambia lo apartado por lo que ha costado de verdad.
     pub fn settle(&self, held: &Hold, dollars: f64) {
-        self.add(dollars - held.dollars);
+        self.add(&mut self.now().0, dollars - held.dollars);
     }
 }
 

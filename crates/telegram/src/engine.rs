@@ -20,9 +20,9 @@ use crate::{lock, recommend};
 
 /// Archivos recientes que se miran para recomendar un chat.
 const SAMPLE: usize = 50;
-/// Descanso entre chat y chat al recomendar: una cuenta puede tener cientos.
 /// Imágenes que se piden de una vez.
 const SHOTS: usize = 8;
+/// Descanso entre chat y chat al recomendar: una cuenta puede tener cientos.
 const BREATH: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq)]

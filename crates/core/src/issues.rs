@@ -73,6 +73,11 @@ impl Wanted {
             year: p.year,
         }
     }
+
+    /// Su nombre es solo un número: por él no se puede saber de qué serie es.
+    pub fn is_bare(&self) -> bool {
+        self.series.contains('@')
+    }
 }
 
 pub(crate) const TABLES: &str = "

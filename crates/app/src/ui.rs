@@ -150,6 +150,8 @@ pub(crate) struct Ui {
     seen_file: String,
     /// En qué está ahora: una cosa cada vez.
     looking: Option<Wanted>,
+    /// Serie cuya ficha se ha descartado y aún no se ha quitado.
+    rejected: Option<String>,
     /// Por qué no se ha podido buscar lo que se ve.
     failed: Option<Trouble>,
     /// Portadas de la lista que ya se han mirado, las haya o no.
@@ -329,6 +331,7 @@ impl Ui {
             readings,
             seen_file: String::new(),
             looking: None,
+            rejected: None,
             failed: None,
             thumbs: HashMap::new(),
             asked: HashSet::new(),
@@ -682,7 +685,11 @@ impl Ui {
             Found::Card(w, details) => {
                 if self.is_seen(&w) {
                     self.details = *details;
-                    self.readings.cover(&w, self.details.cover.own.clone());
+                    // Una que ya se sabe que no llega no se espera.
+                    let missing = self.details.cover.shot;
+                    let missing = missing.is_some_and(|s| self.arrived.contains(&(s.chat, s.msg)));
+                    let own = self.details.cover.own.clone().filter(|_| !missing);
+                    self.readings.cover(&w, own);
                     self.reading = self.reading.saturating_sub(1);
                     self.research();
                     self.show_card();
@@ -960,6 +967,7 @@ impl Ui {
             self.show_advice();
         }
         self.offer_guess();
+        self.resume_research();
         let saved = self.chosen.save(&self.chosen_file);
         self.model_status(
             false,
@@ -1067,6 +1075,7 @@ impl Ui {
         self.show_advice();
         self.show_hints();
         self.offer_guess();
+        self.resume_research();
         self.chosen.save(&self.chosen_file)
     }
 
@@ -1471,8 +1480,10 @@ impl Ui {
             }
             Told::Login(Ok(token)) => {
                 self.keep_token(Some(&token));
-                // Lo que esperaba se pide ya.
-                self.quest = Quest::Going;
+                // Lo que esperaba se pide ya. De lo terminado no habrá más avisos.
+                if matches!(self.quest, Quest::Until(_)) {
+                    self.quest = Quest::Going;
+                }
                 self.show_seen();
                 self.want_covers();
             }
@@ -1516,6 +1527,7 @@ impl Ui {
 
     /// Hay algo nuevo de una serie, o se ha descartado lo que tenía.
     pub(crate) fn card_changed(&mut self, series: &str) {
+        self.rejected.take_if(|r| r == series);
         let seen = self.seen.as_ref();
         if let Some(s) = seen.filter(|s| s.wanted.series == series).cloned() {
             self.ask_card(&s.wanted);
@@ -1613,6 +1625,10 @@ impl Ui {
         let (Some(seen), Some(tx)) = (&self.seen, &self.research) else {
             return;
         };
+        // Se buscaría con el nombre que se acaba de descartar.
+        if self.rejected.as_ref() == Some(&seen.wanted.series) {
+            return;
+        }
         let Some(api) = self.chosen.current() else {
             return;
         };
@@ -1637,8 +1653,17 @@ impl Ui {
         });
     }
 
+    /// Se ha cambiado el modelo o su límite: lo que se ve se puede buscar ya.
+    fn resume_research(&mut self) {
+        self.failed.take_if(|why| why.needs_setup());
+        self.research();
+        self.show_card();
+    }
+
     pub(crate) fn researched(&mut self, told: Researched) {
-        self.looking = None;
+        // Puede ser de uno anterior, con otro todavía pendiente.
+        let (Researched::Done(of) | Researched::Failed(of, _)) = &told;
+        self.looking.take_if(|w| w == of);
         self.show_spent();
         match told {
             Researched::Done(w) => {
@@ -1693,6 +1718,7 @@ impl Ui {
         } else if let Some(card) = &self.details.card {
             let source = card.source.clone();
             self.forget_find(&w, true);
+            self.rejected = self.cards.is_some().then(|| w.series.clone());
             self.tell_cards(Cards::Reject {
                 series: w.series,
                 source,
@@ -1772,7 +1798,9 @@ impl Ui {
                 items: t.items.clone(),
             })
             .collect();
-        let card = self.details.cover.shot.as_ref().is_some_and(here);
+        // La ficha que se está leyendo puede no haberla visto llegar.
+        let card = self.details.cover.shot.as_ref().is_some_and(here)
+            || (self.reading > 0 && !keep.is_empty());
         let _ = self.finder.send(Ask::Keep(keep));
         let _ = self.finder.send(Ask::Covers(again));
         if card && let Some(w) = self.seen.as_ref().map(|s| s.wanted.clone()) {
@@ -2459,7 +2487,6 @@ fn download_row(d: &DownloadView) -> Download {
     }
 }
 
-/// Cambia solo las filas distintas, para no redibujar la lista entera.
 fn number(n: Option<u32>) -> String {
     n.map(|n| n.to_string()).unwrap_or_default()
 }
@@ -2470,6 +2497,7 @@ fn join<const N: usize>(parts: [&str; N], with: &str) -> SharedString {
     some.join(with).into()
 }
 
+/// Cambia solo las filas distintas, para no redibujar la lista entera.
 fn sync_model<T: PartialEq + Clone + 'static>(model: &VecModel<T>, new: Vec<T>) {
     while model.row_count() > new.len() {
         model.remove(model.row_count() - 1);
