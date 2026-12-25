@@ -11,8 +11,12 @@
   catálogo.
 - El modelo de IA reconoce también títulos que no aparecen en el catálogo, por mal
   escritos o traducidos.
-- Al abrir un cómic que no está en el catálogo, o que no tiene portada o argumento, el
-  modelo de IA lo busca en internet. Solo gasta en lo que se abre.
+- Al abrir un cómic que no está en el catálogo, o que no tiene portada o argumento, se
+  busca en internet con ayuda del modelo de IA, sea cual sea. Solo gasta en lo que se abre.
+- La ficha muestra el nombre de verdad del cómic y debajo el de su archivo. La lista
+  muestra siempre el del archivo, tal como está en Telegram.
+- Se entienden mejor los nombres que empiezan por un puesto, un intervalo o una fecha, y
+  los firmados con «@canal». El índice que ya hubiera se pone al día al abrir.
 - La ficha y las descargas tienen cada una su botón, y se alterna entre ellas.
 - La barra de la lista mide desde el principio todo lo que hay, y se puede saltar a
   cualquier parte: lo de alrededor se lee antes de llegar.

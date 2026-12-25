@@ -201,6 +201,7 @@ fn cada_archivo_con_su_edicion_y_su_numero() {
         title: "Blacksad".into(),
         num,
         year,
+        ..Wanted::default()
     };
     let norma = Edition {
         id: 7,

@@ -8,7 +8,10 @@ import { Button, ButtonKind, Icon, StatusPage, KeyScroll, ScrollArea, ScrollZone
 export enum Offer { none, account, model, retry }
 
 export struct Card {
+    // El de verdad, si se sabe.
     title: string,
+    // Cómo se llama en Telegram.
+    file: string,
     // Número y título de ese número.
     issue: string,
     // De qué edición es.
@@ -105,7 +108,7 @@ export component CardPanel inherits Rectangle {
                 icon: Icons.comic;
                 icon-size: 56px;
                 title: root.card.title;
-                text: root.card.missing;
+                text: root.card.file + "\n\n" + root.card.missing;
                 button-text: root.offer-text;
                 button-icon: root.offer-icon;
                 activated => { root.accept(); }
@@ -164,6 +167,14 @@ export component CardPanel inherits Rectangle {
                                     wrap: word-wrap;
                                 }
                                 Text {
+                                    text: c.file;
+                                    color: Theme.dim-fg;
+                                    font-size: Theme.small-size;
+                                    // Sin espacios no hay por dónde partirlo, y ensancharía la ficha.
+                                    min-width: 0px;
+                                    wrap: word-wrap;
+                                }
+                                if c.origin != "": Text {
                                     text: c.origin;
                                     color: Theme.dim-fg;
                                     font-size: Theme.small-size;

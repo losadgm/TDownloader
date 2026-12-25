@@ -89,23 +89,13 @@ impl Api {
         host(&self.url).unwrap_or_default()
     }
 
-    /// Con qué puede buscar en internet, si puede.
+    /// Con qué puede buscar en toda la web, si puede.
     pub fn engine(&self) -> Option<Engine> {
         self.engine.or(match self.host() {
             "api.deepseek.com" => Some(Engine::Deepseek),
             "openrouter.ai" => Some(Engine::Openrouter),
             _ => None,
         })
-    }
-
-    /// El que se usa para buscar, con la misma cuenta. En DeepSeek solo sabe uno.
-    pub fn searcher(&self) -> Self {
-        let mut api = self.clone();
-        if self.host() == "api.deepseek.com" && !self.model.contains("flash") {
-            api.model = "deepseek-flash".into();
-            api.price = None;
-        }
-        api
     }
 
     /// Está en este equipo o en la red de casa.
@@ -329,10 +319,8 @@ mod tests {
         };
         let pro = api("https://api.deepseek.com", "deepseek-v4-pro");
         assert_eq!(pro.engine(), Some(Engine::Deepseek));
-        assert_eq!(pro.searcher().model, "deepseek-flash");
         let other = api("https://openrouter.ai/api/v1", "a/b:free");
         assert_eq!(other.engine(), Some(Engine::Openrouter));
-        assert_eq!(other.searcher().model, "a/b:free");
         assert_eq!(api("http://localhost:11434/v1", "x").engine(), None);
     }
 

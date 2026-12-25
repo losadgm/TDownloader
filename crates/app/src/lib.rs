@@ -6,6 +6,7 @@ mod assistant;
 mod finder;
 mod format;
 mod hints;
+mod identify;
 mod prefs;
 mod provider;
 mod research;
@@ -190,13 +191,15 @@ pub fn open(options: Options) -> Result<Running, Failure> {
     let meter = Meter::open(&options.data.join("gasto.json"), chosen.limit);
     let meter = Arc::new(meter);
     let spending = meter.clone();
+    let readings = Arc::new(identify::Readings::default());
+    let read = readings.clone();
     let assistant = assistant::start(meter.clone(), |a| on_ui(move |ui| ui.assisted(a)));
     Ui::install(
         &app,
         slot.clone(),
         finder.clone(),
         assistant,
-        (chosen, models, meter),
+        (chosen, models, meter, readings),
         options.data.join("catalogo.clave"),
         &prefs,
     );
@@ -229,6 +232,7 @@ pub fn open(options: Options) -> Result<Running, Failure> {
                     folder: covers.clone(),
                     net: net.clone(),
                     meter: spending,
+                    readings: read,
                 };
                 match research::start(&index, tools, |t| on_ui(move |ui| ui.researched(t))) {
                     Ok(r) => on_ui(move |ui| ui.research = Some(r)),

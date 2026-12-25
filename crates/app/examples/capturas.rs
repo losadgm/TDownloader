@@ -285,6 +285,12 @@ impl Net for Encyclopedia {
         if url.contains("comics.org") {
             return Ok(Self::catalogue(url));
         }
+        if url.contains("openlibrary.org/search.json?limit=4") && url.contains("Akira") {
+            return Ok(
+                json!({"docs": [{"key": "/works/OL1W", "title": "Akira", "cover_i": 7,
+                "author_name": ["Katsuhiro Otomo"], "publisher": ["Norma Editorial"]}]}),
+            );
+        }
         if !url.contains("es.wikipedia.org") || !url.contains("Hijo%20Rojo") {
             return Ok(json!({}));
         }
@@ -558,7 +564,13 @@ async fn internet(app: &App, out: &Path) {
     let c = app.get_card();
     assert_eq!(
         (c.title.as_str(), c.source.as_str()),
-        ("Akira", "tienda.ejemplo.com")
+        ("Akira nº 1", "openlibrary.org")
+    );
+    let listed = app.get_rows().row_data(0).unwrap().title;
+    assert_eq!(c.file, listed, "debajo va el nombre del archivo");
+    assert!(
+        listed.starts_with("Akira") && listed.contains('.'),
+        "{listed}"
     );
     assert_eq!(
         (c.authors.as_str(), c.note.as_str()),
@@ -585,7 +597,7 @@ async fn internet(app: &App, out: &Path) {
     save(app, out, "6n-descargas");
     click(app, x - 80.0, 26.0);
     assert!(app.get_panel_open() && app.get_card_open(), "la ficha");
-    assert_eq!(app.get_card().title, "Akira", "la ficha se olvida");
+    assert_eq!(app.get_card().title, "Akira nº 1", "la ficha se olvida");
     click(app, x - 80.0, 26.0);
     assert!(!app.get_panel_open(), "no se cierra");
     click(app, x - 80.0, 26.0);
@@ -599,10 +611,13 @@ async fn internet(app: &App, out: &Path) {
     sleep(100).await;
     save(app, out, "6o-nada");
     app.invoke_look_again();
+    // La página descartada no se vuelve a proponer: queda el nombre.
     until(app, "se busca otra vez", || {
-        !app.get_card().source.is_empty()
+        missing("deducido la IA") && app.get_card().title == "Akira nº 1"
     })
     .await;
+    sleep(100).await;
+    save(app, out, "6p-solo-el-nombre");
     assert_eq!(SEARCHES.load(Ordering::Relaxed), 2);
     app.invoke_model_drop();
     app.invoke_set_cards(false);
@@ -710,7 +725,12 @@ fn fake_service() {
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
     let answer = r#"{"choices":[{"message":{"content":"{\"obras\":[{\"original\":\"Superman: Red Son\",\"es\":\"Superman: Hijo Rojo\"}],\"palabras\":[]}"}}]}"#;
-    let web = r#"{"choices":[{"message":{"content":"{\"title\":\"Akira\",\"publisher\":\"Norma Editorial\",\"year\":2019,\"authors\":[\"Katsuhiro Otomo\"],\"summary\":\"Neo-Tokio, 2019. Una banda de moteros se cruza con un experimento militar que despierta en uno de ellos un poder imposible de contener.\",\"pages\":[\"https://tienda.ejemplo.com/akira\"]}","server_tool_calls":[{"calls":[{"sources":[{"url":"https://tienda.ejemplo.com/akira"}]}]}]}}]}"#;
+    let said = |v: Value| json!({"choices": [{"message": {"content": v.to_string()}}]}).to_string();
+    let read = said(json!({"title": "Akira nº 1", "names": ["Akira"], "queries": []}));
+    let web = said(json!({"found": [1], "covers": [1], "title": "Akira nº 1",
+        "publisher": "Norma Editorial", "year": 2019, "authors": ["Katsuhiro Otomo"],
+        "summary": "Neo-Tokio, 2019. Una banda de moteros se cruza con un experimento militar \
+                    que despierta en uno de ellos un poder imposible de contener."}));
     let models = r#"{"data":[{"id":"modelo-grande"},{"id":"modelo-mini","reasoning":{"supported_efforts":["low","none"]}}]}"#;
     std::thread::spawn(move || {
         for stream in server.incoming() {
@@ -723,12 +743,14 @@ fn fake_service() {
                 got.extend_from_slice(&buf[..n]);
             }
             let list = got.starts_with(b"GET /v1/models");
-            let search = b"deepseek_web_search";
+            let has = |what: &[u8]| got.windows(what.len()).any(|w| w == what);
             let body = if list {
                 models
-            } else if got.windows(search.len()).any(|w| w == search) {
+            } else if has(b"work out which published comic") {
+                &read
+            } else if has(b"complete the record of a comic") {
                 SEARCHES.fetch_add(1, Ordering::Relaxed);
-                web
+                &web
             } else {
                 answer
             };

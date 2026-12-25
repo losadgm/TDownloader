@@ -1,6 +1,7 @@
 //! El hilo que busca en internet, con el modelo de IA, lo que el catálogo no sabe de un
 //! cómic que se ha abierto. Cada uno se busca una vez y se guarda lo que salga.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -8,15 +9,16 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use tdl_core::{Cards, Find, Wanted};
 use tdl_metadata::{Net, covers, pages};
 
-use crate::assistant::{self, Trouble};
+use crate::assistant::Trouble;
+use crate::identify::{self, Readings};
 use crate::provider::Api;
 use crate::spend::Meter;
 
 pub enum Ask {
     Look {
         wanted: Wanted,
-        /// Cómo lo llama el catálogo, si lo conoce.
-        known: String,
+        /// Cómo lo llama el catálogo, si lo conoce: edición, número, editorial y año.
+        known: Vec<String>,
         api: Api,
     },
     /// No es ese. Con `again`, se podrá volver a buscar.
@@ -33,6 +35,7 @@ pub struct Tools {
     pub folder: PathBuf,
     pub net: Arc<dyn Net>,
     pub meter: Arc<Meter>,
+    pub readings: Arc<Readings>,
 }
 
 pub fn start(
@@ -50,16 +53,29 @@ pub fn start(
 }
 
 fn run(rx: &Receiver<Ask>, cards: &Cards, tools: &Tools, tell: &dyn Fn(Told)) {
+    // Lo que se ha descartado a mano en esta sesión, para no volver a proponerlo.
+    let mut avoid: HashMap<Wanted, Vec<String>> = HashMap::new();
     while let Ok(ask) = rx.recv() {
         let done = match ask {
-            Ask::Look { wanted, known, api } => match look(cards, tools, &api, &wanted, &known) {
-                Ok(()) => Told::Done(wanted),
-                Err(e) => Told::Failed(wanted, e),
-            },
-            Ask::Drop { wanted, again } => match drop_find(cards, tools, &wanted, again) {
-                Ok(()) => Told::Done(wanted),
-                Err(e) => Told::Failed(wanted, local(e)),
-            },
+            Ask::Look { wanted, known, api } => {
+                let not = avoid.get(&wanted).map_or(&[][..], Vec::as_slice);
+                match look(cards, tools, &api, &wanted, &known, not) {
+                    Ok(()) => Told::Done(wanted),
+                    Err(e) => Told::Failed(wanted, e),
+                }
+            }
+            Ask::Drop { wanted, again } => {
+                tools.readings.forget(&wanted);
+                match drop_find(cards, tools, &wanted, again) {
+                    Ok(url) => {
+                        if !again && !url.is_empty() {
+                            avoid.entry(wanted.clone()).or_default().push(url);
+                        }
+                        Told::Done(wanted)
+                    }
+                    Err(e) => Told::Failed(wanted, local(e)),
+                }
+            }
         };
         tell(done);
     }
@@ -69,32 +85,45 @@ fn local(e: impl std::fmt::Display) -> Trouble {
     Trouble::Other(format!("no se pudo guardar, {e}"))
 }
 
-fn look(cards: &Cards, tools: &Tools, api: &Api, w: &Wanted, known: &str) -> Result<(), Trouble> {
-    let lead = assistant::search(api, &tools.meter, w, known)?;
-    let mut find = Find::default();
-    if let Some(lead) = lead {
-        find = lead.find;
-        let to = covers::path(&tools.folder, w);
-        if !to.exists() {
-            let net = &*tools.net;
-            let bytes = lead.pages.iter().find_map(|p| pages::cover(net, p));
-            if let Some(bytes) = bytes {
-                let saved =
-                    std::fs::create_dir_all(&tools.folder).and_then(|()| covers::save(&to, &bytes));
-                find.cover = saved.map_err(local)?;
-            }
-        }
+fn look(
+    cards: &Cards,
+    tools: &Tools,
+    api: &Api,
+    w: &Wanted,
+    known: &[String],
+    avoid: &[String],
+) -> Result<(), Trouble> {
+    let net = &*tools.net;
+    let with = identify::Tools {
+        api,
+        meter: &tools.meter,
+        net,
+        readings: &tools.readings,
+    };
+    let lead = identify::search(&with, w, known, avoid)?;
+    let mut find = lead.find;
+    let to = covers::path(&tools.folder, w);
+    if !to.exists()
+        && let Some(bytes) = lead.covers.iter().find_map(|i| pages::cover(net, i))
+    {
+        let ready = std::fs::create_dir_all(&tools.folder);
+        find.cover = ready
+            .and_then(|()| covers::save(&to, &bytes))
+            .map_err(local)?;
     }
     cards.save_find(w, &find).map_err(local)
 }
 
-fn drop_find(cards: &Cards, tools: &Tools, w: &Wanted, again: bool) -> tdl_core::Result<()> {
-    if cards.find(w)?.is_some_and(|f| f.cover) {
+/// Olvida lo encontrado y dice de qué página era.
+fn drop_find(cards: &Cards, tools: &Tools, w: &Wanted, again: bool) -> tdl_core::Result<String> {
+    let old = cards.find(w)?.unwrap_or_default();
+    if old.cover {
         let _ = std::fs::remove_file(covers::path(&tools.folder, w));
     }
     if again {
-        cards.forget_find(w)
+        cards.forget_find(w)?;
     } else {
-        cards.save_find(w, &Find::default())
+        cards.save_find(w, &Find::default())?;
     }
+    Ok(old.url)
 }

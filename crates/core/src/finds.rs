@@ -6,7 +6,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::Result;
 use crate::issues::Wanted;
 
-/// Sin título, se buscó y no había nada.
+/// Sin título, se buscó y no había nada; sin dirección, el título lo ha deducido el
+/// modelo del nombre del archivo.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Find {
     pub title: String,

@@ -31,6 +31,7 @@ use crate::assistant::{self, Answer, Trouble};
 use crate::finder::{Ask, Cover, Details, Found, Request, Subject};
 use crate::format::{bytes, count, duration, tidy};
 use crate::hints::{Hint, Hints};
+use crate::identify::Readings;
 use crate::prefs::{MIN_HEIGHT, MIN_WIDTH, Prefs};
 use crate::provider::{Api, Chosen, Effort};
 use crate::research::{Ask as Research, Told as Researched};
@@ -144,6 +145,9 @@ pub(crate) struct Ui {
     reading: u32,
     /// Quien busca en internet lo que el catálogo no sabe.
     pub(crate) research: Option<Sender<Research>>,
+    readings: Arc<Readings>,
+    /// Cómo se llama en Telegram lo que se está viendo.
+    seen_file: String,
     /// En qué está ahora: una cosa cada vez.
     looking: Option<Wanted>,
     /// Por qué no se ha podido buscar lo que se ve.
@@ -236,6 +240,11 @@ struct Thumb {
     posted: bool,
 }
 
+/// Cómo se llama en Telegram.
+fn file_name(s: Option<&Source>) -> &str {
+    s.and_then(|s| s.parts.first()).map_or("", |p| &p.name)
+}
+
 fn subject(r: &ResultGroup) -> Subject {
     let parts = r.sources.iter().flat_map(|s| &s.parts);
     Subject {
@@ -264,7 +273,7 @@ impl Ui {
         engine: Slot,
         finder: Sender<Ask>,
         model: Sender<assistant::Ask>,
-        (chosen, chosen_file, meter): (Chosen, PathBuf, Arc<Meter>),
+        (chosen, chosen_file, meter, readings): (Chosen, PathBuf, Arc<Meter>, Arc<Readings>),
         token_file: PathBuf,
         prefs: &Prefs,
     ) {
@@ -317,6 +326,8 @@ impl Ui {
             quest: Quest::default(),
             reading: 0,
             research: None,
+            readings,
+            seen_file: String::new(),
             looking: None,
             failed: None,
             thumbs: HashMap::new(),
@@ -962,9 +973,9 @@ impl Ui {
     fn offer_guess(&self) {
         let api = self.chosen.current().cloned();
         let guess = api.map(|api| {
-            let meter = self.meter.clone();
-            let ask = move |w: &Wanted| match assistant::names(&api, &meter, w) {
-                Ok(names) => Some(names),
+            let (meter, readings) = (self.meter.clone(), self.readings.clone());
+            let ask = move |w: &Wanted| match readings.of(&api, &meter, w) {
+                Ok(r) => Some(r.names),
                 Err(e) => {
                     eprintln!("TDownloader: el modelo no ha puesto nombre a un cómic: {e}");
                     None
@@ -1210,16 +1221,6 @@ impl Ui {
     }
 
     fn row(&self, r: &ResultGroup, s: &Source, result: usize, index: usize, expanded: bool) -> Row {
-        let mut title = r.info.title.clone();
-        if let Some(v) = r.info.volume {
-            title.push_str(&format!(" · tomo {v}"));
-        }
-        if let Some(n) = r.info.issue {
-            title.push_str(&format!(" · nº {n}"));
-        }
-        if !r.info.subtitle.is_empty() {
-            title.push_str(&format!(" · {}", r.info.subtitle));
-        }
         let detail: Vec<String> = [
             r.info.year.map(|y| y.to_string()),
             r.info.lang.map(|l| language(l).to_owned()),
@@ -1255,7 +1256,8 @@ impl Ui {
         Row {
             head: index == 0,
             loading: false,
-            title: title.into(),
+            // Tal como está en Telegram: el de verdad se averigua al abrirlo.
+            title: file_name(Some(s)).into(),
             has_cover: cover.is_some(),
             cover: cover.unwrap_or_default(),
             source: source.join(" · ").into(),
@@ -1558,6 +1560,7 @@ impl Ui {
         };
         let of = subject(r);
         let w = of.wanted.clone();
+        self.seen_file = file_name(r.sources.first()).to_owned();
         self.seen = Some(of);
         self.details = Details::default();
         self.quest = Quest::Going;
@@ -1581,7 +1584,9 @@ impl Ui {
         let coming = d.cover.shot;
         let coming = coming.is_some_and(|s| !self.arrived.contains(&(s.chat, s.msg)));
         let cover = d.cover.pixels.is_none();
-        if d.edition.is_none() && d.card.is_none() && d.found().is_none() {
+        // Con solo el nombre todavía no se sabe nada.
+        let found = d.found().is_some_and(|f| !f.url.is_empty());
+        if d.edition.is_none() && d.card.is_none() && !found {
             return Lacking::All;
         }
         match (cover && !coming, !d.has_summary()) {
@@ -1607,19 +1612,21 @@ impl Ui {
         let (Some(seen), Some(tx)) = (&self.seen, &self.research) else {
             return;
         };
-        let Some(api) = self.chosen.current().filter(|a| a.engine().is_some()) else {
+        let Some(api) = self.chosen.current() else {
             return;
         };
         let d = &self.details;
+        let began = number(d.edition.as_ref().and_then(|e| e.year));
         let known = match (&d.edition, &d.card) {
             (Some(e), _) => {
                 let title = d.issue.as_ref().map_or("", |i| i.title.as_str());
-                let all = [e.name.as_str(), title, &e.publisher, &number(e.year)];
-                join(all, ", ").into()
+                vec![e.name.as_str(), title, &e.publisher, &began]
             }
-            (None, Some(c)) => c.title.clone(),
-            (None, None) => String::new(),
+            (None, Some(c)) => vec![c.title.as_str()],
+            (None, None) => Vec::new(),
         };
+        let known = known.into_iter().filter(|k| !k.is_empty());
+        let known = known.map(str::to_owned).collect();
         let wanted = seen.wanted.clone();
         self.looking = Some(wanted.clone());
         let _ = tx.send(Research::Look {
@@ -1853,15 +1860,16 @@ impl Ui {
             return;
         };
         let d = &self.details;
+        let found = d.found();
         let mut card = Card {
-            title: w.title.as_str().into(),
+            title: found.map_or(w.title.as_str(), |f| &f.title).into(),
+            file: self.seen_file.as_str().into(),
             ..Card::default()
         };
         if let Some(p) = &d.cover.pixels {
             card.cover = picture(p);
             card.has_cover = true;
         }
-        let found = d.found();
         let lacking = self.lacking();
         let known = lacking != Lacking::All || d.cover.pixels.is_some();
         let looking = self.looking.is_some() && d.find.is_none() && self.failed.is_none();
@@ -1905,7 +1913,6 @@ impl Ui {
             let progress = if whole { "" } else { &progress };
             card.note = join([web.as_str(), progress], "\n");
             if let Some(f) = found {
-                card.title = f.title.as_str().into();
                 card.origin = join([f.publisher.as_str(), &number(f.year)], " · ");
                 card.authors = f.authors.join(", ").into();
                 card.source = site(&f.url).into();
@@ -2004,8 +2011,16 @@ impl Ui {
         }
         if self.details.find.is_some() {
             return Some(if all {
-                let text = "No se ha encontrado nada, ni en el catálogo ni en internet.";
-                (text.into(), Offer::Retry)
+                let mut text =
+                    "No se ha encontrado nada, ni en el catálogo ni en internet.".to_owned();
+                if self.details.found().is_some() {
+                    text += " El título lo ha deducido la IA del nombre del archivo.";
+                }
+                let wide = self.chosen.current().is_none_or(|a| a.engine().is_some());
+                if !wide {
+                    text += " Con DeepSeek u OpenRouter se busca en toda la web, y no solo en catálogos abiertos.";
+                }
+                (text, Offer::Retry)
             } else {
                 (
                     format!("No se ha encontrado {what} en internet."),
@@ -2016,7 +2031,7 @@ impl Ui {
         if !all {
             return None;
         }
-        let able = self.chosen.current().is_some_and(|a| a.engine().is_some());
+        let able = self.chosen.current().is_some();
         let over = matches!(self.quest, Quest::Over);
         let missing = if over {
             "Este cómic no aparece en el catálogo. "
@@ -2025,12 +2040,8 @@ impl Ui {
         };
         let text = if able {
             missing.trim_end().to_owned()
-        } else if name.is_empty() {
-            format!("{missing}Con un modelo de IA también se puede buscar en internet.")
         } else {
-            format!(
-                "{missing}{name} no busca en internet; con DeepSeek u OpenRouter, sí se podría."
-            )
+            format!("{missing}Con un modelo de IA también se puede buscar en internet.")
         };
         let offer = if able || !over {
             Offer::None

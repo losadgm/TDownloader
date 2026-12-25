@@ -506,3 +506,37 @@ fn la_foto_con_la_que_se_publico() {
     assert_eq!(shot("blacksad"), None);
     store.remove_chat(1).unwrap();
 }
+
+/// Al actualizar, los nombres se vuelven a leer y se olvidan las búsquedas sin fruto.
+#[test]
+fn un_indice_anterior_se_pone_al_dia() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let mut store = Store::open(&path).unwrap();
+    store.add_chat(1, "Cómics").unwrap();
+    let file = Message {
+        id: 1,
+        file: Some(FileInfo {
+            name: "01_02 Memorias del faro.pdf".into(),
+            size: 1,
+        }),
+        ..Message::default()
+    };
+    store.upsert(1, &[file]).unwrap();
+    drop(store);
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch(
+        "UPDATE items SET title_key = '1';
+         INSERT INTO finds VALUES('1', 2, 0, '', '', NULL, '', '', '', 0);
+         INSERT INTO finds VALUES('2', 2, 0, 'Algo', '', NULL, '', '', '', 0);
+         PRAGMA user_version = 6;",
+    )
+    .unwrap();
+    drop(Store::open(&path).unwrap());
+    let read = |sql: &str| old.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+    assert_eq!(read("SELECT title_key FROM items"), "memoriasdelfaro");
+    assert_eq!(read("SELECT group_concat(title_key) FROM finds"), "2");
+    let found = Searcher::open(&path).unwrap();
+    let found = found.search("memorias faro", &Filter::default()).unwrap();
+    assert_eq!(found.results.len(), 1);
+}

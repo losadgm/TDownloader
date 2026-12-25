@@ -42,6 +42,8 @@ pub struct Wanted {
     /// Clave del título.
     pub series: String,
     pub title: String,
+    /// Lo que sigue al número, que suele ser el título del ejemplar.
+    pub subtitle: String,
     pub num: Option<u32>,
     pub year: Option<u32>,
 }
@@ -66,6 +68,7 @@ impl Wanted {
         Self {
             series: p.title_key(),
             title: p.title.clone(),
+            subtitle: p.subtitle.clone(),
             num: p.number().map(|r| r.start),
             year: p.year,
         }

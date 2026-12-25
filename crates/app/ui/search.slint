@@ -107,11 +107,11 @@ component ResultRow inherits VerticalLayout {
                         background: Theme.flat-hover;
                     }
                 }
-                if root.item.head && !root.item.loading: Text {
+                if !root.item.loading: Text {
                     text: root.item.title;
                     color: Theme.window-fg;
-                    font-size: Theme.font-size;
-                    font-weight: 600;
+                    font-size: root.item.head ? Theme.font-size : Theme.small-size;
+                    font-weight: root.item.head ? 600 : 400;
                     overflow: elide;
                 }
                 if !root.item.loading: Text {

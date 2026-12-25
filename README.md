@@ -30,20 +30,30 @@ Es opcional, y de serie no hay ninguno. Hace tres cosas:
 
 - **Deducir un cómic por su argumento.** Si lo escrito no encaja claramente con nada, se
   le pregunta con Intro. Se le envía solo esa frase.
-- **Reconocer títulos que no están en el catálogo**, por mal escritos, abreviados o
-  traducidos. Solo de lo que se abre, y una vez por serie. Se le envían el título, el
-  número y el año. Él propone nombres, y valen solo si están de verdad en el catálogo.
-- **Buscar en internet lo que falte** al abrir un cómic: qué es, si no está en el
-  catálogo, su portada o su argumento. Una vez por cómic; si no hay nada, lo dice y se
-  puede repetir. Se le envía lo mismo y, si se conoce, el nombre que le da el catálogo.
-  Valen solo las páginas que ha encontrado de verdad, y de ellas sale la portada. Lo
-  hacen los modelos de DeepSeek (siempre con `deepseek-flash`) y los de OpenRouter, que
-  cobra aparte cada búsqueda.
+- **Averiguar cómo se llama de verdad** un cómic que el catálogo no encuentra, por mal
+  escrito, abreviado o traducido. Solo al abrirlo. Se le envían el título, lo que siga al
+  número, el número y el año que se leen en el nombre del archivo. La ficha muestra el
+  nombre bueno y debajo el del archivo; la lista y las descargas conservan el de Telegram.
+- **Completar la ficha** con lo que el catálogo no sepa: qué es, su portada o su
+  argumento. La aplicación pregunta fuera con los nombres y las búsquedas que propone el
+  modelo, lee las páginas y se las enseña; él dice cuáles hablan de ese cómic y lo resume.
+  Si no hay ninguna, lo intenta otra vez con otras palabras. Las direcciones salen siempre
+  de lo encontrado, y los autores, la editorial y el año valen solo si están escritos ahí.
+  Se hace una vez por cómic y se puede repetir.
+
+Buscar no depende de lo que sepa hacer el modelo:
+
+| Servicio | Dónde se busca | Lo que cuesta cada búsqueda |
+| --- | --- | --- |
+| DeepSeek | Toda la web, con su [API de búsqueda](https://api-docs.deepseek.com/guides/search), y los catálogos abiertos | 0,00075 $ |
+| OpenRouter | Toda la web, con su complemento, y los catálogos abiertos | Unos 0,02 $ |
+| Cualquier otro | Catálogos abiertos: Open Library, Internet Archive y Wikipedia | Nada |
+
 
 En el menú, «Modelo de IA» pide la dirección, la clave y el nombre del modelo de cualquier
 servicio compatible con la API de OpenAI, y cuánto debe razonar. Con DeepSeek:
 `https://api.deepseek.com` y `deepseek-flash`; cada pregunta cuesta alrededor de una décima
-de céntimo.
+de céntimo, y completar una ficha, unas pocas.
 
 Ahí mismo se pone el **límite de gasto al mes**, que empieza en 0,50 $. Antes de cada
 pregunta se aparta lo que podría costar como mucho, así que no se pasa. El precio lo dice
@@ -73,9 +83,8 @@ contraseña. Las portadas quedan en la carpeta de datos, en `portadas`.
 De Wikipedia, MangaUpdates y Open Library salen otros títulos y argumentos, que
 sirven para buscar: «red son» encuentra «Superman - Hijo Rojo».
 
-A internet solo salen el título, el número y el año, o el nombre que les da el catálogo.
-Se desactiva en el menú, en
-«Fichas y portadas de internet».
+A internet solo salen el título, el número y el año, o el nombre que les dan el catálogo o
+la IA. Se desactiva en el menú, en «Fichas y portadas de internet».
 
 Para ver qué cómic se cree que es cada archivo:
 

@@ -10,7 +10,7 @@ use crate::parser::{self, ParsedName, Range};
 use crate::text::{index_tokens, stem};
 use crate::{Error, Result, links};
 
-const SCHEMA: i64 = 6;
+const SCHEMA: i64 = 7;
 
 /// Hasta dónde llega el texto que encabeza una tanda de archivos.
 const HEADER_WINDOW: i64 = 120;
@@ -198,6 +198,15 @@ impl Store {
         if version < 6 {
             let tx = conn.transaction()?;
             tx.execute_batch(crate::finds::TABLES)?;
+            tx.pragma_update(None, "user_version", 6)?;
+            tx.commit()?;
+        }
+        if version < 7 {
+            // Los nombres se entienden mejor, y lo que no se encontraba se busca de
+            // otra manera.
+            let tx = conn.transaction()?;
+            reread(&tx)?;
+            tx.execute("DELETE FROM finds WHERE title = ''", [])?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
         }
@@ -342,6 +351,44 @@ fn drop_text(tx: &Transaction, chat: i64, msg: i64) -> Result<()> {
     Ok(())
 }
 
+/// Vuelve a interpretar los nombres, y apunta los que cambian.
+fn reread(tx: &Transaction) -> Result<()> {
+    let mut all = tx.prepare("SELECT id, chat_id, name, title_key, num FROM items")?;
+    let mut changed = Vec::new();
+    let mut rows = all.query([])?;
+    while let Some(r) = rows.next()? {
+        let name: String = r.get(2)?;
+        let p = parser::parse(&name);
+        let old: (String, Option<u32>) = (r.get(3)?, r.get(4)?);
+        if old != (p.title_key(), sort_number(&p)) {
+            changed.push((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, name, p));
+        }
+    }
+    let mut update = tx.prepare("UPDATE items SET title_key = ?2, num = ?3 WHERE id = ?1")?;
+    let mut drop = tx.prepare("DELETE FROM names WHERE rowid = ?1")?;
+    for (id, chat, name, p) in &changed {
+        update.execute(params![id, p.title_key(), sort_number(p)])?;
+        drop.execute([id])?;
+        index_name(tx, *id, *chat, name, p)?;
+    }
+    Ok(())
+}
+
+fn index_name(tx: &Transaction, id: i64, chat: i64, name: &str, p: &ParsedName) -> Result<()> {
+    let title = index_tokens(&format!("{} {}", p.title, p.subtitle)).join(" ");
+    tx.prepare_cached(
+        "INSERT INTO names(rowid, title, name, nums, chat) VALUES(?1, ?2, ?3, ?4, ?5)",
+    )?
+    .execute(params![
+        id,
+        title,
+        index_tokens(name).join(" "),
+        numbers(p),
+        chat_token(chat)
+    ])?;
+    Ok(())
+}
+
 fn write_items(tx: &Transaction, chat: i64, m: &Message) -> Result<()> {
     let mut new: Vec<(String, Option<String>, u64)> = Vec::new();
     if let Some(f) = &m.file {
@@ -365,9 +412,6 @@ fn write_items(tx: &Transaction, chat: i64, m: &Message) -> Result<()> {
         "INSERT INTO items(chat_id, msg_id, pos, date, album, name, url, size, title_key, num, set_key)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
     )?;
-    let mut index = tx.prepare_cached(
-        "INSERT INTO names(rowid, title, name, nums, chat) VALUES(?1, ?2, ?3, ?4, ?5)",
-    )?;
     for (pos, (name, url, size)) in new.iter().enumerate() {
         let p = parser::parse(name);
         let set = if url.is_none() { set_key(name) } else { None };
@@ -384,14 +428,7 @@ fn write_items(tx: &Transaction, chat: i64, m: &Message) -> Result<()> {
             sort_number(&p),
             set
         ])?;
-        let title = index_tokens(&format!("{} {}", p.title, p.subtitle)).join(" ");
-        index.execute(params![
-            id,
-            title,
-            index_tokens(name).join(" "),
-            numbers(&p),
-            chat_token(chat)
-        ])?;
+        index_name(tx, id, chat, name, &p)?;
     }
     Ok(())
 }

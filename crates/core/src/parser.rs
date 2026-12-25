@@ -321,8 +321,9 @@ fn combine(toks: Vec<Tok>) -> Vec<Tok> {
                 let dash = matches!(toks.get(i + 1), Some(Tok::Dash));
                 let last = i + 3 == toks.len();
                 let single = range.start == range.end && r2.start == r2.end;
-                let connector =
-                    matches!(next.as_str(), "a" | "al" | "to") || (dash && last && *padded && *p2);
+                let connector = matches!(next.as_str(), "a" | "al" | "to") || (dash && last && *padded && *p2)
+                        // «001 - 025 Batman»
+                        || (dash && i == 0 && !last);
                 if single && connector && range.start < r2.start && as_year(t2).is_none() {
                     out.push(Tok::Num {
                         range: Range {
@@ -489,9 +490,46 @@ pub fn parse(name: &str) -> ParsedName {
     p
 }
 
+/// Quita la firma del canal, «@canal», del principio o del final.
+fn unsigned(stem: &str) -> &str {
+    let name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let Some((before, after)) = stem.split_once('@') else {
+        return stem;
+    };
+    let rest = after.trim_start_matches(name);
+    let bare = if before.trim().is_empty() && rest.starts_with(char::is_whitespace) {
+        rest.trim_start_matches([' ', '-'])
+    } else if rest.trim().is_empty() {
+        before.trim_end_matches([' ', '.', '-', '_'])
+    } else {
+        stem
+    };
+    if bare.is_empty() { stem } else { bare }
+}
+
+/// La fecha con la que empieza un nombre: «1995_08 Título», «1987 01 - Título».
+fn dated(stem: &str) -> Option<(u32, &str)> {
+    let year = as_year(stem.get(..4)?)?;
+    let month: u32 = digits(stem.get(5..7)?)?;
+    let after = stem.get(7..)?;
+    let joined = matches!(stem.as_bytes()[4], b'_' | b'-') && after.starts_with([' ', '_', '-']);
+    let apart = stem.as_bytes()[4] == b' ' && after.starts_with(" - ");
+    let rest = after.trim_start_matches([' ', '_', '-']);
+    let named = rest.contains(char::is_alphabetic);
+    ((1..=12).contains(&month) && (joined || apart) && named).then_some((year, rest))
+}
+
+/// Series cuyo nombre es un número.
+const NUMERIC: [&str; 2] = ["300", "52"];
+
 /// Igual que [`parse`], para texto sin extensión.
 pub fn parse_text(stem: &str) -> ParsedName {
     let mut p = ParsedName::default();
+    let mut stem = unsigned(stem);
+    if let Some((year, rest)) = dated(stem) {
+        p.year = Some(year);
+        stem = rest;
+    }
     let mut text = stem.replace(['_', '+'], " ");
     if !text.trim().contains(' ') && text.contains('.') {
         // «Superman.Red.Son.01»; las siglas («B.P.R.D.») se dejan como están.
@@ -559,7 +597,19 @@ pub fn parse_text(stem: &str) -> ParsedName {
     {
         issue_at = Some(0);
     }
+    // «01 Batman 05»: el primero es el puesto en una lista.
+    if let Some(at) = issue_at.filter(|at| *at > 1)
+        && matches!(&toks[0], Tok::Num { text, .. } if text.starts_with('0') && text != "007")
+        && toks[1..at].iter().any(|t| matches!(t, Tok::Word(_)))
+    {
+        toks.remove(0);
+        issue_at = Some(at - 1);
+    }
     let volume_at = toks.iter().position(|t| matches!(t, Tok::Volume(_)));
+    let marked = matches!(
+        issue_at.map(|i| &toks[i]),
+        Some(Tok::Num { marked: true, .. })
+    );
     if let Some(Tok::Num { range, .. }) = issue_at.map(|i| &toks[i]) {
         p.issue = Some(*range);
     }
@@ -604,6 +654,11 @@ pub fn parse_text(stem: &str) -> ParsedName {
 
     p.title = render(&before);
     p.subtitle = render(&after);
+    // «100 - 125 Batman»: un número no es el título si detrás hay uno.
+    let letters = |s: &str| s.contains(char::is_alphabetic);
+    if !marked && !letters(&p.title) && letters(&p.subtitle) && !NUMERIC.contains(&&*p.title) {
+        p.title.clear();
+    }
     if p.title.is_empty() {
         p.title = std::mem::take(&mut p.subtitle);
     }

@@ -832,7 +832,7 @@ mod tests {
             series: "blacksad".into(),
             title: "Blacksad".into(),
             num: Some(num),
-            year: None,
+            ..Wanted::default()
         }
     }
 
@@ -898,7 +898,7 @@ mod tests {
             series: title.to_lowercase(),
             title: title.into(),
             num: Some(num),
-            year: None,
+            ..Wanted::default()
         };
         let log = asked.clone();
         let guess: Guess = Arc::new(move |w| {

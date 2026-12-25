@@ -34,6 +34,8 @@ pub trait Net: Send + Sync + std::fmt::Debug {
 const LONGEST_WAIT: Duration = Duration::from_secs(60);
 const JSON: &str = "application/json";
 const LARGEST_IMAGE: u64 = 12 << 20;
+/// Se leen varias a la vez, y si una tarda se sigue sin ella.
+const PAGE_WAIT: Duration = Duration::from_secs(10);
 const LARGEST_PAGE: u64 = 1 << 20;
 
 /// Internet de verdad.
@@ -78,7 +80,7 @@ fn pace(host: &str) -> Duration {
     Duration::from_millis(match host {
         "api.mangadex.org" => 350,
         "api.mangaupdates.com" => 1000,
-        "openlibrary.org" => 1500,
+        "openlibrary.org" | "archive.org" => 1500,
         h if h.ends_with(".wikipedia.org") => 6500,
         _ => 400,
     })
@@ -114,7 +116,8 @@ impl Net for Web {
     fn page(&self, url: &str) -> Result<String, Failure> {
         use std::io::Read;
         self.turn(host(url));
-        let ask = self.agent.get(url).config().https_only(true).build();
+        let ask = self.agent.get(url).config().https_only(true);
+        let ask = ask.timeout_global(Some(PAGE_WAIT)).build();
         let mut response = ask.header("Accept", "text/html").call();
         let response = response.as_mut().map_err(|_| Failure::Later)?;
         if response.status().as_u16() != 200 {

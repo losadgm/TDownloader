@@ -107,6 +107,34 @@ fn numeros_que_son_titulo() {
 }
 
 #[test]
+fn puestos_fechas_y_firmas() {
+    check(&[
+        (
+            "01_02 Memorias del faro.pdf",
+            "Memorias del faro | n=2 | ext=pdf",
+        ),
+        (
+            "100 - 125 Superman The Man Steel - Byrne.pdf",
+            "Superman The Man Steel - Byrne | n=100-125 | ext=pdf",
+        ),
+        (
+            "01 Thor Mata Dioses #5.cbr",
+            "Thor Mata Dioses | n=5 | ext=cbr",
+        ),
+        ("007 James Bond 03.cbr", "007 James Bond | n=3 | ext=cbr"),
+        ("1995_08 Star 33.cbr", "Star | n=33 | año=1995 | ext=cbr"),
+        (
+            "1987 01 - The Fall 012.@canal1.cbr",
+            "The Fall | n=12 | año=1987 | ext=cbr",
+        ),
+        ("@canal Akira 03.cbr", "Akira | n=3 | ext=cbr"),
+        ("300 01 Honor.cbr", "300 | sub=Honor | n=1 | ext=cbr"),
+        ("52 #12 La isla.cbr", "52 | sub=La isla | n=12 | ext=cbr"),
+        ("1984.cbr", "1984 | ext=cbr"),
+    ]);
+}
+
+#[test]
 fn archivos_partidos() {
     check(&[
         ("Akira.part02.rar", "Akira | ext=rar | part=2"),
