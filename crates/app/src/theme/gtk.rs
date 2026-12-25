@@ -531,7 +531,8 @@ fn named_color(n: &str) -> Option<Rgba> {
 // Construcción de la paleta
 // ---------------------------------------------------------------------------
 
-pub fn load() -> ThemeData {
+/// `force`: claro u oscuro, diga lo que diga el escritorio.
+pub fn load(force: Option<bool>) -> ThemeData {
     let prefs = read_prefs();
     let env_theme = std::env::var("GTK_THEME").ok().and_then(non_empty);
     let (theme_name, forced_dark) = match &env_theme {
@@ -548,28 +549,31 @@ pub fn load() -> ThemeData {
         ),
     };
     let name_dark = theme_name.to_lowercase().contains("dark");
-    let want_dark = forced_dark.or(prefs.prefer_dark).unwrap_or(name_dark);
+    let want_dark = force
+        .or(forced_dark)
+        .or(prefs.prefer_dark)
+        .unwrap_or(name_dark);
 
     let builtin = matches!(
         theme_name.as_str(),
         "Adwaita" | "Adwaita-dark" | "Default" | "HighContrast"
     );
-    let css = if builtin {
-        None
-    } else {
-        theme_css(&theme_name, want_dark)
+    let read = |name: &str| {
+        let path = theme_css(name, want_dark)?;
+        let mut defs = HashMap::new();
+        collect_defines(&path, 0, &mut defs, &mut HashSet::new());
+        let data = from_defines(&defs, want_dark, prefs.accent)?;
+        force.is_none_or(|f| f == data.dark).then_some(data)
     };
-
-    let mut data = match css {
-        Some(path) => {
-            let mut defs = HashMap::new();
-            collect_defines(&path, 0, &mut defs, &mut HashSet::new());
-            from_defines(&defs, want_dark, prefs.accent)
-        }
-        None => None,
+    let mut data = if builtin { None } else { read(&theme_name) };
+    if data.is_none() && force.is_some() && !builtin {
+        // El mismo tema, en su otra versión.
+        data = siblings(&theme_name, want_dark)
+            .iter()
+            .find_map(|n| read(n));
     }
-    .unwrap_or_else(|| {
-        let dark = want_dark || theme_name == "Adwaita-dark";
+    let mut data = data.unwrap_or_else(|| {
+        let dark = want_dark || (force.is_none() && theme_name == "Adwaita-dark");
         adwaita(dark, prefs.accent)
     });
 
@@ -580,6 +584,22 @@ pub fn load() -> ThemeData {
     }
     data.icon_theme = prefs.icon_theme;
     data
+}
+
+/// Cómo se puede llamar la versión oscura, o la clara, de un tema.
+fn siblings(name: &str, dark: bool) -> Vec<String> {
+    let ends = ["-darker", "-Darker", "-dark", "-Dark", "-light", "-Light"];
+    let base = ends.iter().find_map(|e| name.strip_suffix(e));
+    let base = base.unwrap_or(name);
+    let ends = if dark {
+        ["-dark", "-Dark"]
+    } else {
+        ["-light", "-Light"]
+    };
+    let mut all = vec![base.to_owned()];
+    all.extend(ends.iter().map(|e| format!("{base}{e}")));
+    all.retain(|n| n != name);
+    all
 }
 
 fn from_defines(

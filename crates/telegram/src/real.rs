@@ -522,14 +522,22 @@ fn convert(m: tl::enums::Message) -> Message {
     match m {
         tl::enums::Message::Empty(m) => blank(m.id, 0),
         tl::enums::Message::Service(m) => blank(m.id, m.date),
-        tl::enums::Message::Message(m) => Message {
-            album: m.grouped_id,
-            file: m.media.as_ref().and_then(document).and_then(file_info),
-            links: links(&m),
-            picture: m.media.as_ref().and_then(picture).map(|p| p.kind),
-            text: m.message,
-            ..blank(m.id, m.date)
-        },
+        tl::enums::Message::Message(m) => {
+            let file = m.media.as_ref().and_then(|media| file_of(media, &m));
+            // La miniatura de una pegatina o de un GIF no es la imagen de nada.
+            let shown = m
+                .media
+                .as_ref()
+                .filter(|m| file.is_some() || document(m).is_none());
+            Message {
+                album: m.grouped_id,
+                file,
+                links: links(&m),
+                picture: shown.and_then(picture).map(|p| p.kind),
+                text: m.message,
+                ..blank(m.id, m.date)
+            }
+        }
     }
 }
 
@@ -565,7 +573,6 @@ fn picture(media: &MessageMedia) -> Option<Shot> {
         },
         _ => {
             let d = document(media)?;
-            file_info(d)?;
             let location = tl::types::InputDocumentFileLocation {
                 id: d.id,
                 access_hash: d.access_hash,
@@ -579,6 +586,31 @@ fn picture(media: &MessageMedia) -> Option<Shot> {
             })
         }
     }
+}
+
+/// Dónde está el contenido de un mensaje, y cuánto ocupa.
+fn whole(media: &MessageMedia) -> Option<(tl::enums::InputFileLocation, i32, u64)> {
+    if let MessageMedia::Photo(m) = media {
+        let tl::enums::Photo::Photo(p) = m.photo.as_ref()? else {
+            return None;
+        };
+        let (thumb_size, size) = largest(&p.sizes)?;
+        let location = tl::types::InputPhotoFileLocation {
+            id: p.id,
+            access_hash: p.access_hash,
+            file_reference: p.file_reference.clone(),
+            thumb_size,
+        };
+        return Some((location.into(), p.dc_id, size));
+    }
+    let d = document(media)?;
+    let location = tl::types::InputDocumentFileLocation {
+        id: d.id,
+        access_hash: d.access_hash,
+        file_reference: d.file_reference.clone(),
+        thumb_size: String::new(),
+    };
+    Some((location.into(), d.dc_id, d.size.max(0) as u64))
 }
 
 /// El menor tamaño que llena la ficha o, si ninguno llega, el mayor.
@@ -601,6 +633,57 @@ fn document(media: &MessageMedia) -> Option<&tl::types::Document> {
         },
         _ => None,
     }
+}
+
+/// El archivo de un mensaje. Las fotos y muchos vídeos no tienen nombre: se les pone el
+/// de su pie, que es lo que se buscaría.
+fn file_of(media: &MessageMedia, m: &tl::types::Message) -> Option<FileInfo> {
+    let titled = |what: &str, ext: &str| {
+        let first = m.message.lines().map(str::trim).find(|l| !l.is_empty());
+        let caption = first.filter(|l| l.contains(char::is_alphanumeric));
+        let short = caption.map(|l| l.chars().take(80).collect::<String>());
+        let short = short.unwrap_or_else(|| format!("{what} {}", m.id));
+        format!("{}.{ext}", short.trim_end_matches(['.', ' ']))
+    };
+    if let MessageMedia::Photo(p) = media {
+        let tl::enums::Photo::Photo(p) = p.photo.as_ref()? else {
+            return None;
+        };
+        return Some(FileInfo {
+            name: titled("Foto", "jpg"),
+            size: largest(&p.sizes)?.1,
+        });
+    }
+    let d = document(media)?;
+    file_info(d).or_else(|| {
+        let ext = match d.mime_type.as_str() {
+            "video/mp4" => "mp4",
+            "video/quicktime" => "mov",
+            "video/webm" => "webm",
+            "video/x-matroska" => "mkv",
+            _ => return None,
+        };
+        use tl::enums::DocumentAttribute as A;
+        // Los redondos son mensajes hablados, y los que no suenan, GIF.
+        let film = |a: &A| matches!(a, A::Video(v) if !v.round_message);
+        let gif = |a: &A| matches!(a, A::Animated | A::Sticker(_) | A::CustomEmoji(_));
+        (d.attributes.iter().any(film) && !d.attributes.iter().any(gif)).then(|| FileInfo {
+            name: titled("Vídeo", ext),
+            size: d.size.max(0) as u64,
+        })
+    })
+}
+
+/// El mayor tamaño de una foto y lo que ocupa.
+fn largest(sizes: &[tl::enums::PhotoSize]) -> Option<(String, u64)> {
+    use tl::enums::PhotoSize as P;
+    let real = sizes.iter().filter_map(|s| match s {
+        P::Size(s) => Some((s.w * s.h, &s.r#type, s.size)),
+        P::Progressive(s) => Some((s.w * s.h, &s.r#type, s.sizes.iter().copied().max()?)),
+        _ => None,
+    });
+    let best = real.max_by_key(|(area, ..)| *area);
+    best.map(|(_, kind, size)| (kind.clone(), size.max(0) as u64))
 }
 
 /// Sin nombre no es un archivo para nadie: notas de voz, GIF y pegatinas.
@@ -1049,18 +1132,13 @@ impl Telegram for Real {
     async fn download(&self, chat: i64, msg: i64, offset: u64) -> ApiResult<RealDownload> {
         let conn = self.conn().await?;
         let m = conn.message(chat, msg).await?;
-        let d = m.media.as_ref().and_then(document).ok_or(ApiError::Gone)?;
-        let location = tl::types::InputDocumentFileLocation {
-            id: d.id,
-            access_hash: d.access_hash,
-            file_reference: d.file_reference.clone(),
-            thumb_size: String::new(),
-        };
+        let media = m.media.as_ref().ok_or(ApiError::Gone)?;
+        let (location, dc, size) = whole(media).ok_or(ApiError::Gone)?;
         Ok(RealDownload {
             conn: conn.clone(),
-            location: location.into(),
-            dc: d.dc_id,
-            size: d.size.max(0) as u64,
+            location,
+            dc,
+            size,
             at: offset,
             coming: VecDeque::new(),
         })
@@ -1277,7 +1355,10 @@ mod tests {
             media: Some(media.into()),
             ..text(4, "Blacksad")
         };
-        assert_eq!(convert(m.into()).picture, Some(Picture::Photo));
+        let m = convert(m.into());
+        assert_eq!(m.picture, Some(Picture::Photo));
+        let file = m.file.unwrap();
+        assert_eq!((file.name.as_str(), file.size), ("Blacksad.jpg", 1));
         assert_eq!(convert(text(4, "Blacksad").into()).picture, None);
     }
 

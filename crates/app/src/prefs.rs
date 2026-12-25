@@ -3,7 +3,10 @@
 
 use std::path::Path;
 
+use tdl_core::Kinds;
+
 use crate::hints::Hints;
+use crate::theme::Look;
 
 pub const MIN_WIDTH: f32 = 640.0;
 pub const MIN_HEIGHT: f32 = 400.0;
@@ -20,6 +23,11 @@ pub struct Prefs {
     pub hints: Hints,
     /// Completar las fichas preguntando a internet.
     pub cards: bool,
+    /// Tipos de archivo que se enseñan.
+    pub kinds: Kinds,
+    /// Extensiones que no se enseñan, aunque su tipo sí.
+    pub without: Vec<String>,
+    pub look: Look,
 }
 
 impl Default for Prefs {
@@ -34,6 +42,9 @@ impl Default for Prefs {
             panel_width: 390.0,
             hints: Hints::default(),
             cards: true,
+            kinds: Kinds::default(),
+            without: Vec::new(),
+            look: Look::default(),
         }
     }
 }
@@ -62,6 +73,21 @@ impl Prefs {
                 "barra_abierta" => p.sidebar_open = value != "no",
                 "panel_abierto" => p.panel_open = value != "no",
                 "fichas" => p.cards = value != "no",
+                "tipos" => {
+                    let kinds = value.parse().map(Kinds::from_bits).unwrap_or_default();
+                    p.kinds = if kinds.is_empty() { p.kinds } else { kinds };
+                }
+                "sin_extensiones" => {
+                    let all = value.split(',').map(str::trim).filter(|e| !e.is_empty());
+                    p.without = all.map(|e| e.trim_matches('-').to_owned()).collect();
+                }
+                "apariencia" => {
+                    p.look = match value {
+                        "clara" => Look::Light,
+                        "oscura" => Look::Dark,
+                        _ => Look::System,
+                    }
+                }
                 "pistas" => p.hints.on = value != "no",
                 "pistas_vistas" => p.hints.set_learned(value),
                 _ => {}
@@ -79,7 +105,7 @@ impl Prefs {
     fn text(&self) -> String {
         let yes = |b| if b { "sí" } else { "no" };
         format!(
-            "ancho = {}\nalto = {}\nzoom = {}\nbarra_abierta = {}\nbarra_ancho = {}\npanel_abierto = {}\npanel_ancho = {}\nfichas = {}\npistas = {}\npistas_vistas = {}\n",
+            "ancho = {}\nalto = {}\nzoom = {}\nbarra_abierta = {}\nbarra_ancho = {}\npanel_abierto = {}\npanel_ancho = {}\nfichas = {}\ntipos = {}\nsin_extensiones = {}\napariencia = {}\npistas = {}\npistas_vistas = {}\n",
             self.width.round(),
             self.height.round(),
             self.zoom,
@@ -88,6 +114,18 @@ impl Prefs {
             yes(self.panel_open),
             self.panel_width.round(),
             yes(self.cards),
+            self.kinds.bits(),
+            // La que no es ninguna se apunta como «-».
+            self.without
+                .iter()
+                .map(|e| if e.is_empty() { "-" } else { e })
+                .collect::<Vec<_>>()
+                .join(","),
+            match self.look {
+                Look::System => "sistema",
+                Look::Light => "clara",
+                Look::Dark => "oscura",
+            },
             yes(self.hints.on),
             self.hints.learned(),
         )
@@ -106,6 +144,9 @@ mod tests {
         let p = Prefs {
             hints,
             cards: false,
+            kinds: Kinds::all(),
+            without: vec![String::new(), "pdf".into()],
+            look: Look::Light,
             width: 900.0,
             zoom: 1.25,
             sidebar_open: false,

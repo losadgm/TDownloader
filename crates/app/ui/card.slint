@@ -18,6 +18,8 @@ export struct Card {
     origin: string,
     cover: image,
     has-cover: bool,
+    // Se ha encontrado por el nombre: no es la que venía con él.
+    found-cover: bool,
     summary: string,
     // Quién dice eso, si no es el catálogo.
     credit: string,
@@ -178,6 +180,12 @@ export component CardPanel inherits Rectangle {
                                     text: c.origin;
                                     color: Theme.dim-fg;
                                     font-size: Theme.small-size;
+                                    wrap: word-wrap;
+                                }
+                                if c.found-cover: Text {
+                                    text: "Portada de internet: puede no ser la de este archivo.";
+                                    color: Theme.dim-fg;
+                                    font-size: Theme.caption-size;
                                     wrap: word-wrap;
                                 }
                                 if c.details != "": Text {

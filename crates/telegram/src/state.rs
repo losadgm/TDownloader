@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Result, params};
+use tdl_core::Kinds;
 
 use crate::api::ChatInfo;
 use crate::downloads::{DownloadState, Entry};
@@ -93,6 +94,21 @@ impl State {
     pub fn save_settings(&self, s: &Settings) -> Result<()> {
         self.set("folder", &s.folder.to_string_lossy())?;
         self.set("parallel", &s.parallel.to_string())
+    }
+
+    // ---- Tipos de archivo que se recogen.
+
+    pub fn kinds(&self) -> Result<Kinds> {
+        let bits = self.get("kinds")?.and_then(|k| k.parse().ok());
+        Ok(bits.map_or_else(Kinds::default, Kinds::from_bits))
+    }
+
+    /// Para encontrar los nuevos hay que volver a mirar lo que se dejó de lado.
+    pub fn save_kinds(&self, kinds: Kinds) -> Result<()> {
+        self.set("kinds", &kinds.bits().to_string())?;
+        self.conn
+            .execute("UPDATE sync SET all_before = NULL, all_done = 0", [])?;
+        Ok(())
     }
 
     // ---- Recomendaciones ya calculadas: mirar cada chat cuesta una petición.

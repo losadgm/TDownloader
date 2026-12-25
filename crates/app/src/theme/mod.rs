@@ -10,7 +10,7 @@ mod gtk;
 #[cfg(target_os = "linux")]
 use std::{
     sync::atomic::{AtomicU64, Ordering},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
@@ -19,6 +19,38 @@ use slint::ComponentHandle;
 #[cfg(target_os = "linux")]
 use crate::ui::Icons;
 use crate::ui::{App, Theme};
+
+/// Si se ve clara u oscura.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Look {
+    /// Como el resto del escritorio.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Look {
+    /// En el orden en que se ofrecen.
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    fn dark(self) -> Option<bool> {
+        match self {
+            Self::System => None,
+            Self::Light => Some(false),
+            Self::Dark => Some(true),
+        }
+    }
+
+    /// La barra de título la dibuja el escritorio. Solo hace algo con la ventana creada.
+    pub fn frame(self, app: &App) {
+        use slint::winit_030::{WinitWindowAccessor, winit::window::Theme};
+        let theme = self
+            .dark()
+            .map(|d| if d { Theme::Dark } else { Theme::Light });
+        app.window().with_winit_window(|w| w.set_theme(theme));
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Rgba {
@@ -258,65 +290,119 @@ impl ThemeData {
 
 /// Lee el tema en otro hilo mientras se crea la ventana y lo mantiene al día.
 #[cfg(target_os = "linux")]
-pub struct Loader(std::thread::JoinHandle<ThemeData>);
+pub struct Loader(std::thread::JoinHandle<ThemeData>, Look);
 
 #[cfg(target_os = "linux")]
 impl Loader {
-    pub fn start() -> Self {
-        Self(std::thread::spawn(gtk::load))
+    pub fn start(look: Look) -> Self {
+        Self(std::thread::spawn(move || gtk::load(look.dark())), look)
     }
 
-    pub fn finish(self, app: &App) {
+    pub fn finish(self, app: &App) -> Painter {
         let data = self.0.join().unwrap_or_else(|_| adwaita(true, None));
         data.apply(app);
         load_icons(app.as_weak(), data.icon_theme.clone());
-
+        let painter = Painter {
+            app: app.as_weak(),
+            latest: Arc::default(),
+            current: Arc::new(Mutex::new((self.1, data))),
+        };
+        let watching = painter.clone();
         // Los avisos llegan a ráfagas: solo se relee el tema tras el último.
-        let latest = Arc::new(AtomicU64::new(0));
-        let current = Arc::new(Mutex::new(data));
-        let app = app.as_weak();
-        gtk::watch(move || {
-            let n = latest.fetch_add(1, Ordering::SeqCst) + 1;
-            let (latest, current, app) = (latest.clone(), current.clone(), app.clone());
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(400));
-                if latest.load(Ordering::SeqCst) != n {
-                    return;
-                }
-                let new = gtk::load();
-                let mut current = current.lock().unwrap_or_else(|e| e.into_inner());
-                if *current == new {
-                    return;
-                }
-                if current.icon_theme != new.icon_theme {
-                    load_icons(app.clone(), new.icon_theme.clone());
-                }
-                *current = new.clone();
-                let _ = app.upgrade_in_event_loop(move |app| new.apply(&app));
-            });
+        gtk::watch(move || watching.repaint(Duration::from_millis(400)));
+        painter
+    }
+}
+
+/// Pinta la ventana con los colores del tema.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub struct Painter {
+    app: slint::Weak<App>,
+    latest: Arc<AtomicU64>,
+    current: Arc<Mutex<(Look, ThemeData)>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Painter {
+    pub fn choose(&self, look: Look) {
+        self.current().0 = look;
+        self.repaint(Duration::ZERO);
+        if let Some(app) = self.app.upgrade() {
+            look.frame(&app);
+        }
+    }
+
+    fn current(&self) -> MutexGuard<'_, (Look, ThemeData)> {
+        self.current.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn repaint(&self, wait: Duration) {
+        let n = self.latest.fetch_add(1, Ordering::SeqCst) + 1;
+        let me = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(wait);
+            let old = || me.latest.load(Ordering::SeqCst) != n;
+            if old() {
+                return;
+            }
+            let look = me.current().0;
+            let new = gtk::load(look.dark());
+            let mut current = me.current();
+            // Leerlo cuesta: mientras, se ha podido pedir otra cosa.
+            if old() || current.1 == new {
+                return;
+            }
+            if current.1.icon_theme != new.icon_theme {
+                load_icons(me.app.clone(), new.icon_theme.clone());
+            }
+            current.1 = new.clone();
+            let _ = me.app.upgrade_in_event_loop(move |app| new.apply(&app));
         });
     }
 }
 
 /// Fuera de Linux solo se sigue el modo claro u oscuro, que avisa la ventana.
 #[cfg(not(target_os = "linux"))]
-pub struct Loader;
+pub struct Loader(Look);
 
 #[cfg(not(target_os = "linux"))]
 impl Loader {
-    pub fn start() -> Self {
-        Self
+    pub fn start(look: Look) -> Self {
+        Self(look)
     }
 
-    pub fn finish(self, app: &App) {
+    pub fn finish(self, app: &App) -> Painter {
         let weak = app.as_weak();
         app.on_system_dark_changed(move |dark| {
-            if let Some(app) = weak.upgrade() {
+            if let Some(app) = weak.upgrade()
+                && app.get_follow_system()
+            {
                 adwaita(dark, None).apply(&app);
             }
         });
-        app.set_follow_system(true);
-        adwaita(app.get_system_dark(), None).apply(app);
+        let painter = Painter { app: app.as_weak() };
+        painter.choose(self.0);
+        painter
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub struct Painter {
+    app: slint::Weak<App>,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Painter {
+    pub fn choose(&self, look: Look) {
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        app.set_follow_system(look == Look::System);
+        app.invoke_sync_palette();
+        let dark = look.dark().unwrap_or_else(|| app.get_system_dark());
+        adwaita(dark, None).apply(&app);
+        look.frame(&app);
     }
 }
 
@@ -346,7 +432,6 @@ icons! {
     set_error => "dialog-error",
     set_warning => "dialog-warning",
     set_info => "dialog-information",
-    set_open => "document-open",
     set_refresh => "view-refresh",
     set_expand => "pan-down",
     set_search => "system-search",

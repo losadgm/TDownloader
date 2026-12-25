@@ -4,6 +4,7 @@
 //! conservadoras; ante la duda, el texto se queda en el título, donde la
 //! búsqueda por palabras lo sigue encontrando.
 
+use crate::kinds::Kind;
 use crate::text::{fold, is_stopword, key, split_trailing_digits};
 
 /// Número suelto (`start == end`) o intervalo, ambos extremos incluidos.
@@ -82,32 +83,13 @@ impl ParsedName {
     }
 }
 
-const COMIC: &[&str] = &[
-    "cbr", "cbz", "cb7", "cbt", "cba", "pdf", "epub", "mobi", "azw3", "djvu",
-];
-const ARCHIVE: &[&str] = &["rar", "zip", "7z", "tar", "gz"];
-const IMAGE: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "avif"];
-const OTHER: &[&str] = &[
-    "mp4", "mkv", "avi", "mp3", "flac", "m4a", "ogg", "txt", "doc", "docx", "apk", "exe", "iso",
-    "nfo", "srt", "url",
-];
-
 /// Formatos de lectura.
 pub fn is_comic_ext(ext: &str) -> bool {
-    COMIC.contains(&ext)
+    Kind::of_ext(ext) == Some(Kind::Comic)
 }
 
 pub fn is_known_ext(ext: &str) -> bool {
-    COMIC.contains(&ext) || ARCHIVE.contains(&ext) || is_foreign_ext(ext)
-}
-
-/// Lo que se sabe que no es un cómic: una portada suelta, un vídeo, un texto…
-pub fn is_foreign_ext(ext: &str) -> bool {
-    is_image_ext(ext) || OTHER.contains(&ext)
-}
-
-pub fn is_image_ext(ext: &str) -> bool {
-    IMAGE.contains(&ext)
+    Kind::of_ext(ext).is_some()
 }
 
 /// Idioma que nombra una palabra. `strict` admite solo las que no se confunden
@@ -524,9 +506,13 @@ pub fn parse(name: &str) -> ParsedName {
 }
 
 /// Interpreta el nombre de un archivo que está en un mensaje. Dos «0.cbr» no son el
-/// mismo cómic.
+/// mismo cómic, ni dos «Foto 1.jpg» la misma foto.
 pub fn parse_at(name: &str, chat: i64, msg: i64) -> ParsedName {
     let mut p = parse(name);
+    if !Kind::of(name).is_comic() {
+        p.place = Some((chat, msg));
+        return p;
+    }
     if p.is_bare() {
         p.place = Some((chat, msg));
         if p.number().is_none() {

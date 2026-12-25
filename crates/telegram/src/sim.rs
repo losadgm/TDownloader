@@ -564,6 +564,10 @@ impl Builder {
         self.text(t);
         if let Some(m) = self.messages.last_mut() {
             m.picture = Some(Picture::Photo);
+            m.file = Some(FileInfo {
+                name: format!("{}.jpg", t.lines().next().unwrap_or(t)),
+                size: 150_000,
+            });
         }
     }
     fn file(&mut self, name: &str) {

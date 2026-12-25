@@ -1,6 +1,6 @@
 import { ListView } from "std-widgets.slint";
 import { Theme, Icons } from "theme.slint";
-import { Button, ButtonKind, Icon, Spinner, HintBar, StatusPage, KeyScroll } from "widgets.slint";
+import { Button, ButtonKind, CheckBox, Icon, Popover, Spinner, HintBar, StatusPage, KeyScroll } from "widgets.slint";
 
 // Estado de una fuente frente al gestor de descargas.
 export enum Fetch { none, active, stopped, done, external }
@@ -20,8 +20,119 @@ export struct Row {
     more: int,
     expanded: bool,
     fetch: Fetch,
+    // Se puede marcar para descargar varios a la vez, y si lo está.
+    pickable: bool,
+    picked: bool,
     result: int,
     index: int,
+}
+
+// Un tipo de archivo que se puede ver o no.
+export struct KindItem {
+    name: string,
+    detail: string,
+    on: bool,
+    // Falta alguna de sus extensiones.
+    partial: bool,
+    // Tiene varias entre las que elegir.
+    choice: bool,
+}
+
+// Una extensión concreta del tipo desplegado.
+export struct ExtItem {
+    name: string,
+    count: string,
+    on: bool,
+}
+
+component KindRow inherits Rectangle {
+    in property <KindItem> item;
+    in property <bool> open;
+    callback toggled();
+    callback expand();
+    height: max(46px, texts.preferred-height + 8px);
+    border-radius: 6px;
+    background: ta.has-hover ? Theme.flat-hover : transparent;
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 4px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            CheckBox {
+                checked: root.item.on;
+                partial: root.item.partial;
+                label: root.item.name;
+                toggled => { root.toggled(); }
+            }
+        }
+        texts := VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text {
+                text: root.item.name;
+                color: Theme.window-fg;
+                font-size: Theme.font-size;
+                overflow: elide;
+            }
+            Text {
+                text: root.item.detail;
+                color: Theme.dim-fg;
+                font-size: Theme.caption-size;
+                overflow: elide;
+            }
+        }
+        if root.item.choice: VerticalLayout {
+            alignment: center;
+            Button {
+                kind: ButtonKind.flat;
+                circular: true;
+                show-icon: true;
+                icon: root.open ? Icons.collapse : Icons.expand;
+                tooltip: "Elegir extensiones";
+                clicked => { root.expand(); }
+            }
+        }
+    }
+}
+
+component ExtChip inherits Rectangle {
+    in property <ExtItem> item;
+    callback toggled();
+    border-radius: self.height / 2;
+    background: root.item.on ? Theme.accent-bg.with-alpha(ta.has-hover ? 0.34 : 0.24) : ta.has-hover ? Theme.flat-active : Theme.button-bg;
+    accessible-role: checkbox;
+    accessible-checkable: true;
+    accessible-checked: root.item.on;
+    accessible-label: root.item.name;
+    accessible-action-default => { root.toggled(); }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 5px;
+        alignment: center;
+        Text {
+            text: root.item.name;
+            color: root.item.on ? Theme.window-fg : Theme.dim-fg;
+            font-size: Theme.small-size;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.item.count;
+            color: Theme.dim-fg;
+            font-size: Theme.caption-size;
+            vertical-alignment: center;
+        }
+    }
 }
 
 component ResultRow inherits VerticalLayout {
@@ -33,6 +144,7 @@ component ResultRow inherits VerticalLayout {
     callback get();
     callback toggle();
     callback show-card();
+    callback mark();
 
     property <string> verb: root.item.fetch == Fetch.active ? "Descargando"
         : root.item.fetch == Fetch.done ? "Descargado"
@@ -51,7 +163,7 @@ component ResultRow inherits VerticalLayout {
         border-radius: Theme.radius-large;
         background: touch.has-hover ? Theme.flat-hover : Theme.card-bg;
         border-width: 1px;
-        border-color: Theme.card-border;
+        border-color: root.item.picked ? Theme.accent-bg : Theme.card-border;
         touch := TouchArea {
             enabled: !root.item.loading;
             mouse-cursor: pointer;
@@ -61,9 +173,22 @@ component ResultRow inherits VerticalLayout {
         }
         HorizontalLayout {
             padding: root.item.head ? 8px : 6px;
-            padding-left: root.item.head ? 8px : 14px;
+            padding-left: 8px;
             padding-right: root.item.head ? 12px : 6px;
             spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                // El hueco se deja siempre, para que las portadas queden alineadas.
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    if root.item.pickable: CheckBox {
+                        checked: root.item.picked;
+                        label: "Marcar " + root.item.title;
+                        toggled => { root.mark(); }
+                    }
+                }
+            }
             if root.item.head: VerticalLayout {
                 alignment: center;
                 // El mismo sitio con portada que sin ella, para que nada salte al llegar.
@@ -190,6 +315,24 @@ export component SearchView inherits VerticalLayout {
     in property <string> advice-tip;
     in property <bool> advice-busy;
     in property <string> hint;
+    // Tipos de archivo que se ven.
+    in property <[KindItem]> kinds;
+    in property <string> kinds-text;
+    callback toggle-kind(int);
+    // Extensiones del tipo desplegado, si hay alguno.
+    in property <[ExtItem]> exts;
+    in property <int> open-kind;
+    callback toggle-ext(int);
+    callback expand-kind(int);
+    // Lo marcado para descargar a la vez.
+    in property <string> marked-text;
+    in property <string> marked-action;
+    in property <bool> can-mark-all;
+    in property <bool> marking;
+    callback mark(Row);
+    callback mark-all();
+    callback mark-none();
+    callback get-marked();
     callback ask-model();
     callback close-hint();
     // Primera fila que se ve y cuántas caben.
@@ -203,7 +346,7 @@ export component SearchView inherits VerticalLayout {
     padding: 14px;
     spacing: 10px;
 
-    if root.note != "" || root.can-show-all || root.any-picked: HorizontalLayout {
+    HorizontalLayout {
         spacing: 8px;
         Text {
             text: root.note;
@@ -217,10 +360,103 @@ export component SearchView inherits VerticalLayout {
             kind: ButtonKind.flat;
             show-icon: true;
             icon: Icons.close;
-            text: "Quitar filtro";
+            text: root.width < 560px ? "" : "Quitar filtro";
+            tooltip: "Buscar en todos los chats";
             clicked => { root.pick-none(); }
         }
         if root.can-show-all: Button { text: "Ver más"; clicked => { root.show-all(); } }
+        if root.can-mark-all: Button {
+            text: root.width < 480px ? "Todo" : "Seleccionar todo";
+            tooltip: "Marca todo lo que sale con esta búsqueda y estos filtros";
+            enabled: !root.marking;
+            clicked => { root.mark-all(); }
+        }
+        Rectangle {
+            horizontal-stretch: 0;
+            width: kinds-button.preferred-width;
+            kinds-button := Button {
+                text: root.kinds-text;
+                show-icon: true;
+                icon: Icons.expand;
+                tooltip: "Tipos de archivo";
+                clicked => {
+                    root.expand-kind(-1);
+                    kinds-menu.show();
+                }
+            }
+            kinds-menu := PopupWindow {
+                x: parent.width - self.width;
+                y: parent.height + 6px;
+                width: 310px;
+                // Lo que quepa debajo del botón: el resto se desplaza.
+                height: min(self.wanted, max(200px, root.height - 60px));
+                property <length> chip: Theme.font-size * 2.1;
+                property <length> chips: ceil(root.exts.length / 2) * (self.chip + 6px) + 8px;
+                property <length> wanted: types.preferred-height;
+                // Se marcan varios seguidos.
+                close-policy: PopupClosePolicy.close-on-click-outside;
+                Popover {
+                    clip: true;
+                    Flickable {
+                        content-height: types.preferred-height;
+                        types := VerticalLayout {
+                            width: parent.width;
+                            padding: 6px;
+                            for k[i] in root.kinds: VerticalLayout {
+                                KindRow {
+                                    item: k;
+                                    open: i == root.open-kind;
+                                    toggled => { root.toggle-kind(i); }
+                                    expand => { root.expand-kind(self.open ? -1 : i); }
+                                }
+                                if i == root.open-kind: Rectangle {
+                                    height: kinds-menu.chips;
+                                    for e[n] in root.exts: ExtChip {
+                                        x: 6px + mod(n, 2) * (self.width + 6px);
+                                        y: 2px + floor(n / 2) * (kinds-menu.chip + 6px);
+                                        width: (parent.width - 18px) / 2;
+                                        height: kinds-menu.chip;
+                                        item: e;
+                                        toggled => { root.toggle-ext(n); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if root.marked-text != "": Rectangle {
+        border-radius: Theme.radius-large;
+        background: Theme.accent-bg.with-alpha(0.16);
+        HorizontalLayout {
+            padding: 8px;
+            padding-left: 14px;
+            spacing: 8px;
+            Text {
+                text: root.marked-text;
+                color: Theme.window-fg;
+                font-size: Theme.font-size;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            Button {
+                kind: ButtonKind.flat;
+                text: "Quitar";
+                tooltip: "Desmarcar todo";
+                clicked => { root.mark-none(); }
+            }
+            Button {
+                kind: ButtonKind.suggested;
+                show-icon: true;
+                icon: Icons.download;
+                text: root.marked-action;
+                clicked => { root.get-marked(); }
+            }
+        }
     }
     if root.hint != "" && root.advice == "": HintBar {
         text: root.hint;
@@ -278,6 +514,7 @@ export component SearchView inherits VerticalLayout {
                 tight: root.width < 420px;
                 get => { root.get(r); }
                 toggle => { root.toggle(r.result); }
+                mark => { root.mark(r); }
                 show-card => { root.show-card(r.result); }
             }
         }

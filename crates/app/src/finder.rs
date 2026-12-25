@@ -7,10 +7,11 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use tdl_core::{
-    Card, Edition, Filter, Find, Ideas, Issue, Outcome, ResultGroup, Searcher, Shot, Stretch,
-    Wanted,
+    Card, Edition, Filter, Find, Ideas, Issue, Kind, Outcome, ResultGroup, Searcher, Shot, Source,
+    Stretch, Wanted,
 };
 use tdl_metadata::covers::{self, Pixels};
+use tdl_telegram::NewDownload;
 
 pub enum Ask {
     /// El índice ya existe y se puede abrir.
@@ -25,12 +26,16 @@ pub enum Ask {
     Covers(Vec<Subject>),
     /// Imágenes recién llegadas de Telegram: chat, mensaje y contenido.
     Keep(Vec<(i64, i64, Vec<u8>)>),
+    /// Todo lo que se puede descargar del catálogo, con ese filtro.
+    All(Filter),
+    /// Las extensiones que hay de cada tipo de archivo.
+    Extensions,
     /// Hay contenido nuevo: conviene repetir la última consulta.
     Changed,
 }
 
 /// Un cómic y los archivos o enlaces que se tienen de él.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Subject {
     pub wanted: Wanted,
     pub items: Vec<i64>,
@@ -42,9 +47,9 @@ pub struct Cover {
     pub pixels: Option<Pixels>,
     /// Imagen de Telegram que aún no se ha bajado.
     pub shot: Option<Shot>,
-    /// No la hay mejor en el catálogo.
+    /// No hace falta la del catálogo.
     pub settled: bool,
-    /// Es la de Telegram, y solo de este cómic.
+    /// Es la de Telegram. Si no, puede no ser la suya: se ha encontrado por el nombre.
     pub posted: bool,
     /// Dónde está la imagen de Telegram, o estará cuando se baje.
     pub own: Option<Own>,
@@ -116,6 +121,46 @@ pub enum Found {
     },
     /// Otro de sus tramos.
     Stretch(usize, Vec<ResultGroup>),
+    /// Lo que se ha pedido con [`Ask::All`].
+    All(Filter, Vec<Bundle>),
+    /// Lo que se ha pedido con [`Ask::Extensions`].
+    Extensions(Vec<(Kind, String, u64)>),
+}
+
+/// Una copia de un cómic, para descargarla.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bundle {
+    /// Su primer elemento: la distingue de las demás.
+    pub item: i64,
+    pub files: Vec<NewDownload>,
+}
+
+impl Bundle {
+    /// `None` si es un enlace: eso no se descarga desde aquí.
+    pub fn of(s: &Source) -> Option<Self> {
+        if s.parts.iter().any(|p| p.url.is_some()) {
+            return None;
+        }
+        let files = s.parts.iter().map(|p| NewDownload {
+            chat: s.chat_id,
+            msg: p.msg_id,
+            name: p.name.clone(),
+            size: p.size,
+        });
+        Some(Self {
+            item: s.parts.first()?.item,
+            files: files.collect(),
+        })
+    }
+
+    /// La primera que se puede descargar.
+    pub fn best(r: &ResultGroup) -> Option<Self> {
+        r.sources.iter().find_map(Self::of)
+    }
+
+    pub fn size(&self) -> u64 {
+        self.files.iter().map(|f| f.size).sum()
+    }
 }
 
 /// Tamaño de las portadas de la lista: el doble de lo que ocupan.
@@ -223,6 +268,19 @@ fn run(rx: &Receiver<Ask>, folder: &Path, answer: &dyn Fn(String, Result<Found, 
                         }
                     }
                 }
+                Ask::All(filter) => {
+                    if let Some(s) = &searcher {
+                        let all = everything(s, &filter);
+                        let all = all.map(|all| Found::All(filter, all));
+                        answer(String::new(), all.map_err(|e| e.to_string()));
+                    }
+                }
+                Ask::Extensions => {
+                    if let Some(s) = &searcher {
+                        let all = s.extensions().map(Found::Extensions);
+                        answer(String::new(), all.map_err(|e| e.to_string()));
+                    }
+                }
                 Ask::Changed => changed = true,
             }
         }
@@ -258,42 +316,43 @@ fn run(rx: &Receiver<Ask>, folder: &Path, answer: &dyn Fn(String, Result<Found, 
     }
 }
 
-/// Primero la imagen con que se publicó, si es solo de ese cómic; luego la del
-/// catálogo, y si no, la que encabeza varios números.
+/// La imagen con que se publicó y, si no hay, la del catálogo: esa se ha buscado por el
+/// nombre, y puede ser la de otro que se llame igual.
 fn cover(s: Option<&Searcher>, folder: &Path, of: &Subject, most: Option<(u32, u32)>) -> Cover {
     let shot = s.and_then(|s| s.picture(&of.items).unwrap_or_default());
-    let posted = shot.map(|s| covers::posted(folder, s.chat, s.msg));
-    let own = || covers::load(posted.as_deref()?, most);
-    let known = || covers::load(&covers::path(folder, &of.wanted), most);
-    let missing = shot.filter(|_| posted.as_ref().is_some_and(|p| !p.exists()));
-    let exact = shot.is_some_and(|s| s.exact);
-    if exact && let Some(pixels) = own() {
+    let path = shot.map(|s| covers::posted(folder, s.chat, s.msg));
+    let there = path.as_ref().is_some_and(|p| p.exists());
+    let own = shot.zip(path).map(|(s, path)| Own {
+        path,
+        shared: !s.exact,
+    });
+    let posted = own.as_ref().filter(|_| there);
+    let posted = posted.and_then(|o| covers::load(&o.path, most));
+    if posted.is_some() {
         return Cover {
-            pixels: Some(pixels),
+            pixels: posted,
             shot: None,
             settled: true,
             posted: true,
-            own: posted.clone().map(|path| Own {
-                path,
-                shared: false,
-            }),
+            own,
         };
     }
-    let known = known();
-    let settled = known.is_some();
-    // Con la del catálogo, la compartida ya no hace falta.
-    let missing = missing.filter(|_| exact || !settled);
-    let path = posted.clone().filter(|p| missing.is_some() || p.exists());
+    let known = covers::load(&covers::path(folder, &of.wanted), most);
     Cover {
-        pixels: known.or_else(own),
-        shot: missing,
-        settled,
+        settled: known.is_some(),
+        pixels: known,
+        shot: shot.filter(|_| !there),
         posted: false,
-        own: path.map(|path| Own {
-            path,
-            shared: !exact,
-        }),
+        own,
     }
+}
+
+fn everything(s: &Searcher, filter: &Filter) -> tdl_core::Result<Vec<Bundle>> {
+    let mut all = Vec::new();
+    for part in s.stretches(filter, 1000)? {
+        all.extend(s.stretch(filter, &part)?.iter().filter_map(Bundle::best));
+    }
+    Ok(all)
 }
 
 fn details(s: &Searcher, folder: &Path, of: &Subject) -> tdl_core::Result<Details> {

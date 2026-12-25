@@ -1,7 +1,7 @@
 //! Gestor de descargas: cola persistente, varias a la vez, con pausa,
 //! reanudación y reintentos. Un único actor es dueño del estado.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -259,7 +259,19 @@ impl<T: Telegram> Actor<T> {
 
     fn handle(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::Add(new, folder) => new.into_iter().for_each(|n| self.add(n, &folder)),
+            Cmd::Add(new, folder) => {
+                // Pueden ser miles: no se repasan todas con cada una.
+                let known = self.items.iter().enumerate();
+                let known = known.filter(|(_, i)| !i.removed);
+                let mut known: HashMap<(i64, i64), usize> = known
+                    .map(|(at, i)| ((i.entry.chat, i.entry.msg), at))
+                    .collect();
+                let paths = self.items.iter().map(|i| i.entry.path.clone());
+                let mut taken: HashSet<PathBuf> = paths.collect();
+                for n in new {
+                    self.add(n, &folder, &mut known, &mut taken);
+                }
+            }
             Cmd::Pause(id) => {
                 for i in self
                     .items
@@ -336,12 +348,15 @@ impl<T: Telegram> Actor<T> {
         }
     }
 
-    fn add(&mut self, n: NewDownload, folder: &Path) {
-        if let Some(at) = self
-            .items
-            .iter()
-            .position(|i| i.entry.chat == n.chat && i.entry.msg == n.msg && !i.removed)
-        {
+    /// `known`: dónde está cada una; `taken`: los sitios ya reservados.
+    fn add(
+        &mut self,
+        n: NewDownload,
+        folder: &Path,
+        known: &mut HashMap<(i64, i64), usize>,
+        taken: &mut HashSet<PathBuf>,
+    ) {
+        if let Some(&at) = known.get(&(n.chat, n.msg)) {
             let i = &mut self.items[at];
             let lost = i.entry.state == DownloadState::Done && !i.entry.path.exists();
             if lost {
@@ -353,9 +368,9 @@ impl<T: Telegram> Actor<T> {
             return;
         }
         let name = safe_name(&n.name);
-        let path = free_path(folder, &name, |p| {
-            self.items.iter().any(|i| i.entry.path == p)
-        });
+        let path = free_path(folder, &name, |p| taken.contains(p));
+        taken.insert(path.clone());
+        known.insert((n.chat, n.msg), self.items.len());
         let mut entry = Entry {
             id: 0,
             chat: n.chat,

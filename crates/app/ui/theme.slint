@@ -56,9 +56,11 @@ export global Icons {
     in property <image> error: @image-url("icons/dialog-error-symbolic.svg");
     in property <image> warning: @image-url("icons/dialog-warning-symbolic.svg");
     in property <image> info: @image-url("icons/dialog-information-symbolic.svg");
-    in property <image> open: @image-url("icons/document-open-symbolic.svg");
+    // Siempre este: en casi todos los temas, el de abrir un archivo es otra carpeta.
+    out property <image> open: @image-url("icons/open-file.svg");
     in property <image> refresh: @image-url("icons/view-refresh-symbolic.svg");
     in property <image> expand: @image-url("icons/pan-down-symbolic.svg");
+    out property <image> collapse: @image-url("icons/pan-up.svg");
     in property <image> search: @image-url("icons/system-search-symbolic.svg");
     in property <image> avatar: @image-url("icons/avatar-default-symbolic.svg");
     in property <image> plus: @image-url("icons/list-add-symbolic.svg");

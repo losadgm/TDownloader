@@ -345,6 +345,7 @@ fn main() -> tdl_core::Result<()> {
                 Filter {
                     chats: vec![-1003],
                     limit: 0,
+                    ..Filter::default()
                 },
             ),
         ] {
@@ -376,6 +377,7 @@ fn main() -> tdl_core::Result<()> {
             Filter {
                 chats: vec![-1003],
                 limit: 0,
+                ..Filter::default()
             },
         ),
     ] {

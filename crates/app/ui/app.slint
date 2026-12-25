@@ -1,8 +1,8 @@
 import { Palette } from "std-widgets.slint";
 import { Theme, Icons } from "theme.slint";
-import { Button, ButtonKind, Entry, Icon, Switch, Separator, Popover, PanelGrip, ScrollKeys, ScrollArea, ScrollZone, TabItem } from "widgets.slint";
+import { ToggleGroup, Button, ButtonKind, Entry, Icon, Switch, Separator, Popover, PanelGrip, ScrollKeys, ScrollArea, ScrollZone, TabItem } from "widgets.slint";
 import { Login, Stage } from "login.slint";
-import { SearchView, Row, Fetch } from "search.slint";
+import { SearchView, Row, Fetch, KindItem, ExtItem } from "search.slint";
 import { DownloadsPanel, Download, Phase } from "panel.slint";
 import { CardPanel, Card, Offer } from "card.slint";
 import { ChatsView, Chat } from "chats.slint";
@@ -10,7 +10,7 @@ import { Sidebar, Pick } from "sidebar.slint";
 import { ModelDialog } from "model.slint";
 import { AccountDialog } from "account.slint";
 
-export { Theme, Icons, Offer, Row, Pick, Fetch, Download, Phase, Chat, Stage, TabItem }
+export { Theme, Icons, Offer, Row, KindItem, ExtItem, Pick, Fetch, Download, Phase, Chat, Stage, TabItem }
 
 export enum View { search, chats }
 
@@ -181,6 +181,21 @@ export component App inherits Window {
     callback get(Row);
     callback toggle(int);
     callback show-all();
+    in property <[KindItem]> kinds;
+    in property <string> kinds-text;
+    callback toggle-kind(int);
+    in property <[ExtItem]> exts;
+    in property <int> open-kind: -1;
+    callback toggle-ext(int);
+    callback expand-kind(int);
+    in property <string> marked-text;
+    in property <string> marked-action;
+    in property <bool> can-mark-all;
+    in-out property <bool> marking;
+    callback mark(Row);
+    callback mark-all();
+    callback mark-none();
+    callback get-marked();
     callback pick(string);
     callback pick-none();
 
@@ -291,6 +306,9 @@ export component App inherits Window {
     in-out property <bool> panel-open: true;
     in-out property <float> panel-width: 390;
     in property <float> zoom: 1;
+    // Apariencia: la del sistema, clara u oscura.
+    in property <int> look;
+    callback set-look(int);
     callback change-zoom(int);
 
     // Cambia con la escala de la ventana (otra pantalla, por ejemplo).
@@ -300,15 +318,16 @@ export component App inherits Window {
 
     // El sistema manda sobre los colores solo donde no hay un tema que leer.
     in property <bool> follow-system;
-    out property <bool> system-dark: root.follow-system && Palette.color-scheme == ColorScheme.dark;
+    // La paleta no dice cuál es el del sistema si se le ha puesto uno, y sin ponérselo
+    // solo se le nota en los colores.
+    property <color> system-bg: Palette.background;
+    out property <bool> system-dark: root.follow-system && root.system-bg.to-hsv().value < 0.5;
     changed system-dark => { root.system-dark-changed(root.system-dark); }
     callback system-dark-changed(bool);
     property <bool> theme-dark: Theme.dark;
     changed theme-dark => { root.sync-palette(); }
-    function sync-palette() {
-        if !root.follow-system {
-            Palette.color-scheme = root.theme-dark ? ColorScheme.dark : ColorScheme.light;
-        }
+    public function sync-palette() {
+        Palette.color-scheme = root.follow-system ? ColorScheme.unknown : Theme.dark ? ColorScheme.dark : ColorScheme.light;
     }
     init => {
         root.sync-palette();
@@ -552,6 +571,14 @@ export component App inherits Window {
                                 }
                             }
                             Separator { }
+                            VerticalLayout {
+                                padding: 8px;
+                                ToggleGroup {
+                                    items: [{ title: "Sistema" }, { title: "Claro" }, { title: "Oscuro" }];
+                                    current: root.look;
+                                    changed-tab(i) => { root.set-look(i); }
+                                }
+                            }
                             StepperRow {
                                 text: "Texto e iconos";
                                 value: round(root.zoom * 100) + " %";
@@ -674,6 +701,21 @@ export component App inherits Window {
                             close-hint => { root.close-hint(); }
                             show-card(i) => { root.show-card(i); }
                             viewed(top, fit) => { root.viewed(top, fit); }
+                            kinds: root.kinds;
+                            kinds-text: root.kinds-text;
+                            toggle-kind(i) => { root.toggle-kind(i); }
+                            exts: root.exts;
+                            open-kind: root.open-kind;
+                            toggle-ext(i) => { root.toggle-ext(i); }
+                            expand-kind(i) => { root.expand-kind(i); }
+                            marked-text: root.marked-text;
+                            marked-action: root.marked-action;
+                            can-mark-all: root.can-mark-all;
+                            marking: root.marking;
+                            mark(r) => { root.mark(r); }
+                            mark-all => { root.mark-all(); }
+                            mark-none => { root.mark-none(); }
+                            get-marked => { root.get-marked(); }
                         }
                         if root.view == View.chats: ChatsView {
                             width: 100%;

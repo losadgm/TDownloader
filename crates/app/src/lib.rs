@@ -153,12 +153,12 @@ pub fn open(options: Options) -> Result<Running, Failure> {
     let layout = options.data.join("ventana.conf");
     let prefs = Prefs::load(&layout);
     // Leer el tema del escritorio cuesta unos 50 ms: mientras, se va creando la ventana.
-    let theme = theme::Loader::start();
+    let theme = theme::Loader::start(prefs.look);
     // Con él, el escritorio encuentra el icono y agrupa las ventanas.
     let _ = slint::set_xdg_app_id("tdownloader");
 
     let app = App::new()?;
-    theme.finish(&app);
+    let painter = theme.finish(&app);
     app.set_sidebar_open(prefs.sidebar_open);
     app.set_side_width(prefs.side_width);
     app.set_panel_open(prefs.panel_open);
@@ -204,13 +204,16 @@ pub fn open(options: Options) -> Result<Running, Failure> {
         assistant,
         (chosen, models, meter, readings),
         options.data.join("catalogo.clave"),
-        &prefs,
+        (painter, &prefs),
     );
     let updater = update::start(options.hub.clone(), |t| on_ui(move |ui| ui.updated(t)));
     ui::with(|ui| ui.updates_ready(updater, options.hub));
     app.show()?;
     slint::Timer::single_shot(std::time::Duration::ZERO, || {
-        ui::with(|ui| ui.check_scale())
+        ui::with(|ui| {
+            ui.check_scale();
+            ui.check_frame();
+        })
     });
 
     let handle = runtime.handle().clone();

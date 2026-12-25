@@ -24,6 +24,18 @@ está en el llavero del sistema o, si no hay, en un archivo que solo puede leer 
 usuario. Al cerrar sesión se borra. De los chats que no permiten guardar su contenido no
 se descarga nada.
 
+## Qué se busca y se descarga
+
+El botón de la derecha, sobre la lista, elige los tipos de archivo: lectura, comprimidos,
+imágenes, vídeos, audio, documentos y otros. Cada uno se despliega para quedarse solo con
+algunas extensiones. De serie salen los dos primeros. La primera vez que se pide un tipo
+se vuelven a leer los chats elegidos, porque hasta entonces no se había guardado; quitarlo
+solo lo esconde.
+
+Con las casillas se marcan varios archivos, aunque sean de búsquedas distintas, y se
+descargan a la vez. «Seleccionar todo» marca lo que sale con la búsqueda y los filtros
+puestos: de cada cómic, una copia. Con más de 200 se pide confirmación.
+
 ## El modelo de IA
 
 Es opcional, y de serie no hay ninguno. Hace tres cosas:
@@ -70,8 +82,9 @@ la puede leer tu usuario.
 ## Fichas y portadas
 
 La portada es la imagen del propio mensaje de Telegram: la foto, la vista previa del
-enlace, la miniatura del archivo, la foto de su álbum o la que lo encabeza. Si no
-hay, o si una misma foto encabeza varios números, se usa la del catálogo.
+enlace, la miniatura del archivo, la foto de su álbum o la que lo encabeza. Solo si no
+hay ninguna se usa la que se encuentre en internet, y la ficha avisa de que puede no ser
+la de ese archivo.
 
 Al pulsar un cómic se ve qué número es exactamente, con su portada, fecha, páginas,
 autores y personajes. Lo da [Grand Comics Database](https://www.comics.org/), que

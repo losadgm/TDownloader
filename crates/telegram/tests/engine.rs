@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tdl_core::{Filter, Searcher};
+use tdl_core::{Filter, Kind, Kinds, Picture, Searcher};
 use tdl_telegram::engine::index_path;
 use tdl_telegram::sim::{self, SimOptions};
 use tdl_telegram::{ChatInfo, ChatKind, ChatRow, Engine, Event, Login, Sim, SyncStatus};
@@ -274,8 +274,13 @@ async fn cambiar_de_idea_deprisa() {
         r.engine.select_chat(-5, false);
     }
     r.engine.select_chat(-5, true);
+    // Con el equipo ocupado puede tardar; después, no debe cambiar.
+    r.synced(400).await;
     let quiet = Duration::from_millis(500);
-    let mut last = SyncStatus::default();
+    let mut last = SyncStatus {
+        indexed: 400,
+        ..SyncStatus::default()
+    };
     while let Ok(Some(e)) = tokio::time::timeout(quiet, r.events.recv()).await {
         if let Event::Sync(s) = e {
             last = s;
@@ -499,4 +504,35 @@ async fn sesion_cerrada_desde_fuera() {
     assert!(why.contains("cerrado"), "{why}");
     // Lo indexado sigue ahí.
     assert!(first(dir.path(), "saga 2").is_some());
+}
+
+/// Al pedir otro tipo de archivo se busca en lo que ya estaba leído.
+#[tokio::test(start_paused = true)]
+async fn los_tipos_nuevos_se_buscan_en_lo_ya_leido() {
+    let dir = tempfile::tempdir().unwrap();
+    let info = ChatInfo {
+        id: -1_000_000_000_009,
+        title: "Cómics".into(),
+        kind: ChatKind::Channel,
+    };
+    let message = |n: i64| match n % 10 {
+        0 => sim::file(n, n, &format!("Vídeo {n}.mp4"), 10),
+        5 => tdl_core::Message {
+            picture: Some(Picture::Photo),
+            ..sim::file(n, n, &format!("Foto {n}.jpg"), 10)
+        },
+        _ => sim::file(n, n, &format!("Saga {n:04}.cbz"), 10),
+    };
+    let chats = vec![(info.clone(), (1..=500).map(message).collect())];
+    let mut rig = start(Sim::new(SimOptions::instant(), chats), dir.path());
+    rig.chats().await;
+    rig.engine.select_chat(info.id, true);
+    assert_eq!(rig.synced(400).await, 400);
+    let with = |k| Kinds::default().toggled(k);
+    rig.engine.need_kinds(with(Kind::Video));
+    assert_eq!(rig.synced(450).await, 450);
+    // Dejar de verlos no los olvida, y pedir otro suma.
+    rig.engine.need_kinds(Kinds::default());
+    rig.engine.need_kinds(with(Kind::Image));
+    assert_eq!(rig.synced(500).await, 500);
 }

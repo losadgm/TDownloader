@@ -10,9 +10,11 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use crate::cards::{self, Card};
 use crate::finds::{self, Find};
 use crate::issues::{self, Edition, Issue, Wanted};
+use crate::kinds::{Kind, Kinds};
 use crate::parser::{self, ParsedName, Range};
 use crate::store::{
-    Shot, chat_token, context, items_near, open_connection, picture, set_key, text_tokens,
+    Shot, chat_token, context, items_near, kind_token, open_connection, picture, set_key,
+    text_tokens,
 };
 use crate::text::{fold, index_tokens, is_stopword, is_vague, key, key_of, stem, words};
 use crate::vocab::Vocab;
@@ -23,6 +25,8 @@ use crate::{Result, links};
 const DESCRIPTION: usize = 5;
 /// Letras del fragmento de sinopsis que se enseña.
 const SNIPPET: usize = 150;
+/// Resultados si no se piden más.
+const DEFAULT: usize = 50;
 /// Candidatos que se puntúan por consulta.
 const CANDIDATES: usize = 400;
 /// Mensajes cuyo texto encaja que se tienen en cuenta.
@@ -34,12 +38,22 @@ const PER_CARD: usize = 20;
 /// la contiene solo cuesta tiempo.
 const TOO_COMMON: u32 = 50_000;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Filter {
     /// Chats donde buscar; vacío significa todos.
     pub chats: Vec<i64>,
+    /// Tipos de archivo que interesan.
+    pub kinds: Kinds,
+    /// Extensiones que no, aunque su tipo interese.
+    pub without: Vec<String>,
     /// Resultados como máximo; 0 significa 50.
     pub limit: usize,
+}
+
+impl Filter {
+    fn most(&self) -> usize {
+        if self.limit == 0 { DEFAULT } else { self.limit }
+    }
 }
 
 /// Cuánto se ajusta un resultado a lo pedido, de mejor a peor.
@@ -222,7 +236,7 @@ impl Searcher {
         let Some(q) = self.parse_query(text)? else {
             return Ok(Outcome::default());
         };
-        let limit = if filter.limit == 0 { 50 } else { filter.limit };
+        let limit = filter.most();
 
         let mut found: HashMap<i64, Scored> = HashMap::new();
         collect(
@@ -267,7 +281,9 @@ impl Searcher {
             lead_with_each_series(&mut results[start..]);
         }
         let confident = is_confident(&q, &results);
-        results.truncate(limit);
+        // De lo que solo se parece basta con lo primero.
+        let sure = results.partition_point(|r| r.tier != Tier::Approx);
+        results.truncate(limit.min(sure.max(DEFAULT)));
         Ok(Outcome {
             results,
             confident,
@@ -309,7 +325,7 @@ impl Searcher {
             let number = g.info.number().map(|n| (n.start, n.end));
             seen.insert((g.info.title_key(), number, g.info.subtitle.clone()))
         });
-        results.truncate(if filter.limit == 0 { 50 } else { filter.limit });
+        results.truncate(filter.most());
         Ok(Outcome {
             results,
             ..Outcome::default()
@@ -321,7 +337,7 @@ impl Searcher {
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT title_key, ifnull(num, -1), count(*) FROM items WHERE 1{}
              GROUP BY title_key, num ORDER BY title_key, num",
-            chat_condition(filter)
+            condition(filter)
         ))?;
         let mut rows = stmt.query([])?;
         let mut all: Vec<Stretch> = Vec::new();
@@ -356,7 +372,7 @@ impl Searcher {
              WHERE title_key BETWEEN ?1 AND ?3
                AND (title_key > ?1 OR ifnull(num, -1) >= ?2)
                AND (title_key < ?3 OR ifnull(num, -1) <= ?4){}",
-            chat_condition(filter)
+            condition(filter)
         ))?;
         let (from, to) = (&of.first, &of.last);
         let range = params![from.title_key, from.num, to.title_key, to.num];
@@ -546,7 +562,7 @@ impl Searcher {
             sql.push_str(" AND num BETWEEN ?2 AND ?3");
             args.extend([i64::from(n.start).into(), i64::from(n.end).into()]);
         }
-        sql.push_str(&chat_condition(filter));
+        sql.push_str(&condition(filter));
         sql.push_str(&format!(" ORDER BY num LIMIT {limit}"));
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(params_from_iter(args), read_row)?;
@@ -563,12 +579,22 @@ impl Searcher {
         } else {
             "ORDER BY rank"
         };
+        // Las extensiones no están en el índice de texto.
+        let from = if filter.without.is_empty() {
+            format!(
+                "(SELECT rowid FROM names WHERE names MATCH ?1 {order} LIMIT ?2) f JOIN items i ON i.id = f.rowid"
+            )
+        } else {
+            let condition = condition(filter);
+            format!(
+                "names JOIN items i ON i.id = names.rowid WHERE names MATCH ?1{condition} {order} LIMIT ?2"
+            )
+        };
         let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT i.id, i.chat_id, i.msg_id, i.date, i.name, i.url, i.size
-             FROM (SELECT rowid FROM names WHERE names MATCH ?1 {order} LIMIT ?2) f
-             JOIN items i ON i.id = f.rowid"
+            "SELECT i.id, i.chat_id, i.msg_id, i.date, i.name, i.url, i.size FROM {from}"
         ))?;
-        let rows = stmt.query_map((in_chats(expr, filter), CANDIDATES as i64), read_row)?;
+        let expr = of_kinds(&in_chats(expr, filter), filter);
+        let rows = stmt.query_map((expr, CANDIDATES as i64), read_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -614,9 +640,10 @@ impl Searcher {
                 *w = 6.0;
             }
         }
-        let mut load = self.conn.prepare_cached(
-            "SELECT id, chat_id, msg_id, date, name, url, size FROM items WHERE id = ?1",
-        )?;
+        let mut load = self.conn.prepare_cached(&format!(
+            "SELECT id, chat_id, msg_id, date, name, url, size FROM items WHERE id = ?1{}",
+            condition(filter)
+        ))?;
         for (message, text) in hits {
             let words = text_tokens(&text);
             let snippet = snippet(q, &text);
@@ -627,7 +654,8 @@ impl Searcher {
                     term_weights: &weights,
                     snippet: own.then_some(snippet.as_str()),
                 };
-                collect(q, vec![load.query_row([id], read_row)?], near, found);
+                let row = load.query_row([id], read_row).optional()?;
+                collect(q, row.into_iter().collect(), near, found);
             }
         }
         for (series, card) in known {
@@ -656,6 +684,17 @@ impl Searcher {
             )?
             .query_map((in_chats(expr, filter), MESSAGES as i64), |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Las extensiones que hay de cada tipo y cuántos archivos, de más a menos.
+    pub fn extensions(&self) -> Result<Vec<(Kind, String, u64)>> {
+        let mut all = self.conn.prepare_cached(
+            "SELECT kind, ext, COUNT(*) n FROM items GROUP BY kind, ext ORDER BY n DESC",
+        )?;
+        let rows = all.query_map([], |r| Ok((r.get::<_, usize>(0)?, r.get(1)?, r.get(2)?)))?;
+        let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter();
+        let known = rows.filter_map(|(k, ext, n)| Some((*Kind::ALL.get(k)?, ext, n)));
+        Ok(known.collect())
     }
 
     /// La ficha de una serie, si se ha encontrado.
@@ -734,11 +773,12 @@ impl Searcher {
     }
 
     fn load_set(&self, s: &Scored, set: &str) -> Result<Source> {
+        // Con el «+» no recorre el chat entero para ahorrarse ordenar.
         let rows: Vec<Row> = self
             .conn
             .prepare_cached(
                 "SELECT id, chat_id, msg_id, date, name, url, size FROM items
-                 WHERE set_key = ?1 AND chat_id = ?2 ORDER BY msg_id DESC",
+                 WHERE set_key = ?1 AND +chat_id = ?2 ORDER BY msg_id DESC",
             )?
             .query_map((set, s.row.chat), read_row)?
             .collect::<rusqlite::Result<_>>()?;
@@ -879,13 +919,44 @@ fn relaxed(terms: impl Iterator<Item = (String, f32)>) -> Option<String> {
     }
 }
 
-/// Condición SQL que limita a los chats elegidos.
-fn chat_condition(filter: &Filter) -> String {
-    if filter.chats.is_empty() {
-        return String::new();
+/// Condición SQL que limita a los chats y a los tipos elegidos.
+fn condition(filter: &Filter) -> String {
+    let mut sql = String::new();
+    let mut among = |column: &str, ids: Vec<String>| {
+        sql += &format!(" AND {column} IN ({})", ids.join(","));
+    };
+    if !filter.chats.is_empty() {
+        among("chat_id", filter.chats.iter().map(i64::to_string).collect());
     }
-    let ids: Vec<String> = filter.chats.iter().map(i64::to_string).collect();
-    format!(" AND chat_id IN ({})", ids.join(","))
+    if filter.kinds != Kinds::all() {
+        let kinds = filter.kinds.iter().map(|k| (k as u8).to_string());
+        among("kind", kinds.collect());
+    }
+    if !filter.without.is_empty() {
+        let quoted = |e: &String| format!("'{}'", e.replace('\'', "''"));
+        let all: Vec<String> = filter.without.iter().map(quoted).collect();
+        sql += &format!(" AND ext NOT IN ({})", all.join(","));
+    }
+    sql
+}
+
+/// Limita la expresión a los tipos elegidos, sin salir del índice.
+fn of_kinds(expr: &str, filter: &Filter) -> String {
+    let tokens = |all: Kinds| {
+        let marked = all.iter().filter(|k| *k != Kind::Comic);
+        marked.map(kind_token).collect::<Vec<_>>().join(" OR ")
+    };
+    let (with, without) = if filter.kinds.has(Kind::Comic) {
+        // Los cómics no van marcados: se quita lo que no se quiere.
+        let rest = Kind::ALL.into_iter().filter(|k| !filter.kinds.has(*k));
+        ("NOT", rest.collect())
+    } else {
+        ("AND", filter.kinds)
+    };
+    match tokens(without) {
+        none if none.is_empty() => expr.to_owned(),
+        some => format!("({expr}) {with} chat : ({some})"),
+    }
 }
 
 /// Limita la expresión a los chats elegidos, sin salir del índice.
@@ -1044,7 +1115,7 @@ fn score(q: &Query, row: &Row, info: &ParsedName, near: Nearby) -> (Tier, f32) {
             .copied()
             .unwrap_or(q.terms[i].weight)
     };
-    let title = info.title_key();
+    let title = key(&info.title);
     let full = format!("{title}{}", key(&info.subtitle));
     let wanted = q.title_key.as_str();
     let is_title = wanted == title || wanted == full;

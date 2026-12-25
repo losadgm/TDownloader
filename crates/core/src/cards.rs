@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use crate::finds::{self, Find};
 use crate::issues::{self, Edition, Issue, Wanted};
-use crate::store::{open_connection, text_tokens};
+use crate::store::{COMIC, open_connection, text_tokens};
 use crate::text::key;
 use crate::{Result, parser};
 
@@ -165,15 +165,15 @@ impl Cards {
     /// Solo salen las de chats donde se comparten cómics: el nombre de un PDF
     /// suelto en otra conversación puede ser algo privado, y no debe ir a internet.
     pub fn pending(&self, source: &str, limit: usize) -> Result<Vec<Series>> {
-        let mut all = self.conn.prepare_cached(
+        let mut all = self.conn.prepare_cached(&format!(
             "WITH comics AS (
-               SELECT chat_id FROM items GROUP BY chat_id
+               SELECT chat_id FROM items WHERE {COMIC} GROUP BY chat_id
                HAVING sum(url IS NULL AND name LIKE '%.cb_') * 5 >= count(*))
              SELECT title_key, min(name) FROM items
              WHERE title_key <> '' AND title_key NOT LIKE '%@%' AND chat_id IN comics
                AND title_key NOT IN (SELECT title_key FROM lookups WHERE source = ?1)
-             GROUP BY title_key ORDER BY count(*) DESC, title_key LIMIT ?2",
-        )?;
+             GROUP BY title_key ORDER BY count(*) DESC, title_key LIMIT ?2"
+        ))?;
         let series = all.query_map(params![source, limit as i64], |r| {
             Ok(Series {
                 key: r.get(0)?,

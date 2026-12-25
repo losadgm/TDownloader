@@ -1,7 +1,7 @@
 //! Traduce entre el motor y la ventana. Vive entero en el hilo de la interfaz.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -14,21 +14,20 @@ use slint::{
     ComponentHandle, Image, Model, ModelRc, SharedPixelBuffer, SharedString, Timer, TimerMode,
     VecModel, Weak,
 };
-use tdl_core::parser::{is_comic_ext, split_extension};
+use tdl_core::parser::split_extension;
 use tdl_core::text::{fold, is_vague, words};
-use tdl_core::{Filter, Ideas, Outcome, ResultGroup, Shot, Source, Tier, Wanted};
+use tdl_core::{Filter, Ideas, Kind, Kinds, Outcome, ResultGroup, Shot, Source, Tier, Wanted};
 use tdl_metadata::catalog::{Ask as Catalog, Event as Told, Guess};
 use tdl_metadata::covers::Pixels;
 use tdl_metadata::{Ask as Cards, Failure as Refused};
 use tdl_telegram::state::{MAX_PARALLEL, Settings};
 use tdl_telegram::{
-    ChatKind, ChatRow, Client, DownloadState, DownloadView, Engine, Event, Login, NewDownload,
-    SyncStatus,
+    ChatKind, ChatRow, Client, DownloadState, DownloadView, Engine, Event, Login, SyncStatus,
 };
 
 use crate::account;
 use crate::assistant::{self, Answer, Trouble};
-use crate::finder::{Ask, Cover, Details, Found, Request, Subject};
+use crate::finder::{Ask, Bundle, Cover, Details, Found, Request, Subject};
 use crate::format::{bytes, count, duration, tidy};
 use crate::hints::{Hint, Hints};
 use crate::identify::Readings;
@@ -37,6 +36,7 @@ use crate::provider::{Api, Chosen, Effort};
 use crate::research::{Ask as Research, Told as Researched};
 use crate::shelf::Shelf;
 use crate::spend::{self, Meter, Price};
+use crate::theme::{Look, Painter};
 use crate::update::{Ask as Renew, Hub, Told as Renewed};
 
 slint::include_modules!();
@@ -102,7 +102,26 @@ pub(crate) struct Ui {
     picked: HashSet<i64>,
     rows: Rc<Shelf>,
 
+    /// Tipos de archivo que se enseñan.
+    kinds: Kinds,
+    kind_rows: Rc<VecModel<KindItem>>,
+    /// Extensiones que no se enseñan, aunque su tipo sí.
+    without: BTreeSet<String>,
+    /// Las que hay en el índice, con cuántos archivos.
+    exts: Vec<(Kind, String, u64)>,
+    ext_rows: Rc<VecModel<ExtItem>>,
+    /// El tipo cuyas extensiones se están viendo.
+    open_kind: Option<Kind>,
+    look: Look,
+    painter: Painter,
+    /// Lo marcado para descargar a la vez, por su primer elemento, y en qué orden.
+    marks: HashMap<i64, (usize, Bundle)>,
+    /// Son muchos, y ya se ha dicho que sí una vez.
+    sure: bool,
+
     downloads: Vec<DownloadView>,
+    /// En qué está cada una: chat y mensaje.
+    states: HashMap<(i64, i64), DownloadState>,
     download_rows: Rc<VecModel<Download>>,
 
     chats: Vec<ChatRow>,
@@ -112,6 +131,8 @@ pub(crate) struct Ui {
     /// Los que se acaban de elegir con «Seleccionar todos», por si fue sin querer.
     added: Vec<i64>,
     picks: Rc<VecModel<Pick>>,
+    /// Hay sesión: las imágenes de Telegram pueden llegar.
+    inside: bool,
     /// Ya se decidió con qué vista empezar.
     settled: bool,
     indexed: u64,
@@ -148,14 +169,17 @@ pub(crate) struct Ui {
     readings: Arc<Readings>,
     /// Cómo se llama en Telegram lo que se está viendo.
     seen_file: String,
+    /// De qué chat es, y cuánto ocupa.
+    seen_source: String,
     /// En qué está ahora: una cosa cada vez.
     looking: Option<Wanted>,
     /// Serie cuya ficha se ha descartado y aún no se ha quitado.
     rejected: Option<String>,
     /// Por qué no se ha podido buscar lo que se ve.
     failed: Option<Trouble>,
-    /// Portadas de la lista que ya se han mirado, las haya o no.
-    thumbs: HashMap<Wanted, Thumb>,
+    /// Portadas de la lista que ya se han mirado, las haya o no, por el primer elemento
+    /// de cada cómic: dos que se llaman igual pueden no ser el mismo.
+    thumbs: HashMap<i64, Thumb>,
     /// Imágenes de Telegram ya pedidas: chat y mensaje. No se repiten.
     asked: HashSet<(i64, i64)>,
     /// De ellas, las que han llegado o no existen.
@@ -234,12 +258,57 @@ enum Lacking {
 #[derive(Default)]
 struct Thumb {
     image: Option<Image>,
-    items: Vec<i64>,
+    of: Subject,
     /// La de Telegram, si falta por bajar.
     shot: Option<Shot>,
     settled: bool,
     /// Es justo la que se publicó con él.
     posted: bool,
+}
+
+/// Cómo se llama un tipo de archivo, y qué incluye.
+fn kind_name(k: Kind) -> (&'static str, &'static str) {
+    match k {
+        Kind::Comic => ("Lectura", "Cómics y libros: cbr, cbz, pdf, epub…"),
+        Kind::Archive => ("Comprimidos", "zip, rar, 7z, tar"),
+        Kind::Image => ("Imágenes", "Fotos y jpg, png, webp…"),
+        Kind::Video => ("Vídeos", "mp4, mkv, avi…"),
+        Kind::Audio => ("Música y audio", "mp3, flac, m4a…"),
+        Kind::Document => ("Documentos", "docx, txt, xlsx…"),
+        Kind::Other => ("Otros", "Programas y todo lo demás"),
+    }
+}
+
+/// De qué tipo es lo que lleva esa extensión; sin ninguna, lo que se cree un cómic.
+fn kind_of_ext(ext: &str) -> Kind {
+    let known = Kind::of_ext(ext);
+    known.unwrap_or(if ext.is_empty() {
+        Kind::Comic
+    } else {
+        Kind::Other
+    })
+}
+
+fn ext_name(ext: &str) -> String {
+    if ext.is_empty() {
+        "Sin extensión".into()
+    } else {
+        ext.to_uppercase()
+    }
+}
+
+/// Lo que distingue un cómic de la lista de los demás.
+fn first_item(r: &ResultGroup) -> Option<i64> {
+    Some(r.sources.first()?.parts.first()?.item)
+}
+
+/// Por qué copias vale una fila: plegada, la de un cómic vale por todas las suyas.
+fn copies(r: &ResultGroup, index: usize, expanded: bool) -> &[Source] {
+    if index == 0 && !expanded {
+        &r.sources
+    } else {
+        r.sources.get(index..=index).unwrap_or_default()
+    }
 }
 
 /// Cómo se llama en Telegram.
@@ -254,6 +323,13 @@ fn subject(r: &ResultGroup) -> Subject {
         items: parts.map(|p| p.item).take(50).collect(),
     }
 }
+
+/// Resultados de una búsqueda como mucho.
+const RESULTS: usize = 1000;
+/// Extensiones de un tipo que se ofrecen como mucho: las que más archivos tienen.
+const EXTS: usize = 16;
+/// Con más que estos marcados se pregunta antes de descargar.
+const MANY: usize = 200;
 
 /// Portadas pequeñas que se guardan en memoria: unos 25 kB cada una.
 const THUMBS: usize = 200;
@@ -277,7 +353,7 @@ impl Ui {
         model: Sender<assistant::Ask>,
         (chosen, chosen_file, meter, readings): (Chosen, PathBuf, Arc<Meter>, Arc<Readings>),
         token_file: PathBuf,
-        prefs: &Prefs,
+        (painter, prefs): (Painter, &Prefs),
     ) {
         let ui = Ui {
             app: app.as_weak(),
@@ -301,7 +377,18 @@ impl Ui {
             expanded: HashSet::new(),
             picked: HashSet::new(),
             rows: Rc::default(),
+            kinds: prefs.kinds,
+            kind_rows: Rc::default(),
+            without: prefs.without.iter().cloned().collect(),
+            exts: Vec::new(),
+            ext_rows: Rc::default(),
+            open_kind: None,
+            look: prefs.look,
+            painter,
+            marks: HashMap::new(),
+            sure: false,
             downloads: Vec::new(),
+            states: HashMap::new(),
             download_rows: Rc::default(),
             chats: Vec::new(),
             chats_all: false,
@@ -309,6 +396,7 @@ impl Ui {
             chat_rows: Rc::default(),
             added: Vec::new(),
             picks: Rc::default(),
+            inside: false,
             settled: false,
             indexed: 0,
             zoom: prefs.zoom,
@@ -330,6 +418,7 @@ impl Ui {
             research: None,
             readings,
             seen_file: String::new(),
+            seen_source: String::new(),
             looking: None,
             rejected: None,
             failed: None,
@@ -346,9 +435,13 @@ impl Ui {
         app.set_picks(ModelRc::from(ui.picks.clone()));
         app.set_model_list(ModelRc::from(ui.model_rows.clone()));
         app.set_cards_on(prefs.cards);
+        app.set_kinds(ModelRc::from(ui.kind_rows.clone()));
+        app.set_exts(ModelRc::from(ui.ext_rows.clone()));
+        app.set_look(Look::ALL.iter().position(|l| *l == ui.look).unwrap_or(0) as i32);
         app.set_max_parallel(MAX_PARALLEL as i32);
         UI.set(Some(ui));
         with(|ui| {
+            ui.show_kinds();
             ui.show_results();
             ui.ask();
         });
@@ -461,6 +554,14 @@ impl Ui {
         });
         app.on_account_sign_up(|| with(|ui| ui.browse(account::SIGN_UP)));
         app.on_get(|r| with(|ui| ui.get(&r)));
+        app.on_toggle_kind(|i| with(|ui| ui.toggle_kind(i as usize)));
+        app.on_toggle_ext(|i| with(|ui| ui.toggle_ext(i as usize)));
+        app.on_expand_kind(|i| with(|ui| ui.expand_kind(i)));
+        app.on_set_look(|i| with(|ui| ui.set_look(i)));
+        app.on_mark(|r| with(|ui| ui.mark(&r)));
+        app.on_mark_all(|| with(|ui| ui.mark_all()));
+        app.on_mark_none(|| with(|ui| ui.mark_none()));
+        app.on_get_marked(|| with(|ui| ui.get_marked()));
         app.on_toggle(|i| {
             with(|ui| {
                 let i = i as usize;
@@ -593,6 +694,8 @@ impl Ui {
                     .map(|d| (d.chat, d.msg, d.state))
                     .collect();
                 self.downloads = v;
+                let states = self.downloads.iter();
+                self.states = states.map(|d| ((d.chat, d.msg), d.state)).collect();
                 self.show_downloads();
                 let same = self
                     .downloads
@@ -628,7 +731,9 @@ impl Ui {
     }
 
     fn login(&mut self, l: Login) {
+        self.inside = matches!(l, Login::Ready(_));
         if l == Login::Phone {
+            self.mark_none();
             self.settled = false;
             self.chats.clear();
             self.show_chats();
@@ -662,10 +767,7 @@ impl Ui {
         self.fresh = true;
         let _ = self.finder.send(Ask::Query(Request {
             text: self.query.clone(),
-            filter: Filter {
-                chats: self.picked.iter().copied().collect(),
-                limit: 0,
-            },
+            filter: self.filter(),
             ideas: match &self.advice {
                 Advice::Given(ideas) => Some(ideas.clone()),
                 _ => None,
@@ -673,11 +775,23 @@ impl Ui {
         }));
     }
 
+    fn filter(&self) -> Filter {
+        let mut chats: Vec<i64> = self.picked.iter().copied().collect();
+        chats.sort_unstable();
+        Filter {
+            chats,
+            kinds: self.kinds,
+            without: self.without.iter().cloned().collect(),
+            limit: RESULTS,
+        }
+    }
+
     pub(crate) fn found(&mut self, text: &str, found: Result<Found, String>) {
         let found = match found {
             Ok(f) => f,
             Err(e) => {
                 self.reading = 0;
+                self.app(|a| a.set_marking(false));
                 return self.app(|a| a.invoke_show_toast(format!("Falló la búsqueda: {e}").into()));
             }
         };
@@ -685,11 +799,15 @@ impl Ui {
             Found::Card(w, details) => {
                 if self.is_seen(&w) {
                     self.details = *details;
+                    let cover = &self.details.cover;
+                    let coming = self.is_coming(cover.shot);
                     // Una que ya se sabe que no llega no se espera.
-                    let missing = self.details.cover.shot;
-                    let missing = missing.is_some_and(|s| self.arrived.contains(&(s.chat, s.msg)));
-                    let own = self.details.cover.own.clone().filter(|_| !missing);
-                    self.readings.cover(&w, own);
+                    let own = cover.own.clone();
+                    self.readings
+                        .cover(&w, own.filter(|_| cover.shot.is_none() || coming));
+                    if coming {
+                        self.details.cover.pixels = None;
+                    }
                     self.reading = self.reading.saturating_sub(1);
                     self.research();
                     self.show_card();
@@ -701,6 +819,11 @@ impl Ui {
             }
             Found::Covers(all) => return self.covers_read(all),
             Found::Stretch(i, results) => return self.stretch_read(i, results),
+            Found::All(filter, all) => return self.all_read(&filter, all),
+            Found::Extensions(all) => {
+                self.exts = all;
+                return self.show_kinds();
+            }
             f => f,
         };
         // Una respuesta a lo que ya no está escrito solo haría parpadear.
@@ -708,7 +831,11 @@ impl Ui {
             return;
         }
         let (outcome, catalogue) = match found {
-            Found::Card(..) | Found::Covers(_) | Found::Stretch(..) => return,
+            Found::Card(..)
+            | Found::Covers(_)
+            | Found::Stretch(..)
+            | Found::All(..)
+            | Found::Extensions(_) => return,
             Found::Results(o) => (o, None),
             Found::Catalogue { sizes, near, total } => {
                 let read = near.into_iter().collect();
@@ -1194,7 +1321,7 @@ impl Ui {
         } else {
             (
                 "Sin resultados",
-                "Prueba con menos palabras o quita el filtro de chats.",
+                "Prueba con menos palabras, con otros tipos de archivo o en todos los chats.",
             )
         };
         self.app(|a| {
@@ -1203,6 +1330,7 @@ impl Ui {
             a.set_can_show_all(only_first && hidden > 0);
             a.set_empty_title(title.into());
             a.set_empty_detail(detail.into());
+            a.set_can_mark_all(self.rows.row_count() > 0);
         });
         if self
             .outcome
@@ -1261,8 +1389,14 @@ impl Ui {
         }
         source.retain(|s| !s.is_empty());
         let cover = (index == 0)
-            .then(|| self.thumbs.get(&Wanted::of(&r.info))?.image.clone())
+            .then(|| self.thumbs.get(&first_item(r)?)?.image.clone())
             .flatten();
+        let fetch = if external {
+            Fetch::External
+        } else {
+            self.fetch_state(s)
+        };
+        let picked = copies(r, index, expanded).iter().any(|s| self.is_marked(s));
         Row {
             head: index == 0,
             loading: false,
@@ -1279,11 +1413,9 @@ impl Ui {
             },
             more: r.sources.len() as i32 - 1,
             expanded,
-            fetch: if external {
-                Fetch::External
-            } else {
-                self.fetch_state(s)
-            },
+            fetch,
+            pickable: picked || matches!(fetch, Fetch::None | Fetch::Stopped),
+            picked,
             result: result as i32,
             index: index as i32,
         }
@@ -1293,12 +1425,7 @@ impl Ui {
         let states: Vec<Option<DownloadState>> = s
             .parts
             .iter()
-            .map(|p| {
-                self.downloads
-                    .iter()
-                    .find(|d| d.chat == s.chat_id && d.msg == p.msg_id)
-                    .map(|d| d.state)
-            })
+            .map(|p| self.states.get(&(s.chat_id, p.msg_id)).copied())
             .collect();
         let any = |w: &[DownloadState]| states.iter().flatten().any(|s| w.contains(s));
         if states.iter().all(|s| *s == Some(DownloadState::Done)) {
@@ -1321,17 +1448,292 @@ impl Ui {
         if let Some(url) = s.parts.iter().find_map(|p| p.url.as_ref()) {
             return self.browse(url);
         }
-        e.download(
-            s.parts
-                .iter()
-                .map(|p| NewDownload {
-                    chat: s.chat_id,
-                    msg: p.msg_id,
-                    name: p.name.clone(),
-                    size: p.size,
-                })
-                .collect(),
-        );
+        if let Some(b) = Bundle::of(s) {
+            e.download(b.files);
+        }
+    }
+
+    // ---- Varios a la vez.
+
+    fn is_marked(&self, s: &Source) -> bool {
+        let first = s.parts.first();
+        first.is_some_and(|p| self.marks.contains_key(&p.item))
+    }
+
+    fn mark(&mut self, r: &Row) {
+        let Some(g) = self.result(r.result) else {
+            return;
+        };
+        let copies = copies(g, r.index as usize, r.expanded).iter();
+        if r.picked {
+            let items = copies.filter_map(|s| Some(s.parts.first()?.item));
+            let items: Vec<i64> = items.collect();
+            items.iter().for_each(|i| drop(self.marks.remove(i)));
+        } else if let Some(b) = { copies }.find_map(Bundle::of) {
+            self.add_marks([b]);
+        }
+        self.show_marks();
+    }
+
+    fn add_marks(&mut self, all: impl IntoIterator<Item = Bundle>) {
+        let mut next = self.marks.values().map(|(at, _)| at + 1).max().unwrap_or(0);
+        for b in all {
+            let has = |w: DownloadState| {
+                let mut files = b.files.iter();
+                files.all(|f| self.states.get(&(f.chat, f.msg)) == Some(&w))
+            };
+            let there = [
+                DownloadState::Done,
+                DownloadState::Queued,
+                DownloadState::Running,
+            ];
+            if !there.into_iter().any(has) {
+                self.marks.entry(b.item).or_insert((next, b));
+                next += 1;
+            }
+        }
+    }
+
+    /// Marca todo lo que sale. El catálogo entero no está leído: se pide.
+    fn mark_all(&mut self) {
+        if self.catalogue.is_some() {
+            self.app(|a| a.set_marking(true));
+            let _ = self.finder.send(Ask::All(self.filter()));
+            return;
+        }
+        let shown = if self.outcome.confident && !self.all {
+            1
+        } else {
+            self.outcome.results.len()
+        };
+        let all = self.outcome.results.iter().take(shown);
+        let all: Vec<Bundle> = all.filter_map(Bundle::best).collect();
+        self.add_marks(all);
+        self.show_marks();
+    }
+
+    fn all_read(&mut self, filter: &Filter, all: Vec<Bundle>) {
+        self.app(|a| a.set_marking(false));
+        // Se ha podido cambiar de filtro mientras se leía.
+        if *filter == self.filter() {
+            self.add_marks(all);
+            self.show_marks();
+        }
+    }
+
+    fn mark_none(&mut self) {
+        self.marks.clear();
+        self.show_marks();
+    }
+
+    fn get_marked(&mut self) {
+        let Some(e) = self.engine.get() else { return };
+        // Bajar medio canal sin querer sería un disgusto.
+        if self.marks.len() > MANY && !self.sure {
+            self.sure = true;
+            return self.show_marked();
+        }
+        let mut all: Vec<(usize, Bundle)> = self.marks.drain().map(|(_, b)| b).collect();
+        all.sort_unstable_by_key(|(at, _)| *at);
+        e.download(all.into_iter().flat_map(|(_, b)| b.files).collect());
+        self.show_marks();
+        self.app(|a| {
+            a.set_card_open(false);
+            a.set_panel_open(true);
+        });
+    }
+
+    /// Ha cambiado lo que está marcado.
+    fn show_marks(&mut self) {
+        self.sure = false;
+        self.show_marked();
+        for i in self.rows.loaded().into_iter().flatten() {
+            let Some(mut row) = self.rows.row_data(i) else {
+                continue;
+            };
+            let Some(g) = self.result(row.result) else {
+                continue;
+            };
+            let copies = copies(g, row.index as usize, row.expanded);
+            let picked = copies.iter().any(|s| self.is_marked(s));
+            if picked != row.picked {
+                row.picked = picked;
+                self.rows.set_row_data(i, row);
+            }
+        }
+    }
+
+    fn show_marked(&self) {
+        let n = self.marks.len();
+        let size: u64 = self.marks.values().map(|(_, b)| b.size()).sum();
+        let text = match n {
+            0 => String::new(),
+            1 => format!("1 seleccionado · {}", bytes(size)),
+            n => format!("{} seleccionados · {}", count(n as u64), bytes(size)),
+        };
+        let action = if self.sure {
+            format!("Sí, descargar los {}", count(n as u64))
+        } else {
+            "Descargar".into()
+        };
+        self.app(|a| {
+            a.set_marked_text(text.into());
+            a.set_marked_action(action.into());
+        });
+    }
+
+    // ---- Tipos de archivo.
+
+    fn toggle_kind(&mut self, i: usize) {
+        let Some(kind) = Kind::ALL.get(i).copied() else {
+            return;
+        };
+        // Con solo parte de sus extensiones, primero vuelven todas.
+        let partial = self.kinds.has(kind) && self.hides(kind);
+        let new = if partial {
+            self.kinds
+        } else {
+            self.kinds.toggled(kind)
+        };
+        let without = self.without_of(kind, |_| false);
+        self.set_kinds(new, without);
+    }
+
+    fn toggle_ext(&mut self, i: usize) {
+        let Some(kind) = self.open_kind else { return };
+        let Some(ext) = self.exts_of(kind).nth(i).map(|e| e.1.clone()) else {
+            return;
+        };
+        let on = self.kinds.has(kind);
+        // En un tipo que no se veía, elegir una es querer solo esa.
+        let hide = |e: &str| {
+            if on {
+                self.without.contains(e) != (e == ext)
+            } else {
+                e != ext
+            }
+        };
+        let none = self.exts_of(kind).all(|e| hide(&e.1));
+        if none {
+            let without = self.without_of(kind, |_| false);
+            self.set_kinds(self.kinds.toggled(kind), without);
+        } else {
+            let without = self.without_of(kind, hide);
+            let kinds = if on {
+                self.kinds
+            } else {
+                self.kinds.toggled(kind)
+            };
+            self.set_kinds(kinds, without);
+        }
+    }
+
+    /// Las extensiones que hay de un tipo.
+    fn exts_of(&self, kind: Kind) -> impl Iterator<Item = &(Kind, String, u64)> {
+        self.exts.iter().filter(move |e| e.0 == kind).take(EXTS)
+    }
+
+    /// Lo que no se enseña si de este tipo se esconde esto.
+    fn without_of(&self, kind: Kind, hide: impl Fn(&str) -> bool) -> BTreeSet<String> {
+        let rest = self.without.iter().filter(|e| kind_of_ext(e) != kind);
+        let own = self.exts_of(kind).map(|e| &e.1).filter(|e| hide(e));
+        rest.chain(own).cloned().collect()
+    }
+
+    fn hides(&self, kind: Kind) -> bool {
+        self.without.iter().any(|e| kind_of_ext(e) == kind)
+    }
+
+    fn set_kinds(&mut self, kinds: Kinds, without: BTreeSet<String>) {
+        // Sin ninguno no habría nada que ver.
+        if !kinds.is_empty() {
+            (self.kinds, self.without) = (kinds, without);
+            self.need_kinds();
+            self.expanded.clear();
+            self.ask();
+        }
+        self.show_kinds();
+    }
+
+    fn expand_kind(&mut self, i: i32) {
+        self.open_kind = usize::try_from(i)
+            .ok()
+            .and_then(|i| Kind::ALL.get(i).copied());
+        // Al abrir el menú: puede haber llegado de todo desde la última vez.
+        if self.open_kind.is_none() {
+            let _ = self.finder.send(Ask::Extensions);
+        }
+        self.show_kinds();
+    }
+
+    fn set_look(&mut self, i: i32) {
+        self.look = Look::ALL.get(i as usize).copied().unwrap_or_default();
+        self.painter.choose(self.look);
+        self.app(|a| a.set_look(i));
+    }
+
+    /// La barra de título, cuando ya hay ventana.
+    pub(crate) fn check_frame(&self) {
+        if self.look != Look::System {
+            self.app(|a| self.look.frame(a));
+        }
+    }
+
+    fn need_kinds(&self) {
+        if let Some(e) = self.engine.get() {
+            e.need_kinds(self.kinds);
+        }
+    }
+
+    fn show_kinds(&self) {
+        let items = Kind::ALL.map(|k| {
+            let (name, detail) = kind_name(k);
+            let (hidden, shown): (Vec<_>, Vec<_>) = self
+                .exts_of(k)
+                .map(|e| &e.1)
+                .partition(|e| self.without.contains(*e));
+            let list = |all: Vec<&String>| {
+                let all: Vec<String> = all.into_iter().map(|e| ext_name(e)).collect();
+                all.join(", ")
+            };
+            let on = self.kinds.has(k);
+            let partial = on && self.hides(k);
+            KindItem {
+                name: name.into(),
+                choice: hidden.len() + shown.len() > 1,
+                detail: match (hidden.len(), shown.len()) {
+                    (1.., _) if !partial => detail.into(),
+                    (0, _) => detail.into(),
+                    (h, s) if s <= h => format!("Solo {}", list(shown)).into(),
+                    _ => format!("Todo menos {}", list(hidden)).into(),
+                },
+                on,
+                partial,
+            }
+        });
+        sync_model(&self.kind_rows, items.to_vec());
+        let exts = self.open_kind.into_iter().flat_map(|k| self.exts_of(k));
+        let exts = exts.map(|(k, ext, n)| ExtItem {
+            name: ext_name(ext).into(),
+            count: count(*n).into(),
+            on: self.kinds.has(*k) && !self.without.contains(ext),
+        });
+        sync_model(&self.ext_rows, exts.collect());
+        let open = Kind::ALL.iter().position(|k| Some(*k) == self.open_kind);
+        self.app(|a| a.set_open_kind(open.map_or(-1, |i| i as i32)));
+
+        let on: Vec<&str> = self.kinds.iter().map(|k| kind_name(k).0).collect();
+        let mut text = match on.as_slice() {
+            _ if self.kinds == Kinds::all() => "Todos los archivos".into(),
+            [one] => (*one).to_owned(),
+            [one, two] => format!("{one} y {}", two.to_lowercase()),
+            [first, rest @ ..] => format!("{first} y {} más", rest.len()),
+            [] => String::new(),
+        };
+        if !self.without.is_empty() {
+            text += " (en parte)";
+        }
+        self.app(|a| a.set_kinds_text(text.into()));
     }
 
     fn browse(&self, url: &str) {
@@ -1548,19 +1950,32 @@ impl Ui {
 
     /// Vuelve a mirar la portada de una fila.
     fn read_cover(&self, w: Wanted) {
-        if let Some(t) = self.thumbs.get(&w) {
-            let items = t.items.clone();
-            let of = Subject { wanted: w, items };
-            let _ = self.finder.send(Ask::Covers(vec![of]));
+        let same = self.thumbs.values().filter(|t| t.of.wanted == w);
+        let same: Vec<Subject> = same.map(|t| t.of.clone()).collect();
+        if !same.is_empty() {
+            let _ = self.finder.send(Ask::Covers(same));
         }
     }
 
     /// La fila se queda sin portada hasta que llegue otra.
     fn drop_cover(&mut self, w: &Wanted) {
-        if let Some(t) = self.thumbs.get_mut(w).filter(|t| !t.posted) {
-            (t.image, t.settled) = (None, false);
+        for t in self.thumbs.values_mut() {
+            if t.of.wanted == *w && !t.posted {
+                (t.image, t.settled) = (None, false);
+            }
         }
         self.show_results();
+    }
+
+    /// Si esa imagen de Telegram aún puede llegar.
+    fn is_coming(&self, shot: Option<Shot>) -> bool {
+        self.inside && shot.is_some_and(|s| !self.arrived.contains(&(s.chat, s.msg)))
+    }
+
+    /// Si lo que se ve puede ser un cómic: de una foto o de un vídeo no hay nada que
+    /// buscar en internet.
+    fn sees_comic(&self) -> bool {
+        Kind::of(&self.seen_file).is_comic()
     }
 
     fn is_seen(&self, w: &Wanted) -> bool {
@@ -1573,14 +1988,20 @@ impl Ui {
         };
         let of = subject(r);
         let w = of.wanted.clone();
+        let row = r.sources.first().map(|s| self.row(r, s, 0, 0, false));
         self.seen_file = file_name(r.sources.first()).to_owned();
+        self.seen_source = row.map(|r| r.source.into()).unwrap_or_default();
         self.seen = Some(of);
         self.details = Details::default();
-        self.quest = Quest::Going;
         self.reading = 0;
         self.failed = None;
         self.ask_card(&w);
-        self.tell_catalog(Catalog::Open(w));
+        if self.sees_comic() {
+            self.quest = Quest::Going;
+            self.tell_catalog(Catalog::Open(w));
+        } else {
+            self.quest = Quest::Over;
+        }
         self.learn(Hint::Card);
         self.app(|a| {
             a.set_card_open(true);
@@ -1594,8 +2015,7 @@ impl Ui {
     fn lacking(&self) -> Lacking {
         let d = &self.details;
         // La de Telegram puede estar todavía de camino.
-        let coming = d.cover.shot;
-        let coming = coming.is_some_and(|s| !self.arrived.contains(&(s.chat, s.msg)));
+        let coming = self.is_coming(d.cover.shot);
         let cover = d.cover.pixels.is_none();
         // Con solo el nombre todavía no se sabe nada.
         let found = d.found().is_some_and(|f| !f.url.is_empty());
@@ -1614,6 +2034,7 @@ impl Ui {
     /// por cómic, y cuando el catálogo ya ha dicho todo lo que sabía.
     fn research(&mut self) {
         let ready = self.cards_on
+            && self.sees_comic()
             && self.reading == 0
             && !matches!(self.quest, Quest::Going)
             && self.looking.is_none()
@@ -1752,17 +2173,25 @@ impl Ui {
         let seen = self.in_view();
         if self.thumbs.len() > THUMBS {
             self.thumbs
-                .retain(|w, _| seen.iter().any(|s| s.wanted == *w));
+                .retain(|i, _| seen.iter().any(|s| s.items.first() == Some(i)));
         }
         let new: Vec<Subject> = seen
             .into_iter()
-            .filter(|s| !self.thumbs.contains_key(&s.wanted))
+            .filter(|s| {
+                s.items
+                    .first()
+                    .is_some_and(|i| !self.thumbs.contains_key(i))
+            })
             .collect();
         if new.is_empty() {
             return self.show_missing();
         }
         for s in &new {
-            self.thumbs.insert(s.wanted.clone(), Thumb::default());
+            let new = Thumb {
+                of: s.clone(),
+                ..Thumb::default()
+            };
+            self.thumbs.insert(s.items[0], new);
         }
         let _ = self.finder.send(Ask::Covers(new));
     }
@@ -1778,6 +2207,8 @@ impl Ui {
     /// Han llegado imágenes de Telegram, o se sabe que no las hay.
     fn pictures(&mut self, all: Vec<(i64, i64, Option<Vec<u8>>)>) {
         let mut keep = Vec::new();
+        // También las que no existen: ya se puede enseñar la del catálogo.
+        let known: HashSet<(i64, i64)> = all.iter().map(|a| (a.0, a.1)).collect();
         for (chat, msg, bytes) in all {
             self.arrived.insert((chat, msg));
             let shot = self.details.cover.shot;
@@ -1789,18 +2220,12 @@ impl Ui {
             }
             keep.extend(bytes.map(|b| (chat, msg, b)));
         }
-        let here = |s: &Shot| keep.iter().any(|k| (k.0, k.1) == (s.chat, s.msg));
-        let waiting = self.thumbs.iter();
-        let again: Vec<Subject> = waiting
-            .filter(|(_, t)| t.shot.as_ref().is_some_and(here))
-            .map(|(w, t)| Subject {
-                wanted: w.clone(),
-                items: t.items.clone(),
-            })
-            .collect();
+        let here = |s: &Shot| known.contains(&(s.chat, s.msg));
+        let waiting = self.thumbs.values();
+        let waiting = waiting.filter(|t| t.shot.as_ref().is_some_and(here));
+        let again: Vec<Subject> = waiting.map(|t| t.of.clone()).collect();
         // La ficha que se está leyendo puede no haberla visto llegar.
-        let card = self.details.cover.shot.as_ref().is_some_and(here)
-            || (self.reading > 0 && !keep.is_empty());
+        let card = self.details.cover.shot.as_ref().is_some_and(here) || self.reading > 0;
         let _ = self.finder.send(Ask::Keep(keep));
         let _ = self.finder.send(Ask::Covers(again));
         if card && let Some(w) = self.seen.as_ref().map(|s| s.wanted.clone()) {
@@ -1811,15 +2236,20 @@ impl Ui {
     fn covers_read(&mut self, all: Vec<(Subject, Cover)>) {
         let mut any = false;
         for (of, c) in all {
-            any |= c.pixels.is_some();
+            let Some(&item) = of.items.first() else {
+                continue;
+            };
+            // Mientras pueda llegar la suya no se enseña otra.
+            let pixels = c.pixels.filter(|_| !self.is_coming(c.shot));
+            any |= pixels.is_some();
             let new = Thumb {
-                image: c.pixels.as_ref().map(picture),
-                items: of.items,
+                image: pixels.as_ref().map(picture),
+                of,
                 shot: c.shot,
                 settled: c.settled,
                 posted: c.posted,
             };
-            self.thumbs.insert(of.wanted, new);
+            self.thumbs.insert(item, new);
         }
         if any {
             for i in self.rows.loaded().into_iter().flatten() {
@@ -1837,7 +2267,7 @@ impl Ui {
         let Some(r) = self.result(row.result) else {
             return;
         };
-        let known = self.thumbs.get(&Wanted::of(&r.info));
+        let known = first_item(r).and_then(|i| self.thumbs.get(&i));
         if let Some(image) = known.and_then(|t| t.image.as_ref())
             && (!row.has_cover || row.cover != *image)
         {
@@ -1857,7 +2287,8 @@ impl Ui {
 
     fn fetch_missing(&mut self) {
         let seen = self.in_view();
-        let shown = seen.iter().filter_map(|s| self.thumbs.get(&s.wanted));
+        let thumb = |s: &Subject| self.thumbs.get(s.items.first()?);
+        let shown = seen.iter().filter_map(thumb);
         let shots = shown.filter_map(|t| t.shot).chain(self.details.cover.shot);
         let mut wanted: Vec<(i64, i64)> = shots.map(|s| (s.chat, s.msg)).collect();
         wanted.retain(|s| !self.arrived.contains(s));
@@ -1870,14 +2301,12 @@ impl Ui {
             self.asked.extend(&wanted);
             e.pictures(wanted);
         }
-        // La del catálogo sobra si va a llegar una que es justo la suya.
-        let open = |s: &Subject| {
-            self.thumbs.get(&s.wanted).is_some_and(|t| {
-                let coming = |s: Shot| s.exact && !self.arrived.contains(&(s.chat, s.msg));
-                !t.settled && !t.shot.is_some_and(coming)
-            })
+        // La del catálogo sobra si va a llegar la suya.
+        let open = |s: &&Subject| {
+            let t = self.thumbs.get(s.items.first().unwrap_or(&0));
+            t.is_some_and(|t| !t.settled && !self.is_coming(t.shot))
         };
-        let all = seen.iter().filter(|s| open(s));
+        let all = seen.iter().filter(open);
         self.tell_catalog(Catalog::Show {
             all: all.map(|s| s.wanted.clone()).collect(),
             browsing: self.query.trim().is_empty(),
@@ -1905,6 +2334,12 @@ impl Ui {
         if let Some(p) = &d.cover.pixels {
             card.cover = picture(p);
             card.has_cover = true;
+            card.found_cover = !d.cover.posted;
+        }
+        if !self.sees_comic() {
+            card.title = self.seen_file.as_str().into();
+            card.file = self.seen_source.as_str().into();
+            return self.app(|a| a.set_card(card));
         }
         let lacking = self.lacking();
         let known = lacking != Lacking::All || d.cover.pixels.is_some();
@@ -2289,7 +2724,12 @@ impl Ui {
         } else if s.files {
             format!("Buscando archivos en {}", s.chat)
         } else {
-            format!("Leyendo las sinopsis de {}", s.chat)
+            let what = if self.kinds == Kinds::default() {
+                "Leyendo las sinopsis de"
+            } else {
+                "Buscando más archivos y sinopsis en"
+            };
+            format!("{what} {}", s.chat)
         };
         let detail = match s.indexed {
             0 => String::new(),
@@ -2382,6 +2822,9 @@ impl Ui {
             panel_width: app.get_panel_width(),
             hints: self.hints.clone(),
             cards: self.cards_on,
+            kinds: self.kinds,
+            without: self.without.iter().cloned().collect(),
+            look: self.look,
         }
     }
 
@@ -2392,6 +2835,7 @@ impl Ui {
             a.set_download_folder(tidy(&s.folder).into());
             a.set_parallel(s.parallel as i32);
         });
+        self.need_kinds();
     }
 
     fn set_folder(&mut self, folder: &Path) {
@@ -2482,8 +2926,11 @@ fn download_row(d: &DownloadView) -> Download {
         status: status.into(),
         progress,
         phase,
-        // Solo cómics: abrir a ciegas lo que sube cualquiera sería peligroso.
-        openable: is_comic_ext(&split_extension(&d.name).1),
+        // Abrir a ciegas un programa o un documento que sube cualquiera sería peligroso.
+        openable: {
+            let kind = Kind::of_ext(&split_extension(&d.name).1);
+            kind.is_some_and(|k| matches!(k, Kind::Comic | Kind::Image | Kind::Video | Kind::Audio))
+        },
     }
 }
 

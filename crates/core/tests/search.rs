@@ -1,6 +1,8 @@
 //! Consultas de referencia sobre un corpus pequeño con las trampas habituales.
 
-use tdl_core::{FileInfo, Filter, Link, Message, Outcome, Picture, Searcher, Store, Tier};
+use tdl_core::{
+    FileInfo, Filter, Kind, Kinds, Link, Message, Outcome, Picture, Searcher, Store, Tier,
+};
 use tempfile::TempDir;
 
 struct Corpus {
@@ -236,7 +238,13 @@ fn filtra_por_chats() {
     let c = corpus();
     let only = |chats: Vec<i64>| {
         c.searcher
-            .search("batman 3", &Filter { chats, limit: 0 })
+            .search(
+                "batman 3",
+                &Filter {
+                    chats,
+                    ..Filter::default()
+                },
+            )
             .unwrap()
     };
     let o = only(vec![EUROPA]);
@@ -411,6 +419,7 @@ fn catalogo_completo() {
         let filter = Filter {
             chats: chats.to_vec(),
             limit: 0,
+            ..Filter::default()
         };
         let mut out = Vec::new();
         for part in s.stretches(&filter, rows).unwrap() {
@@ -526,7 +535,11 @@ fn un_indice_anterior_se_pone_al_dia() {
     drop(store);
     let old = rusqlite::Connection::open(&path).unwrap();
     old.execute_batch(
-        "UPDATE items SET title_key = '1';
+        "DROP INDEX items_title;
+         CREATE INDEX items_title ON items(title_key, num, chat_id);
+         ALTER TABLE items DROP COLUMN kind;
+         ALTER TABLE items DROP COLUMN ext;
+         UPDATE items SET title_key = '1';
          INSERT INTO finds VALUES('1', 2, 0, '', '', NULL, '', '', '', 0);
          INSERT INTO finds VALUES('memoriasdelfaro', 2, 0, 'Algo', '', NULL, '', '', 'https://x.es', 0);
          PRAGMA user_version = 6;",
@@ -577,7 +590,11 @@ fn una_imagen_no_es_un_comic() {
     // Como los guardaba la versión anterior.
     let old = rusqlite::Connection::open(&path).unwrap();
     old.execute_batch(
-        "INSERT INTO items VALUES(90, 1, 1, 0, 0, NULL, '0124IM219.jpg', NULL, 1, '0124im219', NULL, NULL);
+        "DROP INDEX items_title;
+         CREATE INDEX items_title ON items(title_key, num, chat_id);
+         ALTER TABLE items DROP COLUMN kind;
+         ALTER TABLE items DROP COLUMN ext;
+         INSERT INTO items VALUES(90, 1, 1, 0, 0, NULL, '0124IM219.jpg', NULL, 1, '0124im219', NULL, NULL);
          INSERT INTO items VALUES(91, 1, 3, 0, 0, NULL, 'Presentación.mp4', NULL, 1, 'presentacion', NULL, NULL);
          UPDATE pictures SET photo = 0;
          PRAGMA user_version = 7;",
@@ -585,4 +602,116 @@ fn una_imagen_no_es_un_comic() {
     .unwrap();
     assert_eq!(Store::open(&path).unwrap().item_count().unwrap(), 1);
     check();
+}
+
+/// Se guardan solo los tipos pedidos, y se busca solo en los elegidos.
+#[test]
+fn cada_tipo_por_su_lado() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let mut store = Store::open(&path).unwrap();
+    store.add_chat(1, "Mezcla").unwrap();
+    let file = |id: i64, name: &str| Message {
+        id,
+        file: Some(FileInfo {
+            name: name.into(),
+            size: 1,
+        }),
+        ..Message::default()
+    };
+    let photo = Message {
+        text: "El faro del fin del mundo".into(),
+        picture: Some(Picture::Photo),
+        ..file(1, "El faro.jpg")
+    };
+    let all = [
+        photo,
+        file(2, "El faro 01.cbr"),
+        file(3, "El faro 02.zip"),
+        file(4, "El faro.mp4"),
+        file(5, "El faro.mp4"),
+        file(6, "El faro.mp3"),
+    ];
+    store.upsert(1, &all).unwrap();
+    assert_eq!(store.item_count().unwrap(), 2, "lo demás no se ha pedido");
+    store.keep(Kinds::all());
+    store.upsert(1, &all).unwrap();
+    assert_eq!(store.item_count().unwrap(), 6);
+
+    let s = Searcher::open(&path).unwrap();
+    let names = |kinds: &[Kind], text: &str| {
+        let filter = Filter {
+            kinds: kinds.iter().copied().collect(),
+            ..Filter::default()
+        };
+        let results = if text.is_empty() {
+            let parts = s.stretches(&filter, 100).unwrap();
+            let read = parts.iter().flat_map(|p| s.stretch(&filter, p).unwrap());
+            read.collect()
+        } else {
+            s.search(text, &filter).unwrap().results
+        };
+        let sources = results.iter().flat_map(|r| &r.sources);
+        let mut names: Vec<_> = sources.map(|s| s.parts[0].name.clone()).collect();
+        names.sort();
+        (results.len(), names.join(", "))
+    };
+    for text in ["", "faro", "fin del mundo"] {
+        let some = |kinds: &[Kind]| names(kinds, text);
+        assert_eq!(some(&[Kind::Comic]), (1, "El faro 01.cbr".into()), "{text}");
+        assert_eq!(some(&[Kind::Archive]).1, "El faro 02.zip", "{text}");
+        assert_eq!(some(&[Kind::Image]).1, "El faro.jpg", "{text}");
+        assert_eq!(some(&[Kind::Comic, Kind::Archive]).0, 2, "{text}");
+    }
+    // Dos vídeos que se llaman igual no tienen por qué ser el mismo.
+    assert_eq!(names(&[Kind::Video], "faro").0, 2);
+    assert_eq!(names(&Kind::ALL, "").0, 6);
+    // Que se guarde la foto no le quita la portada al cómic que la sigue.
+    let comic = s.search("faro 1", &Filter::default()).unwrap();
+    let item = comic.results[0].sources[0].parts[0].item;
+    assert_eq!(s.picture(&[item]).unwrap().map(|s| s.msg), Some(1));
+}
+
+/// Dentro de un tipo se pueden quitar extensiones, buscando y en el catálogo.
+#[test]
+fn se_quitan_extensiones() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("i.db");
+    let mut store = Store::open(&path).unwrap();
+    store.add_chat(1, "Cómics").unwrap();
+    let names = [
+        "Batman 1.cbr",
+        "Batman 2.pdf",
+        "Batman 3.pdf",
+        "Batman 4.zip",
+    ];
+    let all = names.iter().zip(1..).map(|(name, id)| Message {
+        id,
+        file: Some(FileInfo {
+            name: (*name).into(),
+            size: 1,
+        }),
+        ..Message::default()
+    });
+    store.upsert(1, &all.collect::<Vec<_>>()).unwrap();
+    let s = Searcher::open(&path).unwrap();
+    let exts = s.extensions().unwrap();
+    assert_eq!(exts[0], (Kind::Comic, "pdf".into(), 2));
+    assert_eq!(exts.len(), 3);
+    let filter = Filter {
+        without: vec!["pdf".into(), "o'dd".into()],
+        ..Filter::default()
+    };
+    for q in ["batman", "batmn"] {
+        let found = s.search(q, &filter).unwrap().results;
+        let names: Vec<_> = found.iter().map(|r| &r.sources[0].parts[0].name).collect();
+        assert_eq!(names.len(), 2, "{q}: {names:?}");
+        assert!(names.iter().all(|n| !n.ends_with("pdf")));
+    }
+    let parts = s.stretches(&filter, 100).unwrap();
+    let shown: usize = parts
+        .iter()
+        .map(|p| s.stretch(&filter, p).unwrap().len())
+        .sum();
+    assert_eq!(shown, 2);
 }

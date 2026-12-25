@@ -7,11 +7,12 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
+use crate::kinds::{Kind, Kinds};
 use crate::parser::{self, ParsedName, Range};
 use crate::text::{index_tokens, stem};
 use crate::{Error, Result, links};
 
-const SCHEMA: i64 = 9;
+const SCHEMA: i64 = 10;
 
 /// Hasta dónde llega el texto que encabeza una tanda de archivos.
 const HEADER_WINDOW: i64 = 120;
@@ -21,6 +22,8 @@ const ALBUM_SPAN: i64 = 10;
 /// Un «ok» entre medias no cuenta como encabezado.
 const MIN_HEADER: usize = 5;
 const MAX_CONTEXT: usize = 1500;
+/// Los archivos que pueden ser un cómic: los demás no cambian lo que se sabe de ellos.
+pub(crate) const COMIC: &str = "kind <= 1";
 /// Un «1-900» no debe llenar el índice de números.
 const MAX_RANGE: u32 = 300;
 
@@ -71,6 +74,8 @@ pub struct Message {
 
 pub struct Store {
     conn: Connection,
+    /// Tipos de archivo que se guardan.
+    kinds: Kinds,
 }
 
 pub(crate) fn open_connection(path: &Path) -> Result<Connection> {
@@ -105,6 +110,19 @@ pub(crate) fn chat_token(chat: i64) -> String {
         format!("cn{}", chat.unsigned_abs())
     } else {
         format!("cp{chat}")
+    }
+}
+
+/// Lo mismo, con el tipo de archivo. De los cómics, que son casi todo, no se apunta.
+pub(crate) fn kind_token(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Comic => "",
+        Kind::Archive => "qkarchive",
+        Kind::Image => "qkimage",
+        Kind::Video => "qkvideo",
+        Kind::Audio => "qkaudio",
+        Kind::Document => "qkdocument",
+        Kind::Other => "qkother",
     }
 }
 
@@ -210,19 +228,35 @@ impl Store {
             tx.commit()?;
         }
         if version < SCHEMA {
-            // Los nombres se entienden mejor, y lo que no se encontraba se busca de
-            // otra manera.
+            // Los nombres se entienden mejor, y se apunta de qué tipo es cada archivo.
             let tx = conn.transaction()?;
-            reread(&tx)?;
-            tx.execute(
-                "DELETE FROM finds WHERE url = ''
-                 OR title_key NOT IN (SELECT title_key FROM items)",
-                [],
+            tx.execute_batch(
+                "ALTER TABLE items ADD COLUMN kind INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE items ADD COLUMN ext TEXT NOT NULL DEFAULT '';
+                 DROP INDEX items_title;
+                 CREATE INDEX items_title ON items(title_key, num, chat_id, kind);",
             )?;
+            reread(&tx)?;
+            if version < 9 {
+                // Lo que no se encontraba se busca de otra manera.
+                tx.execute(
+                    "DELETE FROM finds WHERE url = ''
+                     OR title_key NOT IN (SELECT title_key FROM items)",
+                    [],
+                )?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
         }
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            kinds: Kinds::default(),
+        })
+    }
+
+    /// Qué tipos de archivo se guardan de lo que llegue desde ahora.
+    pub fn keep(&mut self, kinds: Kinds) {
+        self.kinds = kinds;
     }
 
     pub fn add_chat(&mut self, id: i64, title: &str) -> Result<()> {
@@ -256,7 +290,7 @@ impl Store {
     pub fn upsert(&mut self, chat: i64, messages: &[Message]) -> Result<()> {
         let tx = self.conn.transaction()?;
         for m in messages {
-            let m = &tidy(m);
+            let m = &tidy(m, self.kinds);
             write_text(&tx, chat, m)?;
             write_items(&tx, chat, m)?;
             write_picture(&tx, chat, m)?;
@@ -322,23 +356,25 @@ impl Store {
     }
 }
 
-fn extension(name: &str) -> String {
-    parser::split_extension(name).1
-}
-
-/// Un mensaje con lo que interesa: un archivo que no es un cómic no cuenta, y si es una
-/// imagen vale como una foto, que suele ser la portada de lo que sigue.
-fn tidy(m: &Message) -> Cow<'_, Message> {
-    let ext = m.file.as_ref().map(|f| extension(&f.name));
-    let Some(ext) = ext.filter(|e| parser::is_foreign_ext(e)) else {
+/// Un mensaje con lo que interesa: un archivo de un tipo que no se ha pedido no cuenta.
+/// Una imagen vale siempre como una foto, que suele ser la portada de lo que sigue.
+fn tidy(m: &Message, kinds: Kinds) -> Cow<'_, Message> {
+    let kind = m.file.as_ref().map(|f| Kind::of(&f.name));
+    let Some(kind) = kind.filter(|k| *k == Kind::Image || !kinds.has(*k)) else {
         return Cow::Borrowed(m);
     };
-    let image = parser::is_image_ext(&ext);
+    let image = kind == Kind::Image;
     Cow::Owned(Message {
-        file: None,
+        file: m.file.clone().filter(|_| kinds.has(kind)),
         picture: m.picture.filter(|_| image).map(|_| Picture::Photo),
         ..m.clone()
     })
+}
+
+/// Si lleva un cómic. A lo demás, el texto con el que va no lo encabeza.
+fn has_comic(m: &Message) -> bool {
+    let file = m.file.as_ref();
+    file.is_some_and(|f| Kind::of(&f.name).is_comic())
 }
 
 /// Lo mismo que [`tidy`], con lo que ya estaba guardado.
@@ -347,10 +383,10 @@ fn drop_foreign(tx: &Transaction) -> Result<()> {
     let mut foreign = Vec::new();
     let mut rows = all.query([])?;
     while let Some(r) = rows.next()? {
-        let ext = extension(&r.get::<_, String>(3)?);
-        if parser::is_foreign_ext(&ext) {
+        let kind = Kind::of(&r.get::<_, String>(3)?);
+        if !kind.is_comic() {
             let at: (i64, i64, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
-            foreign.push((at, parser::is_image_ext(&ext)));
+            foreign.push((at, kind == Kind::Image));
         }
     }
     for ((id, chat, msg), image) in foreign {
@@ -385,7 +421,7 @@ fn write_text(tx: &Transaction, chat: i64, m: &Message) -> Result<()> {
             .prepare_cached(
                 "INSERT INTO messages(chat_id, msg_id, date, album, has_file, text) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
             )?
-            .insert(params![chat, m.id, m.date, m.album, m.file.is_some(), text])?;
+            .insert(params![chat, m.id, m.date, m.album, has_comic(m), text])?;
         index_text(tx, id, chat, text)?;
     }
     Ok(())
@@ -416,19 +452,27 @@ fn drop_text(tx: &Transaction, chat: i64, msg: i64) -> Result<()> {
 fn reread(tx: &Transaction) -> Result<()> {
     let mut all = tx.prepare("SELECT id, chat_id, name, title_key, num, msg_id FROM items")?;
     let mut changed = Vec::new();
+    let mut exts = Vec::new();
     let mut rows = all.query([])?;
     while let Some(r) = rows.next()? {
         let name: String = r.get(2)?;
+        exts.push((r.get::<_, i64>(0)?, Kind::and_ext(&name).1));
         let p = parser::parse_at(&name, r.get(1)?, r.get(5)?);
         let old: (String, Option<u32>) = (r.get(3)?, r.get(4)?);
-        if old != (p.title_key(), sort_number(&p)) {
+        if old != (p.title_key(), sort_number(&p)) || Kind::of(&name) != Kind::Comic {
             changed.push((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, name, p));
         }
     }
-    let mut update = tx.prepare("UPDATE items SET title_key = ?2, num = ?3 WHERE id = ?1")?;
+    let mut update = tx.prepare("UPDATE items SET ext = ?2 WHERE id = ?1")?;
+    for (id, ext) in exts.iter().filter(|(_, ext)| !ext.is_empty()) {
+        update.execute(params![id, ext])?;
+    }
+    let mut update =
+        tx.prepare("UPDATE items SET title_key = ?2, num = ?3, kind = ?4 WHERE id = ?1")?;
     let mut drop = tx.prepare("DELETE FROM names WHERE rowid = ?1")?;
     for (id, chat, name, p) in &changed {
-        update.execute(params![id, p.title_key(), sort_number(p)])?;
+        let kind = Kind::of(name) as u8;
+        update.execute(params![id, p.title_key(), sort_number(p), kind])?;
         drop.execute([id])?;
         index_name(tx, *id, *chat, name, p)?;
     }
@@ -445,7 +489,7 @@ fn index_name(tx: &Transaction, id: i64, chat: i64, name: &str, p: &ParsedName) 
         title,
         index_tokens(name).join(" "),
         numbers(p),
-        chat_token(chat)
+        format!("{} {}", chat_token(chat), kind_token(Kind::of(name)))
     ])?;
     Ok(())
 }
@@ -470,12 +514,13 @@ fn write_items(tx: &Transaction, chat: i64, m: &Message) -> Result<()> {
     }
     drop_items(tx, chat, m.id)?;
     let mut insert = tx.prepare_cached(
-        "INSERT INTO items(chat_id, msg_id, pos, date, album, name, url, size, title_key, num, set_key)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        "INSERT INTO items(chat_id, msg_id, pos, date, album, name, url, size, title_key, num, set_key, kind, ext)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
     )?;
     for (pos, (name, url, size)) in new.iter().enumerate() {
         let p = parser::parse_at(name, chat, m.id);
         let set = if url.is_none() { set_key(name) } else { None };
+        let (kind, ext) = Kind::and_ext(name);
         let id = insert.insert(params![
             chat,
             m.id,
@@ -487,7 +532,9 @@ fn write_items(tx: &Transaction, chat: i64, m: &Message) -> Result<()> {
             size,
             p.title_key(),
             sort_number(&p),
-            set
+            set,
+            kind as u8,
+            ext
         ])?;
         index_name(tx, id, chat, name, &p)?;
     }
@@ -512,9 +559,14 @@ fn drop_picture(tx: &Transaction, chat: i64, msg: i64) -> Result<()> {
 /// La imagen con la que se publicó algo: la de su mensaje, la foto de su álbum o
 /// la que encabeza su tanda.
 pub(crate) fn picture(conn: &Connection, item: i64) -> Result<Option<Shot>> {
-    let (chat, msg, date, album): (i64, i64, i64, Option<i64>) = conn
-        .prepare_cached("SELECT chat_id, msg_id, date, album FROM items WHERE id = ?1")?
-        .query_row([item], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    type At = (i64, i64, i64, Option<i64>, bool);
+    let (chat, msg, date, album, comic): At = conn
+        .prepare_cached(&format!(
+            "SELECT chat_id, msg_id, date, album, {COMIC} FROM items WHERE id = ?1"
+        ))?
+        .query_row([item], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?;
     let one = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Result<Option<i64>> {
         Ok(conn.prepare_cached(sql)?.query_row(args, |r| r.get(0))?)
     };
@@ -530,6 +582,14 @@ pub(crate) fn picture(conn: &Connection, item: i64) -> Result<Option<Shot>> {
         "SELECT max(msg_id) FROM pictures WHERE chat_id = ?1 AND msg_id = ?2",
         &[&chat, &msg],
     )?;
+    if !comic {
+        // Una foto o un vídeo no llevan otra portada que la suya.
+        return Ok(own.map(|msg| Shot {
+            chat,
+            msg,
+            exact: true,
+        }));
+    }
     let (shot, from, to, only) = if let Some(own) = own {
         (own, msg, msg, None)
     } else if let Some(first) = first_of(album, msg)? {
@@ -550,8 +610,10 @@ pub(crate) fn picture(conn: &Connection, item: i64) -> Result<Option<Shot>> {
         let first = first_of(group, last)?.unwrap_or(last);
         // Si ya iba con algo en su propio mensaje o álbum, no es de lo siguiente.
         let taken = one(
-            "SELECT max(msg_id) FROM items WHERE chat_id = ?1
-             AND (msg_id = ?2 OR (album = ?3 AND msg_id BETWEEN ?2 - ?4 AND ?2 + ?4))",
+            &format!(
+                "SELECT max(msg_id) FROM items WHERE chat_id = ?1 AND {COMIC}
+                 AND (msg_id = ?2 OR (album = ?3 AND msg_id BETWEEN ?2 - ?4 AND ?2 + ?4))"
+            ),
             &[&chat, &last, &group, &ALBUM_SPAN],
         )?;
         if taken.is_some() {
@@ -562,7 +624,7 @@ pub(crate) fn picture(conn: &Connection, item: i64) -> Result<Option<Shot>> {
             &format!(
                 "SELECT min(msg_id) FROM messages WHERE chat_id = ?1 AND has_file = 0
                  AND length(text) >= {MIN_HEADER} AND msg_id >
-                 (SELECT min(msg_id) FROM items WHERE chat_id = ?1 AND msg_id > ?2)"
+                 (SELECT min(msg_id) FROM items WHERE chat_id = ?1 AND msg_id > ?2 AND {COMIC})"
             ),
             &[&chat, &last],
         )?;
@@ -582,14 +644,12 @@ pub(crate) fn picture(conn: &Connection, item: i64) -> Result<Option<Shot>> {
         (first, last + 1, to, None)
     };
     let kinds: i64 = conn
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT count(*) FROM (SELECT DISTINCT title_key, num FROM items
-             WHERE chat_id = ?1 AND msg_id BETWEEN ?2 AND ?3 AND (?4 IS NULL OR album = ?4) LIMIT 2)",
-        )?
-        .query_row(
-            params![chat, from, to, only],
-            |r| r.get(0),
-        )?;
+             WHERE chat_id = ?1 AND msg_id BETWEEN ?2 AND ?3 AND {COMIC}
+               AND (?4 IS NULL OR album = ?4) LIMIT 2)"
+        ))?
+        .query_row(params![chat, from, to, only], |r| r.get(0))?;
     Ok(Some(Shot {
         chat,
         msg: shot,

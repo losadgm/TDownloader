@@ -347,6 +347,42 @@ export component Switch {
     }
 }
 
+// Casilla. Como el interruptor, avisa y quien la usa decide.
+export component CheckBox {
+    in property <bool> checked;
+    // Solo parte de lo que abarca.
+    in property <bool> partial;
+    in property <string> label;
+    callback toggled();
+
+    width: 28px;
+    height: 28px;
+    accessible-role: checkbox;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-label: root.label;
+    accessible-action-default => { root.toggled(); }
+
+    Rectangle {
+        width: 20px;
+        height: 20px;
+        border-radius: 5px;
+        background: root.checked ? Theme.accent-bg : ta.has-hover ? Theme.flat-active : transparent;
+        border-width: root.checked ? 0px : 2px;
+        border-color: ta.has-hover ? Theme.dim-fg : Theme.faint-fg;
+        if root.checked: Icon {
+            source: root.partial ? Icons.minus : Icons.check;
+            width: 14px;
+            height: 14px;
+            color: Theme.accent-fg;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+}
+
 export component ProgressBar {
     in property <float> progress;
     in property <bool> indeterminate: false;

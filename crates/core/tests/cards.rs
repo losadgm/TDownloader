@@ -111,6 +111,7 @@ fn se_encuentra_por_la_sinopsis_y_los_autores() {
     let only = Filter {
         chats: vec![TRABAJO],
         limit: 0,
+        ..Filter::default()
     };
     let found = searcher.search("mark millar", &only).unwrap();
     assert!(found.results.is_empty());

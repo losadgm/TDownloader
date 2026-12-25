@@ -1,5 +1,18 @@
 # Novedades
 
+## Sin publicar
+
+- Se eligen los tipos de archivo: lectura, comprimidos, imágenes, vídeos, audio,
+  documentos y otros. Cada uno se despliega para elegir extensiones concretas.
+- Casillas para descargar varios a la vez, y «Seleccionar todo» para lo que sale con la
+  búsqueda y los filtros puestos.
+- La portada del chat manda siempre. La de internet solo sale si no hay otra, y la ficha
+  lo avisa. Dos cómics distintos que se llaman igual ya no comparten portada en la lista.
+- Apariencia clara, oscura o como el sistema, en el menú.
+- En Windows y macOS ya no se ve oscura cuando el sistema está en claro.
+- «Abrir» y «Abrir su carpeta» ya no tienen el mismo icono.
+- Buscar y recorrer la lista es bastante más rápido donde hay muchos «zip» y «rar».
+
 ## 0.3.0
 
 - Cada persona pone su `api_id` y su `api_hash` al abrir la aplicación por primera vez.

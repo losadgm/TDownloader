@@ -17,7 +17,7 @@ use slint::{ComponentHandle, LogicalPosition, Model, Timer};
 use tdl_metadata::{Failure, Net};
 use tdl_telegram::sim::SimOptions;
 use tdownloader::update::{Hub, Release};
-use tdownloader::{App, Fetch, Offer, Options, Phase, Stage, View};
+use tdownloader::{App, Fetch, Offer, Options, Phase, Stage, Theme, View};
 
 async fn sleep(ms: u64) {
     #[derive(Default)]
@@ -494,7 +494,7 @@ async fn card(app: &App, out: &Path) {
     })
     .await;
     // En el título de la primera fila.
-    click(app, 380.0, 140.0);
+    click(app, 420.0, 190.0);
     until(app, "abre la ficha", || {
         let c = app.get_card();
         app.get_card_open() && c.has_cover && c.writers == "Mark Millar"
@@ -530,6 +530,123 @@ async fn card(app: &App, out: &Path) {
     assert!(app.get_card().missing.contains("desactivadas"));
     app.set_card_open(false);
     assert!(!app.get_card_open());
+}
+
+/// Tipos de archivo, extensiones y varias descargas a la vez.
+async fn kinds(app: &App, out: &Path) {
+    clear(app);
+    write(app, "batman");
+    until(app, "lo de batman", || app.get_rows().row_count() > 5).await;
+    let on = |i| app.get_kinds().row_data(i).unwrap().on;
+    assert!(on(0) && on(1) && !on(2));
+    // El botón de los tipos, a la derecha.
+    click(app, 700.0, 83.0);
+    until(app, "sabe qué extensiones hay", || {
+        app.get_kinds().row_data(0).unwrap().choice
+    })
+    .await;
+    sleep(200).await;
+    save(app, out, "6l-tipos");
+    app.invoke_expand_kind(0);
+    sleep(200).await;
+    save(app, out, "6m-extensiones");
+    let exts = app.get_exts();
+    let pdf = exts.iter().position(|e| e.name == "PDF").unwrap() as i32;
+    for i in (0..exts.row_count() as i32).filter(|i| *i != pdf) {
+        app.invoke_toggle_ext(i);
+    }
+    assert!(app.get_kinds().row_data(0).unwrap().partial);
+    assert_eq!(app.get_kinds().row_data(0).unwrap().detail, "Solo PDF");
+    app.invoke_toggle_kind(1);
+    write(app, "\u{1b}");
+    clear(app);
+    until(app, "solo los pdf", || {
+        let rows = app.get_rows();
+        rows.row_count() > 0 && rows.iter().all(|r| r.title.ends_with(".pdf"))
+    })
+    .await;
+    save(app, out, "6n-solo-pdf");
+    // Quitar la última quitaría el tipo, y sin ninguno no se puede quedar.
+    app.invoke_toggle_ext(pdf);
+    assert!(on(0) && app.get_exts().row_data(pdf as usize).unwrap().on);
+    app.invoke_toggle_kind(2);
+    app.invoke_toggle_ext(pdf);
+    assert!(!on(0) && on(2) && !app.get_kinds().row_data(0).unwrap().partial);
+    until(app, "aparecen las fotos ya leídas", || {
+        let rows = app.get_rows();
+        rows.row_count() > 0 && rows.iter().all(|r| r.title.ends_with(".jpg"))
+    })
+    .await;
+    app.invoke_show_card(0);
+    until(app, "la ficha de una foto", || {
+        let c = app.get_card();
+        app.get_card_open() && c.title.ends_with(".jpg") && c.has_cover && !c.found_cover
+    })
+    .await;
+    sleep(300).await;
+    assert!(app.get_card().missing.is_empty());
+    save(app, out, "6o-fotos");
+    app.set_card_open(false);
+    app.invoke_toggle_kind(0);
+    app.invoke_toggle_kind(1);
+    app.invoke_toggle_kind(2);
+
+    clear(app);
+    write(app, "blacksad");
+    until(app, "lo de blacksad", || {
+        let rows = app.get_rows();
+        rows.row_count() > 2 && rows.iter().all(|r| !r.head || r.title.contains("Blacksad"))
+    })
+    .await;
+    // La casilla de la primera fila.
+    let first = app.get_rows().row_data(0).unwrap();
+    assert!(first.pickable && !first.picked);
+    app.invoke_mark(first);
+    assert!(app.get_rows().row_data(0).unwrap().picked);
+    assert!(app.get_marked_text().starts_with("1 seleccionado"));
+    app.invoke_mark_all();
+    let rows = app.get_rows();
+    assert!(rows.iter().all(|r| !r.head || r.picked));
+    let n = rows.iter().filter(|r| r.head).count();
+    assert!(app.get_marked_text().starts_with(&format!("{n} selecc")));
+    sleep(200).await;
+    save(app, out, "6p-seleccion");
+    app.invoke_mark(rows.row_data(0).unwrap());
+    assert!(!app.get_rows().row_data(0).unwrap().picked);
+    app.invoke_mark_none();
+    assert!(app.get_marked_text().is_empty() && app.get_rows().iter().all(|r| !r.picked));
+    // El catálogo entero, que no está leído, y sin descargarlo a la primera.
+    clear(app);
+    until(app, "el catálogo", || app.get_rows().row_count() > 200).await;
+    app.invoke_mark_all();
+    until(app, "marca el catálogo entero", || {
+        !app.get_marking() && !app.get_marked_text().is_empty()
+    })
+    .await;
+    println!("{}", app.get_marked_text());
+    app.invoke_get_marked();
+    assert!(app.get_marked_action().starts_with("Sí, descargar"));
+    save(app, out, "6q-muchos");
+    app.invoke_mark_none();
+    assert_eq!(app.get_downloads().row_count(), 0);
+}
+
+/// Clara, oscura y como el sistema.
+async fn looks(app: &App, out: &Path) {
+    let before = app.global::<Theme>().get_dark();
+    let dark = |d: bool| move || app.global::<Theme>().get_dark() == d;
+    app.invoke_set_look(1);
+    until(app, "se ve clara", dark(false)).await;
+    click(app, 1155.0, 26.0);
+    sleep(300).await;
+    save(app, out, "17-clara");
+    write(app, "\u{1b}");
+    app.invoke_set_look(2);
+    until(app, "se ve oscura", dark(true)).await;
+    sleep(300).await;
+    save(app, out, "17-oscura");
+    app.invoke_set_look(0);
+    until(app, "se ve como el sistema", dark(before)).await;
 }
 
 /// Lo que el catálogo no sabe se busca en internet al abrirlo, y solo una vez.
@@ -907,6 +1024,7 @@ async fn tour(app: App, out: PathBuf) {
     save(&app, &out, "6b-sinopsis");
     posted(&app, &out).await;
     card(&app, &out).await;
+    kinds(&app, &out).await;
     model(&app, &out).await;
     internet(&app, &out).await;
     write(&app, "akira");
@@ -951,6 +1069,7 @@ async fn tour(app: App, out: PathBuf) {
     save(&app, &out, "10-filtro");
     app.invoke_pick_none();
     layout(&app, &out).await;
+    looks(&app, &out).await;
     updates(&app, &out).await;
     slint::quit_event_loop().unwrap();
 }
@@ -996,7 +1115,8 @@ fn main() {
     let saved = std::fs::read_to_string(layout).unwrap();
     assert!(
         saved.contains("ancho = 1180\n")
-            && saved.contains("panel_ancho = 390\nfichas = no\npistas = no\n"),
+            && saved.contains("panel_ancho = 390\nfichas = no\ntipos = 3\n")
+            && saved.contains("apariencia = sistema\npistas = no\n"),
         "{saved}"
     );
     println!("recorrido completo");

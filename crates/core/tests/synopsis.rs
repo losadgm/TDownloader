@@ -119,6 +119,7 @@ fn las_ideas_de_un_modelo_van_delante() {
     let only = Filter {
         chats: vec![99],
         limit: 0,
+        ..Filter::default()
     };
     let none = searcher.search_with(query, &ideas, &only).unwrap();
     assert!(none.results.is_empty());

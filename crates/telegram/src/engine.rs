@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tdl_core::Store;
+use tdl_core::{Kinds, Store};
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -116,8 +116,10 @@ impl<T: Telegram> Engine<T> {
         std::fs::create_dir_all(dir)?;
         let sink: Sink = Arc::new(sink);
         let client = Arc::new(client);
-        let store = Arc::new(Mutex::new(Store::open(&index_path(dir))?));
+        let mut store = Store::open(&index_path(dir))?;
         let state = State::open(&dir.join("estado.db"))?;
+        store.keep(state.kinds()?);
+        let store = Arc::new(Mutex::new(store));
         let settings = state.settings(default_folder)?;
         let state = Arc::new(Mutex::new(state));
         let s = sink.clone();
@@ -411,6 +413,31 @@ impl<T: Telegram> Engine<T> {
                 info.title
             )));
         }
+    }
+
+    /// Qué tipos de archivo hacen falta. Los que no se habían pedido nunca se buscan en
+    /// los chats elegidos; los que ya no hagan falta se conservan, por si vuelven.
+    pub fn need_kinds(&self, kinds: Kinds) {
+        let e = self.clone();
+        self.rt.spawn_blocking(move || {
+            let result = (|| -> tdl_core::Result<()> {
+                let mut store = lock(&e.inner.store);
+                let state = lock(&e.inner.state);
+                let old = state.kinds()?;
+                let all = old.and(kinds);
+                if all != old {
+                    store.keep(all);
+                    state.save_kinds(all)?;
+                    e.inner.wake.notify_one();
+                }
+                Ok(())
+            })();
+            if let Err(err) = result {
+                e.emit(Event::Error(format!(
+                    "No se pudieron cambiar los tipos de archivo: {err}"
+                )));
+            }
+        });
     }
 
     /// Pide las imágenes de estos mensajes. Sustituye a lo que se hubiera pedido
