@@ -12,7 +12,7 @@ use tdl_core::Secrets;
 use tdl_metadata::alike::Look;
 use tdl_metadata::inside::{self, Bytes, Inside, Keys, Trouble};
 use tdl_metadata::leaf::{self, Lock};
-use tdl_telegram::{ApiError, Reader, Telegram};
+use tdl_telegram::{ApiError, NewDownload, Reader, Telegram};
 
 /// El chat y el mensaje de un archivo.
 pub type Place = (i64, i64);
@@ -31,6 +31,17 @@ pub struct Task {
     pub like: Option<Place>,
     /// La contraseña que se acaba de escribir.
     pub key: Option<String>,
+}
+
+impl Task {
+    pub fn of(f: &NewDownload) -> Self {
+        Self {
+            place: (f.chat, f.msg),
+            size: f.size,
+            like: None,
+            key: None,
+        }
+    }
 }
 
 /// Lo que se ha visto al abrir uno.

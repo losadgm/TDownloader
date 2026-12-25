@@ -12,7 +12,7 @@ use tdl_core::{
 };
 use tdl_metadata::catalog::Proof;
 use tdl_metadata::covers::{self, Pixels};
-use tdl_metadata::leaf::{self, Leaf, Lock};
+use tdl_metadata::leaf::{self, Lock};
 use tdl_telegram::NewDownload;
 
 pub enum Ask {
@@ -41,6 +41,13 @@ pub enum Ask {
 pub struct Subject {
     pub wanted: Wanted,
     pub items: Vec<i64>,
+}
+
+impl Subject {
+    /// Lo que lo distingue en la lista: dos que se llaman igual pueden no ser el mismo.
+    pub fn id(&self) -> Option<i64> {
+        self.items.first().copied()
+    }
 }
 
 /// La portada de un cómic, venga de donde venga.
@@ -336,19 +343,15 @@ fn cover(s: Option<&Searcher>, folder: &Path, of: &Subject, most: Option<(u32, u
     let path = shot.map(|s| covers::posted(folder, s.chat, s.msg));
     let there = path.as_ref().is_some_and(|p| p.exists());
     let copies = of.items.iter().take(COPIES);
-    let leaves = copies.filter_map(|i| {
+    let mut leaves = copies.filter_map(|i| {
         let (chat, msg) = s?.place(*i).ok()??;
         leaf::load(folder, chat, msg)
     });
     // Mejor una que se haya podido abrir.
-    let mut leaves: Vec<Leaf> = leaves.collect();
-    let open = leaves.iter().position(|l| !l.pages.is_empty());
-    leaves.truncate(1 + open.unwrap_or(0));
-    let leaf = match open {
-        Some(_) => leaves.pop(),
-        None => leaves.into_iter().next(),
-    };
-    let leaf = leaf.unwrap_or_default();
+    let mut leaf = leaves.next().unwrap_or_default();
+    if leaf.pages.is_empty() {
+        leaf = leaves.find(|l| !l.pages.is_empty()).unwrap_or(leaf);
+    }
     let mut proof = Proof {
         label: leaf.label,
         ..Proof::default()
@@ -369,22 +372,13 @@ fn cover(s: Option<&Searcher>, folder: &Path, of: &Subject, most: Option<(u32, u
     let own = shown.into_iter().find_map(|p| covers::load(p, most));
     proof.covers.extend(leaf.pages.iter().cloned());
     let shot = shot.filter(|_| !there);
-    if own.is_some() {
-        return Cover {
-            pixels: own,
-            shot,
-            settled: true,
-            posted: true,
-            proof,
-            lock: leaf.lock,
-        };
-    }
-    let known = covers::load(&covers::path(folder, &of.wanted), most);
+    let posted = own.is_some();
+    let pixels = own.or_else(|| covers::load(&covers::path(folder, &of.wanted), most));
     Cover {
-        settled: known.is_some(),
-        pixels: known,
+        settled: pixels.is_some(),
+        pixels,
         shot,
-        posted: false,
+        posted,
         proof,
         lock: leaf.lock,
     }

@@ -68,6 +68,13 @@ pub struct Hit {
     pub more: bool,
 }
 
+impl Hit {
+    fn add(&mut self, other: Self) {
+        self.files += other.files;
+        self.more |= other.more;
+    }
+}
+
 /// Lo que se lleva encontrado en los chats con [`Engine::hunt`].
 #[derive(Debug, Clone, Default)]
 pub struct Hunt {
@@ -475,9 +482,7 @@ impl<T: Telegram> Engine<T> {
                 Ok(some) => {
                     answers += 1;
                     for (chat, hit) in some {
-                        let all = found.hits.entry(chat).or_default();
-                        all.files += hit.files;
-                        all.more |= hit.more;
+                        found.hits.entry(chat).or_default().add(hit);
                     }
                 }
                 Err(err) => trouble = Some(err),
@@ -504,10 +509,7 @@ impl<T: Telegram> Engine<T> {
                 match self.look_for(Some(chat), &query, taste, *shelf).await {
                     Ok(some) => {
                         answers += 1;
-                        if let Some(hit) = some.get(&chat) {
-                            all.files += hit.files;
-                            all.more |= hit.more;
-                        }
+                        all.add(some.get(&chat).copied().unwrap_or_default());
                     }
                     Err(err) => {
                         whole = false;

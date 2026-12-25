@@ -315,3 +315,45 @@ fn cada_archivo_con_lo_que_se_ha_comprobado_de_el() {
     assert_eq!(cards.check(&file(7)).unwrap(), None);
     assert_eq!(publisher(&cards, 7).as_deref(), Some("ECC"));
 }
+
+/// En la 0.4.0 lo comprobado no distinguía subtítulos: vale para todos hasta que se
+/// comprueba cada uno.
+#[test]
+fn lo_comprobado_antes_se_conserva() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    drop(Store::open(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "DROP TABLE checks;
+         CREATE TABLE checks(
+           title_key TEXT NOT NULL, num INTEGER NOT NULL, year INTEGER NOT NULL,
+           edition INTEGER, issue INTEGER, trust INTEGER NOT NULL,
+           PRIMARY KEY(title_key, num, year)) WITHOUT ROWID;
+         INSERT INTO checks SELECT 'batman', 5, 0, 9, NULL, 3;
+         PRAGMA user_version = 11;",
+    )
+    .unwrap();
+    drop(conn);
+    drop(Store::open(&path).unwrap());
+    let cards = Cards::open(&path).unwrap();
+    let file = |subtitle: &str| Wanted {
+        series: "batman".into(),
+        title: "Batman".into(),
+        subtitle: subtitle.into(),
+        num: Some(5),
+        ..Wanted::default()
+    };
+    let edition = |cards: &Cards, subtitle| {
+        let check = cards.check(&file(subtitle)).unwrap();
+        check.and_then(|c| c.edition)
+    };
+    assert_eq!(edition(&cards, "El regreso"), Some(9));
+    let new = Check {
+        edition: Some(4),
+        ..Check::default()
+    };
+    cards.save_check(&file("La caída"), &new).unwrap();
+    assert_eq!(edition(&cards, "La caída"), Some(4));
+    assert_eq!(edition(&cards, "El regreso"), Some(9));
+}

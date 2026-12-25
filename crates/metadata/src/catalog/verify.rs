@@ -96,6 +96,29 @@ struct Pick {
     cover: bool,
 }
 
+impl Pick {
+    /// Sin haber visto su portada.
+    fn unseen(edition: Edition, trust: Trust) -> Self {
+        Self {
+            edition,
+            issue: None,
+            trust,
+            cover: false,
+        }
+    }
+
+    /// Si su portada, comparada con [`Catalog::compare`], es la del archivo.
+    fn seen(edition: &Edition, compared: Option<(i64, Trust)>) -> Option<Self> {
+        let (issue, trust) = compared.filter(|(_, t)| *t >= Trust::Title)?;
+        Some(Self {
+            edition: edition.clone(),
+            issue: Some(issue),
+            trust,
+            cover: true,
+        })
+    }
+}
+
 impl Catalog {
     /// Comprueba de qué edición es, y lo apunta. `named`: la que sale por el nombre.
     pub(super) fn verify(&mut self, w: &Wanted, named: Option<Edition>) -> Result<(), Stop> {
@@ -213,20 +236,7 @@ impl Catalog {
         // Si no ha sabido decir nada, no desmiente nada.
         let akin = |e: &Edition| clue.names.iter().any(|n| related(n, &e.name));
         match (named, fallback) {
-            (Some(edition), None) if agrees(&edition) => {
-                let issue = None;
-                let trust = seen;
-                self.conclude(
-                    w,
-                    was,
-                    &Pick {
-                        edition,
-                        issue,
-                        trust,
-                        cover: false,
-                    },
-                )
-            }
+            (Some(e), None) if agrees(&e) => self.conclude(w, was, &Pick::unseen(e, seen)),
             (_, Some(p)) => self.conclude(w, was, &p),
             // Se llama parecido: puede ser una traducción.
             (Some(e), None) if akin(&e) || clue.names.is_empty() || !views.any() => {
@@ -248,20 +258,10 @@ impl Catalog {
         named: Option<Edition>,
         trust: Trust,
     ) -> Result<(), Stop> {
-        let Some(edition) = named else {
-            return Ok(());
-        };
-        let issue = None;
-        self.conclude(
-            w,
-            was,
-            &Pick {
-                edition,
-                issue,
-                trust,
-                cover: false,
-            },
-        )
+        match named {
+            Some(e) => self.conclude(w, was, &Pick::unseen(e, trust)),
+            None => Ok(()),
+        }
     }
 
     fn conclude(&mut self, w: &Wanted, was: Option<i64>, p: &Pick) -> Result<(), Stop> {
@@ -330,29 +330,15 @@ impl Catalog {
             return Ok((None, Trust::Name));
         };
         let first = self.compare(named, (w, w), views, true)?;
-        let known = match first {
-            Some((issue, trust @ (Trust::Cover | Trust::Title))) => {
-                let edition = named.clone();
-                let issue = Some(issue);
-                return Ok((
-                    Some(Pick {
-                        edition,
-                        issue,
-                        trust,
-                        cover: true,
-                    }),
-                    trust,
-                ));
-            }
-            Some((_, trust)) => trust,
-            None => Trust::Name,
-        };
+        let known = first.map_or(Trust::Name, |(_, trust)| trust);
+        if let Some(p) = Pick::seen(named, first) {
+            return Ok((Some(p), known));
+        }
         // Con el mismo nombre hay series de otras editoriales.
         if self.budget.left() <= SPARE {
             self.cut = true;
         } else if !w.is_bare() {
-            let mut all = self.editions(&w.title, "&language=es", 0.0)?;
-            all.extend(self.editions(&w.title, "", 0.0)?);
+            let all = self.all_editions(&w.title)?;
             let mut rejected = self.cards.rejected_editions(w)?;
             rejected.push(named.id);
             let ranked = gcd::ranked(&all, w, &rejected);
@@ -384,16 +370,9 @@ impl Catalog {
                 self.cut = true;
                 break;
             }
-            if let Some((issue, trust @ (Trust::Cover | Trust::Title))) =
-                self.compare(&edition, (w, real), views, false)?
-            {
-                let issue = Some(issue);
-                return Ok(Some(Pick {
-                    edition,
-                    issue,
-                    trust,
-                    cover: true,
-                }));
+            let compared = self.compare(&edition, (w, real), views, false)?;
+            if let Some(p) = Pick::seen(&edition, compared) {
+                return Ok(Some(p));
             }
         }
         Ok(None)
@@ -407,8 +386,7 @@ impl Catalog {
         publisher: &str,
         v: &Views,
     ) -> Result<Option<Pick>, Stop> {
-        let mut all = self.editions(&real.title, "&language=es", 0.0)?;
-        all.extend(self.editions(&real.title, "", 0.0)?);
+        let all = self.all_editions(&real.title)?;
         let rejected = self.cards.rejected_editions(w)?;
         let mut ranked = gcd::ranked(&all, real, &rejected);
         ranked.retain(|c| super::fits(c, real));
@@ -425,13 +403,17 @@ impl Catalog {
             return Ok(Some(p));
         }
         let issue = self.numbered(&edition, real)?;
-        let trust = Trust::Name;
         Ok(Some(Pick {
-            edition,
             issue,
-            trust,
-            cover: false,
+            ..Pick::unseen(edition, Trust::Name)
         }))
+    }
+
+    /// Las que se llaman así: primero las españolas y luego todas.
+    fn all_editions(&mut self, title: &str) -> Result<Vec<gcd::Candidate>, Stop> {
+        let mut all = self.editions(title, "&language=es", 0.0)?;
+        all.extend(self.editions(title, "", 0.0)?);
+        Ok(all)
     }
 
     /// El número de esa edición, que puede no ser el que dice el nombre del archivo.

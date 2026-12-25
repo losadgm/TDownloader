@@ -1559,12 +1559,13 @@ impl Ui {
         let Some(g) = self.result(r.result) else {
             return;
         };
-        let copies = copies(g, r.index as usize, r.expanded).iter();
+        let copies = copies(g, r.index as usize, r.expanded);
         if r.picked {
-            let items = copies.filter_map(|s| Some(s.parts.first()?.item));
-            let items: Vec<i64> = items.collect();
-            items.iter().for_each(|i| drop(self.marks.remove(i)));
-        } else if let Some(b) = { copies }.find_map(Bundle::of) {
+            let items = copies.iter().filter_map(|s| Some(s.parts.first()?.item));
+            for item in items.collect::<Vec<i64>>() {
+                self.marks.remove(&item);
+            }
+        } else if let Some(b) = copies.iter().find_map(Bundle::of) {
             self.add_marks([b]);
         }
         self.show_marks();
@@ -1708,19 +1709,15 @@ impl Ui {
                 e != ext
             }
         };
+        // Quitar la última es quitar el tipo.
         let none = self.exts_of(kind).all(|e| hide(&e.1));
-        if none {
-            let without = self.without_of(kind, |_| false);
-            self.set_kinds(self.kinds.toggled(kind), without);
+        let without = self.without_of(kind, |e| !none && hide(e));
+        let kinds = if on && !none {
+            self.kinds
         } else {
-            let without = self.without_of(kind, hide);
-            let kinds = if on {
-                self.kinds
-            } else {
-                self.kinds.toggled(kind)
-            };
-            self.set_kinds(kinds, without);
-        }
+            self.kinds.toggled(kind)
+        };
+        self.set_kinds(kinds, without);
     }
 
     /// Las extensiones que hay de un tipo.
@@ -1797,8 +1794,8 @@ impl Ui {
                 name: name.into(),
                 choice: hidden.len() + shown.len() > 1,
                 detail: match (hidden.len(), shown.len()) {
-                    (1.., _) if !partial => detail.into(),
                     (0, _) => detail.into(),
+                    _ if !partial => detail.into(),
                     (h, s) if s <= h => format!("Solo {}", list(shown)).into(),
                     _ => format!("Todo menos {}", list(hidden)).into(),
                 },
@@ -2086,18 +2083,15 @@ impl Ui {
         let of = subject(r);
         let w = of.wanted.clone();
         let row = r.sources.first().map(|s| self.row(r, s, 0, 0, false));
-        let mut files = r.sources.iter().filter_map(Bundle::of);
-        let mut files = files.by_ref().filter_map(|b| b.files.into_iter().next());
-        let file = files.next();
+        let files = r.sources.iter().filter_map(Bundle::of);
+        let mut files = files.filter_map(|b| b.files.into_iter().next());
+        let main = files.next().map(|f| Task::of(&f));
         // Las que ocupan lo mismo son el mismo archivo.
-        let main = file.as_ref().map(|f| ((f.chat, f.msg), f.size));
         let others = files.filter(|f| Kind::of(&f.name).is_comic());
-        let others = others.filter(|f| main.is_some_and(|(_, size)| size != f.size));
+        let others = others.filter(|f| main.as_ref().is_some_and(|m| m.size != f.size));
         let others = others.take(COPIES).map(|f| Task {
-            place: (f.chat, f.msg),
-            size: f.size,
-            like: main.map(|(place, _)| place),
-            key: None,
+            like: main.as_ref().map(|m| m.place),
+            ..Task::of(&f)
         });
         let copies: Vec<Task> = others.collect();
         self.seen_file = file_name(r.sources.first()).to_owned();
@@ -2114,13 +2108,7 @@ impl Ui {
         self.comparing = None;
         if let Some(p) = &self.peeker {
             p.stop();
-            if let Some(f) = file.filter(|_| self.inside && self.sees_comic()) {
-                let task = Task {
-                    place: (f.chat, f.msg),
-                    size: f.size,
-                    like: None,
-                    key: None,
-                };
+            if let Some(task) = main.filter(|_| self.inside && self.sees_comic()) {
                 self.main = Some(task.clone());
                 self.peeking = Some(task.place);
                 self.copies = copies;
@@ -2369,15 +2357,11 @@ impl Ui {
         let seen = self.in_view();
         if self.thumbs.len() > THUMBS {
             self.thumbs
-                .retain(|i, _| seen.iter().any(|s| s.items.first() == Some(i)));
+                .retain(|i, _| seen.iter().any(|s| s.id() == Some(*i)));
         }
         let new: Vec<Subject> = seen
             .into_iter()
-            .filter(|s| {
-                s.items
-                    .first()
-                    .is_some_and(|i| !self.thumbs.contains_key(i))
-            })
+            .filter(|s| s.id().is_some_and(|i| !self.thumbs.contains_key(&i)))
             .collect();
         if new.is_empty() {
             return self.show_missing();
@@ -2425,9 +2409,7 @@ impl Ui {
     fn covers_read(&mut self, all: Vec<(Subject, Cover)>) {
         let mut any = false;
         for (of, c) in all {
-            let Some(&item) = of.items.first() else {
-                continue;
-            };
+            let Some(item) = of.id() else { continue };
             // Mientras pueda llegar la suya no se enseña otra.
             let pixels = c.pixels.filter(|_| !self.is_coming(c.shot));
             any |= pixels.is_some();
@@ -2476,7 +2458,7 @@ impl Ui {
 
     fn fetch_missing(&mut self) {
         let seen = self.in_view();
-        let thumb = |s: &Subject| self.thumbs.get(s.items.first()?);
+        let thumb = |s: &Subject| self.thumbs.get(&s.id()?);
         let shown = seen.iter().filter_map(thumb);
         let shots = shown.filter_map(|t| t.shot).chain(self.details.cover.shot);
         let mut wanted: Vec<(i64, i64)> = shots.map(|s| (s.chat, s.msg)).collect();
@@ -2491,10 +2473,7 @@ impl Ui {
             e.pictures(wanted);
         }
         // La del catálogo sobra si va a llegar la suya.
-        let open = |s: &&Subject| {
-            let t = self.thumbs.get(s.items.first().unwrap_or(&0));
-            t.is_some_and(|t| !t.settled && !self.is_coming(t.shot))
-        };
+        let open = |s: &&Subject| thumb(s).is_some_and(|t| !t.settled && !self.is_coming(t.shot));
         let all = seen.iter().filter(open);
         self.tell_catalog(Catalog::Show {
             all: all.map(|s| s.wanted.clone()).collect(),
