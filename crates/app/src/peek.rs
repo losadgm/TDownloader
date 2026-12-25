@@ -43,6 +43,8 @@ pub enum Seen {
     Shut,
     /// Antes no se había podido abrir, y ahora sí.
     Unlocked,
+    /// No se ha podido leer: de la contraseña escrita no se sabe nada.
+    Failed,
 }
 
 pub struct Peeker {
@@ -84,13 +86,12 @@ impl Peeker {
                         Some(Lock::Shut(tried)) => keys().iter().any(|k| !tried.contains(k)),
                         Some(_) => false,
                     };
-                    if file.is_current() && again {
-                        look(&folder, place, &mut file, &keys);
-                    }
+                    let read = !again || look(&folder, place, &mut file, &keys);
                     if !file.is_current() {
                         continue;
                     }
                     let seen = match (was, lock(&folder, place)) {
+                        _ if !read && task.key.is_some() => Seen::Failed,
                         (_, Some(Lock::Shut(_))) => Seen::Shut,
                         (was, Some(Lock::Open(key))) => {
                             if again && let Err(e) = secrets.keep(place.0, &key) {
@@ -144,22 +145,24 @@ fn lock(folder: &Path, (chat, msg): Place) -> Option<Lock> {
     leaf::load(folder, chat, msg).map(|l| l.lock)
 }
 
-fn look(folder: &Path, (chat, msg): Place, file: &mut dyn Bytes, keys: Keys) {
+/// `false` si ahora no se ha podido leer.
+fn look(folder: &Path, (chat, msg): Place, file: &mut dyn Bytes, keys: Keys) -> bool {
     let inside = match inside::look(file, keys) {
         Ok(i) => i,
         Err(Trouble::Locked(tried)) => {
             if let Err(e) = leaf::shut(folder, chat, msg, &tried) {
                 eprintln!("TDownloader: no se pudo apuntar que un cómic tiene contraseña: {e}");
             }
-            return;
+            return true;
         }
         // Que conste, para no volver a intentarlo.
         Err(Trouble::Closed) => Inside::default(),
-        Err(Trouble::Later(_)) => return,
+        Err(Trouble::Later(_)) => return false,
     };
     if let Err(e) = leaf::save(folder, chat, msg, &inside) {
         eprintln!("TDownloader: no se pudieron guardar las páginas de un cómic: {e}");
     }
+    true
 }
 
 /// Un archivo que está en Telegram.
@@ -273,6 +276,9 @@ mod tests {
         peeker.look(with(11, sim::SECRET));
         assert_eq!(done(), ((-5, 11), Seen::Unlocked));
         assert_eq!(leaf::load(&folder, -5, 11).unwrap().pages.len(), 3);
+        // Si no se puede leer, no se dice que sea otra.
+        peeker.look(with(9, sim::SECRET));
+        assert_eq!(done(), ((-5, 9), Seen::Failed));
         peeker.look(task(12, size, None));
         assert_eq!(done(), ((-5, 12), Seen::Same));
         let open = leaf::load(&folder, -5, 12).unwrap();

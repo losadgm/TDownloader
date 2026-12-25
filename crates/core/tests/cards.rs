@@ -304,6 +304,12 @@ fn cada_archivo_con_lo_que_se_ha_comprobado_de_el() {
     cards.save_check(&file(7), &odd).unwrap();
     assert_eq!(cards.issue(&zinco, &file(7)).unwrap().unwrap().number, "8");
     assert_eq!(cards.check(&file(7)).unwrap(), Some(odd));
+    // Lo que sigue al número los distingue.
+    let other = Wanted {
+        subtitle: "La caída".into(),
+        ..file(7)
+    };
+    assert_eq!(cards.check(&other).unwrap(), None);
     // Al descartarla se vuelve a empezar con ese.
     cards.reject_edition(&file(7), 4).unwrap();
     assert_eq!(cards.check(&file(7)).unwrap(), None);

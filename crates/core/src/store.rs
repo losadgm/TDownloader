@@ -12,7 +12,7 @@ use crate::parser::{self, ParsedName, Range};
 use crate::text::{index_tokens, stem};
 use crate::{Error, Result, links};
 
-const SCHEMA: i64 = 11;
+const SCHEMA: i64 = 12;
 
 /// Hasta dónde llega el texto que encabeza una tanda de archivos.
 const HEADER_WINDOW: i64 = 120;
@@ -76,6 +76,9 @@ pub struct Store {
     conn: Connection,
     /// Tipos de archivo que se guardan.
     kinds: Kinds,
+    /// El número del siguiente archivo. SQLite repetiría los últimos al borrarlos, y la
+    /// interfaz tomaría el nuevo por el que ya no está.
+    next: i64,
 }
 
 pub(crate) fn open_connection(path: &Path) -> Result<Connection> {
@@ -248,16 +251,24 @@ impl Store {
             tx.pragma_update(None, "user_version", 10)?;
             tx.commit()?;
         }
-        if version < SCHEMA {
+        if version < 11 {
             // Se apunta hasta qué punto se cree lo que dice cada ficha, y las contraseñas.
             let tx = conn.transaction()?;
             tx.execute_batch(crate::trust::TABLES)?;
             tx.execute_batch(crate::secrets::TABLE)?;
+            tx.pragma_update(None, "user_version", 11)?;
+            tx.commit()?;
+        }
+        if version < SCHEMA {
+            let tx = conn.transaction()?;
+            tx.execute_batch(crate::trust::BY_SUBTITLE)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
         }
+        let next = conn.query_row("SELECT 1 + ifnull(max(id), 0) FROM items", [], |r| r.get(0))?;
         Ok(Self {
             conn,
+            next,
             kinds: Kinds::default(),
         })
     }
@@ -301,7 +312,7 @@ impl Store {
         for m in messages {
             let m = &tidy(m, self.kinds);
             write_text(&tx, chat, m)?;
-            write_items(&tx, chat, m)?;
+            write_items(&tx, chat, m, &mut self.next)?;
             write_picture(&tx, chat, m)?;
         }
         Ok(tx.commit()?)
@@ -324,12 +335,13 @@ impl Store {
             .query_row("SELECT count(*) FROM items", [], |r| r.get(0))?)
     }
 
-    /// Mensajes anteriores a `before` de los que no se tiene archivo ni enlace, de más
-    /// nuevo a más antiguo y como mucho `most`.
+    /// Mensajes anteriores a `before` de los que no se tiene archivo, de más nuevo a más
+    /// antiguo y como mucho `most`. Uno con enlace puede llevar un archivo de un tipo que
+    /// antes no se pedía.
     pub fn gaps(&self, chat: i64, before: i64, most: usize) -> Result<Vec<i64>> {
         let mut known = self.conn.prepare_cached(
-            "SELECT DISTINCT msg_id FROM items WHERE chat_id = ?1 AND msg_id < ?2
-             ORDER BY msg_id DESC",
+            "SELECT DISTINCT msg_id FROM items
+             WHERE chat_id = ?1 AND msg_id < ?2 AND url IS NULL ORDER BY msg_id DESC",
         )?;
         let mut gaps = Vec::new();
         let mut next = before - 1;
@@ -348,7 +360,8 @@ impl Store {
     /// Cuántos son en total.
     pub fn gap_count(&self, chat: i64, before: i64) -> Result<u64> {
         let known: i64 = self.conn.query_row(
-            "SELECT count(DISTINCT msg_id) FROM items WHERE chat_id = ?1 AND msg_id BETWEEN 1 AND ?2 - 1",
+            "SELECT count(DISTINCT msg_id) FROM items
+             WHERE chat_id = ?1 AND msg_id BETWEEN 1 AND ?2 - 1 AND url IS NULL",
             [chat, before],
             |r| r.get(0),
         )?;
@@ -503,7 +516,7 @@ fn index_name(tx: &Transaction, id: i64, chat: i64, name: &str, p: &ParsedName) 
     Ok(())
 }
 
-fn write_items(tx: &Transaction, chat: i64, m: &Message) -> Result<()> {
+fn write_items(tx: &Transaction, chat: i64, m: &Message, next: &mut i64) -> Result<()> {
     let mut new: Vec<(String, Option<String>, u64)> = Vec::new();
     if let Some(f) = &m.file {
         new.push((f.name.clone(), None, f.size));
@@ -523,8 +536,8 @@ fn write_items(tx: &Transaction, chat: i64, m: &Message) -> Result<()> {
     }
     drop_items(tx, chat, m.id)?;
     let mut insert = tx.prepare_cached(
-        "INSERT INTO items(chat_id, msg_id, pos, date, album, name, url, size, title_key, num, set_key, kind, ext)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        "INSERT INTO items(chat_id, msg_id, pos, date, album, name, url, size, title_key, num, set_key, kind, ext, id)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
     )?;
     for (pos, (name, url, size)) in new.iter().enumerate() {
         let p = parser::parse_at(name, chat, m.id);
@@ -543,8 +556,10 @@ fn write_items(tx: &Transaction, chat: i64, m: &Message) -> Result<()> {
             sort_number(&p),
             set,
             kind as u8,
-            ext
+            ext,
+            *next
         ])?;
+        *next += 1;
         index_name(tx, id, chat, name, &p)?;
     }
     Ok(())

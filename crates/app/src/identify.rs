@@ -171,11 +171,17 @@ impl Readings {
     }
 
     pub fn of(&self, api: &Api, meter: &Meter, w: &Wanted) -> Result<Reading, Trouble> {
-        if let Some(r) = lock(&self.known).get(w) {
+        // Con otro subtítulo es otro archivo, con otras imágenes.
+        if let Some((_, r)) = lock(&self.known)
+            .get_key_value(w)
+            .filter(|(k, _)| k.subtitle == w.subtitle)
+        {
             return Ok(r.clone());
         }
         let r = read(api, meter, self, w)?;
-        lock(&self.known).insert(w.clone(), r.clone());
+        let mut known = lock(&self.known);
+        known.remove(w);
+        known.insert(w.clone(), r.clone());
         Ok(r)
     }
 

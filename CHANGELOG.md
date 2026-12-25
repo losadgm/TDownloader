@@ -5,6 +5,13 @@
 - Se elige de qué se recomiendan chats: cómics, libros, vídeos, música o cualquier archivo.
 - También con palabras: `batman -anime` busca en tus chats los que tienen archivos de lo
   primero, sin contar lo segundo, y dice cuántos hay en cada uno.
+- Si un cómic se comprobó sin ver su portada o sin consultas de sobra, se vuelve a comprobar
+  al abrirlo otra vez, en vez de quedarse mal identificado.
+- Dos cómics con la misma serie y número pero distinto subtítulo se comprueban por separado.
+- Contraseñas: se encuentra la de cada archivo aunque en el chat haya muchas, y un fallo de
+  red ya no se toma por una contraseña equivocada.
+- Al activar un tipo de archivo nuevo ya no faltan los que iban con un enlace.
+- Al quitar un chat y añadir otro ya no se mezclan sus portadas ni lo marcado.
 
 ## 0.4.0
 

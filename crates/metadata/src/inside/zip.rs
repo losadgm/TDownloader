@@ -54,7 +54,12 @@ pub(super) fn look(w: &mut Window) -> Result<Inside> {
     pages.sort_by_cached_key(|e| order(&e.name));
     let mut inside = Inside::default();
     if let Some(e) = entries.iter().find(|e| what(&e.name) == What::Label) {
-        inside.label = label(&read(w, e)?);
+        inside.label = match read(w, e) {
+            Ok(bytes) => label(&bytes),
+            // Sin ella siguen valiendo las páginas.
+            Err(Trouble::Closed) => None,
+            Err(e) => return Err(e),
+        };
     }
     for e in pages.into_iter().take(PAGES) {
         match read(w, e) {
@@ -220,6 +225,16 @@ pub(crate) mod tests {
             let asked = from.asked.len() as u64;
             assert!(asked < whole / 2, "{asked} de {whole}");
         }
+    }
+
+    #[test]
+    fn la_etiqueta_rota_no_estropea_las_paginas() {
+        let info = ("ComicInfo.xml", b"<ComicInfo></ComicInfo>".to_vec());
+        let mut bytes = zip(&[info, ("1.jpg", page(1, 410, 0))], true);
+        // Un bloque de un tipo que no existe.
+        bytes[30 + "ComicInfo.xml".len()] = 0xff;
+        let inside = look(&mut spy(bytes)).unwrap();
+        assert_eq!((inside.pages.len(), inside.label), (1, None));
     }
 
     #[test]

@@ -49,6 +49,7 @@ export struct Card {
     locked: bool,
     trying: bool,
     wrong-key: bool,
+    failed-key: bool,
     // La que lo ha abierto.
     password: string,
 }
@@ -109,6 +110,7 @@ component Verdict inherits Rectangle {
 component LockBox inherits Rectangle {
     in property <bool> trying;
     in property <bool> wrong;
+    in property <bool> failed;
     callback unlock(string);
     border-radius: 8px;
     background: Theme.card-bg;
@@ -118,8 +120,9 @@ component LockBox inherits Rectangle {
         Text {
             text: root.trying ? "Probando la contraseña…"
                 : root.wrong ? "No es esa contraseña. Prueba con otra."
+                : root.failed ? "Ahora no se puede leer el archivo. Prueba otra vez en un momento."
                 : "Este archivo tiene contraseña, y no se ha encontrado en el chat. Escríbela para ver por dentro qué cómic es.";
-            color: root.wrong && !root.trying ? Theme.error : Theme.window-fg;
+            color: (root.wrong || root.failed) && !root.trying ? Theme.error : Theme.window-fg;
             font-size: Theme.small-size;
             wrap: word-wrap;
             accessible-role: text;
@@ -324,6 +327,7 @@ export component CardPanel inherits Rectangle {
             if root.card.locked: LockBox {
                 trying: root.card.trying;
                 wrong: root.card.wrong-key;
+                failed: root.card.failed-key;
                 unlock(key) => { root.unlock(key); }
             }
             if root.card.source != "": HorizontalLayout {

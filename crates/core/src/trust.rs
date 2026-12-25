@@ -4,6 +4,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::Result;
 use crate::issues::Wanted;
+use crate::text::key;
 
 /// Por qué se cree, de menos a más.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -56,29 +57,46 @@ pub(crate) const TABLES: &str = "
     ALTER TABLE editions ADD COLUMN main INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE finds ADD COLUMN trust INTEGER NOT NULL DEFAULT 1;";
 
+/// Dos archivos con la misma serie y número pueden ser cómics distintos: los separa lo que
+/// sigue al número. Lo comprobado antes de distinguirlos, `*`, vale para todos.
+pub(crate) const BY_SUBTITLE: &str = "
+    ALTER TABLE checks RENAME TO old_checks;
+    CREATE TABLE checks(
+      title_key TEXT NOT NULL, num INTEGER NOT NULL, year INTEGER NOT NULL,
+      subtitle TEXT NOT NULL,
+      edition INTEGER, issue INTEGER, trust INTEGER NOT NULL,
+      PRIMARY KEY(title_key, num, year, subtitle)) WITHOUT ROWID;
+    INSERT INTO checks SELECT title_key, num, year, '*', edition, issue, trust FROM old_checks;
+    DROP TABLE old_checks;";
+
 pub(crate) fn check(conn: &Connection, w: &Wanted) -> Result<Option<Check>> {
     Ok(conn
         .prepare_cached(
             "SELECT edition, issue, trust FROM checks
-             WHERE title_key = ?1 AND num = ?2 AND year = ?3",
+             WHERE title_key = ?1 AND num = ?2 AND year = ?3 AND subtitle IN (?4, '*')
+             ORDER BY subtitle = '*' LIMIT 1",
         )?
-        .query_row(params![w.series, w.num_key(), w.year_key()], |r| {
-            Ok(Check {
-                edition: r.get(0)?,
-                issue: r.get(1)?,
-                trust: Trust::read(r.get(2)?),
-            })
-        })
+        .query_row(
+            params![w.series, w.num_key(), w.year_key(), key(&w.subtitle)],
+            |r| {
+                Ok(Check {
+                    edition: r.get(0)?,
+                    issue: r.get(1)?,
+                    trust: Trust::read(r.get(2)?),
+                })
+            },
+        )
         .optional()?)
 }
 
 pub(crate) fn save(conn: &Connection, w: &Wanted, c: &Check) -> Result<()> {
     conn.execute(
-        "INSERT OR REPLACE INTO checks VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT OR REPLACE INTO checks VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             w.series,
             w.num_key(),
             w.year_key(),
+            key(&w.subtitle),
             c.edition,
             c.issue,
             c.trust as i64
@@ -89,8 +107,9 @@ pub(crate) fn save(conn: &Connection, w: &Wanted, c: &Check) -> Result<()> {
 
 pub(crate) fn forget(conn: &Connection, w: &Wanted) -> Result<()> {
     conn.execute(
-        "DELETE FROM checks WHERE title_key = ?1 AND num = ?2 AND year = ?3",
-        params![w.series, w.num_key(), w.year_key()],
+        "DELETE FROM checks
+         WHERE title_key = ?1 AND num = ?2 AND year = ?3 AND subtitle IN (?4, '*')",
+        params![w.series, w.num_key(), w.year_key(), key(&w.subtitle)],
     )?;
     Ok(())
 }

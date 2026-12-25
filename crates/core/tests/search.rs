@@ -612,6 +612,57 @@ fn una_imagen_no_es_un_comic() {
     check();
 }
 
+/// Al quitar un chat, sus números no pasan a los archivos de otro.
+#[test]
+fn los_numeros_no_se_repiten() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let mut store = Store::open(&path).unwrap();
+    let file = |name: &str| Message {
+        id: 1,
+        file: Some(FileInfo {
+            name: name.into(),
+            size: 1,
+        }),
+        ..Message::default()
+    };
+    let item = |q: &str| {
+        let s = Searcher::open(&path).unwrap();
+        let found = s.search(q, &Filter::default()).unwrap();
+        found.results[0].sources[0].parts[0].item
+    };
+    store.add_chat(1, "Uno").unwrap();
+    store.upsert(1, &[file("El faro 01.cbr")]).unwrap();
+    let old = item("faro");
+    store.remove_chat(1).unwrap();
+    store.add_chat(2, "Otro").unwrap();
+    store.upsert(2, &[file("La isla 01.cbr")]).unwrap();
+    assert_ne!(item("isla"), old);
+}
+
+/// Un mensaje con enlace puede llevar un vídeo que antes no se pedía.
+#[test]
+fn faltan_los_que_solo_tienen_el_enlace() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("t.db")).unwrap();
+    store.add_chat(1, "Cine").unwrap();
+    let file = |id: i64, name: &str, text: &str| Message {
+        id,
+        text: text.into(),
+        file: Some(FileInfo {
+            name: name.into(),
+            size: 1,
+        }),
+        ..Message::default()
+    };
+    let link = "El faro\nhttps://mega.nz/file/abc";
+    let all = [file(1, "El faro.mp4", link), file(2, "El faro.cbr", "")];
+    store.upsert(1, &all).unwrap();
+    assert_eq!(store.item_count().unwrap(), 2);
+    assert_eq!(store.gaps(1, 3, 10).unwrap(), [1]);
+    assert_eq!(store.gap_count(1, 3).unwrap(), 1);
+}
+
 /// Se guardan solo los tipos pedidos, y se busca solo en los elegidos.
 #[test]
 fn cada_tipo_por_su_lado() {

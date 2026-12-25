@@ -77,7 +77,14 @@ impl Views {
 
 /// Con qué nombre se apunta que ya se le ha preguntado al modelo por un archivo.
 pub(super) fn judged(w: &Wanted) -> String {
-    format!("{MODEL}:{:?}:{:?}", w.num, w.year)
+    let about = key(&w.subtitle);
+    let mark = if about.is_empty() { "" } else { ":" };
+    format!("{MODEL}:{:?}:{:?}{mark}{about}", w.num, w.year)
+}
+
+/// Con qué nombre se apunta que lo comprobado se quedó a medias.
+fn unfinished(w: &Wanted) -> String {
+    format!("a medias:{:?}:{:?}:{}", w.num, w.year, key(&w.subtitle))
 }
 
 /// Una edición elegida.
@@ -92,10 +99,11 @@ struct Pick {
 impl Catalog {
     /// Comprueba de qué edición es, y lo apunta. `named`: la que sale por el nombre.
     pub(super) fn verify(&mut self, w: &Wanted, named: Option<Edition>) -> Result<(), Stop> {
-        let judged = judged(w);
+        let (judged, unfinished) = (judged(w), unfinished(w));
         let old = self.cards.check(w)?.map(|c| c.trust);
         let new = self.guess.is_some() && !self.cards.asked(&w.series, &judged)?;
-        if old.is_some_and(|t| t >= Trust::Title || !new) {
+        let half = self.cards.asked(&w.series, &unfinished)?;
+        if old.is_some_and(|t| t >= Trust::Title || !(new || half)) {
             return Ok(());
         }
         let proof = match &self.witness {
@@ -107,34 +115,57 @@ impl Catalog {
             None => Proof::default(),
         };
         let views = Views::of(&proof);
+        // Sigue faltando lo que faltaba.
+        if old.is_some() && !new && (!views.any() || self.budget.left() <= SPARE) {
+            return Ok(());
+        }
+        self.cut = !views.any();
+        self.prove(w, named, &judged, new, (&proof, &views))?;
+        if self.cut {
+            self.cards.save(&w.series, &unfinished, &[])?;
+        } else if half {
+            self.cards.ask_again(&w.series, &unfinished)?;
+        }
+        Ok(())
+    }
+
+    /// `new`: aún no se le ha preguntado al modelo.
+    fn prove(
+        &mut self,
+        w: &Wanted,
+        named: Option<Edition>,
+        judged: &str,
+        new: bool,
+        (proof, views): (&Proof, &Views),
+    ) -> Result<(), Stop> {
         let was = named.as_ref().map(|e| e.id);
         let mut trust = Trust::Name;
         let mut pick = None;
         if let Some(l) = &proof.label {
             let real = labelled(w, l);
-            let found = self.seek(w, &real, &l.publisher, &views)?;
+            let found = self.seek(w, &real, &l.publisher, views)?;
             pick = found.map(|p| Pick {
                 trust: Trust::Label,
                 ..p
             });
         }
         if pick.is_none() && views.any() {
-            (pick, trust) = self.same_cover(w, named.as_ref(), &views)?;
+            (pick, trust) = self.same_cover(w, named.as_ref(), views)?;
         }
-        if pick.is_none() && self.same_volume(w, &views)? {
+        if pick.is_none() && self.same_volume(w, views)? {
             let check = Check {
                 trust: Trust::Cover,
                 ..Check::default()
             };
             return self.note(w, &check);
         }
-        if pick.is_none() && new && self.may_ask(w, named.is_some(), &views)? {
+        if pick.is_none() && new && self.may_ask(w, named.is_some(), views)? {
             let Some(clue) = self.guess.as_ref().and_then(|ask| ask(w)) else {
                 self.guess_at = std::time::Instant::now() + MODEL_REST;
                 return self.settle(w, was, named, trust);
             };
-            self.follow(w, was, named, (&clue, trust), &views)?;
-            return Ok(self.cards.save(&w.series, &judged, &[])?);
+            self.follow(w, was, named, (&clue, trust), views)?;
+            return Ok(self.cards.save(&w.series, judged, &[])?);
         }
         match pick {
             Some(p) => self.conclude(w, was, &p),
@@ -317,7 +348,9 @@ impl Catalog {
             None => Trust::Name,
         };
         // Con el mismo nombre hay series de otras editoriales.
-        if self.budget.left() > SPARE && !w.is_bare() {
+        if self.budget.left() <= SPARE {
+            self.cut = true;
+        } else if !w.is_bare() {
             let mut all = self.editions(&w.title, "&language=es", 0.0)?;
             all.extend(self.editions(&w.title, "", 0.0)?);
             let mut rejected = self.cards.rejected_editions(w)?;
@@ -348,6 +381,7 @@ impl Catalog {
         let most = if self.net.has_token() { TRIES } else { FEW };
         for edition in all.into_iter().take(most) {
             if self.budget.left() <= SPARE {
+                self.cut = true;
                 break;
             }
             if let Some((issue, trust @ (Trust::Cover | Trust::Title))) =
@@ -682,6 +716,31 @@ mod tests {
             card("Zinco", "8", Trust::Cover)
         );
         assert_eq!(b.open(&six), card("ECC Ediciones", "6", Trust::Cover));
+    }
+
+    /// Si no se vio, o no quedaban consultas, se vuelve a mirar cuando se pueda.
+    #[test]
+    fn lo_que_quedo_a_medias_se_repite() {
+        let b = Bench::new();
+        let w = file("Superman", 5);
+        assert_eq!(b.open(&w), card("Zinco", "5", Trust::Name));
+        b.pages(&[905], None);
+        assert_eq!(b.open(&w), card("ECC Ediciones", "5", Trust::Cover));
+        // Lo que se miró entero, no.
+        b.pages(&[1], None);
+        let six = file("Superman", 6);
+        let other = b.open(&six);
+        assert_eq!(other.as_ref().map(|c| c.2), Some(Trust::Other));
+        let before = b.net.0.lock().unwrap().len();
+        b.pages(&[406], None);
+        assert_eq!(b.open(&six), other);
+        assert_eq!(b.net.0.lock().unwrap().len(), before);
+        // Con otro subtítulo es otro archivo.
+        let same = Wanted {
+            subtitle: "La caída".into(),
+            ..six
+        };
+        assert_eq!(b.open(&same), card("Zinco", "6", Trust::Cover));
     }
 
     #[test]

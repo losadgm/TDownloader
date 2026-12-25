@@ -48,6 +48,11 @@ fn primero_las_mas_probables() {
     assert_eq!(of(-2, 7), ["ajena", "canal", "escrita a mano"]);
     secrets.keep(-1, "escrita a mano").unwrap();
     assert_eq!(of(-1, 91)[0], "escrita a mano");
+    // Si cada archivo tiene la suya, las de los demás no quitan el sitio a la de este.
+    for n in 0..9 {
+        secrets.keep(-1, &format!("otra {n}")).unwrap();
+    }
+    assert!(of(-1, 91).contains(&"saga".into()));
     store.remove_chat(-1).unwrap();
     assert_eq!(of(-2, 7), ["ajena"]);
 }

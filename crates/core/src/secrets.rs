@@ -33,6 +33,9 @@ const GAP: usize = 30;
 const LONG: usize = 64;
 /// Las que se prueban: cada una cuesta un rato de cálculo.
 const MOST: usize = 8;
+/// Y de ellas, las que ya han valido en su chat: si cada archivo tiene la suya, no son la
+/// de este.
+const USED: usize = 3;
 /// Mensajes de un chat en los que se busca.
 const MESSAGES: usize = 200;
 
@@ -46,8 +49,10 @@ pub fn announced(text: &str) -> Vec<String> {
         for value in values(now, line) {
             // Puede llevar espacios, o ir seguida de otra cosa.
             let first = value.split_whitespace().next().unwrap_or_default();
-            for v in [clean(first), clean(value)] {
-                if !v.is_empty() && v.chars().count() <= LONG && !all.iter().any(|a| a == v) {
+            // Lo que la rodea casi siempre es adorno, pero puede ser parte de ella.
+            for v in [clean(first), clean(value), first, value] {
+                if !clean(v).is_empty() && v.chars().count() <= LONG && !all.iter().any(|a| a == v)
+                {
                     all.push(v.to_owned());
                 }
             }
@@ -120,7 +125,7 @@ impl Secrets {
     /// Las que pueden abrir un archivo, primero las más probables: las que ya han valido en
     /// su chat, las que lo acompañan, las demás de ese chat y las que valieron en otros.
     pub fn candidates(&self, chat: i64, msg: i64) -> Result<Vec<String>> {
-        let mut all = self.used("chat_id = ?1", chat)?;
+        let mut all = self.used("chat_id = ?1", chat, USED)?;
         let item = "SELECT id FROM items WHERE chat_id = ?1 AND msg_id = ?2 LIMIT 1";
         let item: Option<i64> = self
             .conn
@@ -131,7 +136,7 @@ impl Secrets {
             all.extend(announced(&context(&self.conn, item)?));
         }
         all.extend(self.around(chat, msg)?);
-        all.extend(self.used("chat_id <> ?1", chat)?);
+        all.extend(self.used("chat_id <> ?1", chat, MOST)?);
         let mut seen = Vec::new();
         for s in all {
             if !seen.contains(&s) {
@@ -142,10 +147,10 @@ impl Secrets {
         Ok(seen)
     }
 
-    fn used(&self, which: &str, chat: i64) -> Result<Vec<String>> {
-        let sql = format!("SELECT secret FROM secrets WHERE {which} ORDER BY used DESC LIMIT 8");
+    fn used(&self, which: &str, chat: i64, most: usize) -> Result<Vec<String>> {
+        let sql = format!("SELECT secret FROM secrets WHERE {which} ORDER BY used DESC LIMIT ?2");
         let mut all = self.conn.prepare_cached(&sql)?;
-        let all = all.query_map([chat], |r| r.get(0))?;
+        let all = all.query_map(params![chat, most as i64], |r| r.get(0))?;
         Ok(all.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -201,6 +206,10 @@ mod tests {
         assert_eq!(one("CLAVE DEL RAR:\n\n  abc123 "), "abc123");
         assert_eq!(one("Contraseña\nabc123"), "abc123");
         assert_eq!(announced("password: dos palabras"), ["dos", "dos palabras"]);
+        assert_eq!(
+            announced("Clave: comics_2020_"),
+            ["comics_2020", "comics_2020_"]
+        );
         // Mayúsculas y signos cuentan.
         assert_eq!(one("Clave: #H0la!"), "#H0la!");
         for no in [

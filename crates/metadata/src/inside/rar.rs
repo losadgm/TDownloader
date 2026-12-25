@@ -37,6 +37,13 @@ pub(super) fn look(w: &mut Window) -> Result<Inside> {
     if !archive.members().any(|m| m.meta.is_encrypted) {
         return Ok(pages(&archive, None));
     }
+    // Sin páginas a la vista, ninguna contraseña las va a sacar.
+    if !archive
+        .members()
+        .any(|m| what(&m.meta.name_lossy()) == What::Page)
+    {
+        return Err(Trouble::Closed);
+    }
     for key in w.candidates() {
         let inside = pages(&archive, Some(&key));
         if !inside.pages.is_empty() {
@@ -310,6 +317,20 @@ mod tests {
                 let bad = with_key(&mut spy(from.bytes), "mala");
                 assert!(matches!(bad, Err(Trouble::Locked(t)) if t.len() == 2));
             }
+        }
+    }
+
+    /// Un RAR con contraseña que lleva dentro otro cómic: no es que la clave sea mala.
+    #[test]
+    fn sin_paginas_no_se_pide_la_contrasena() {
+        let mut to = Builder::new(ArchiveVersion::Rar50)
+            .store(true)
+            .password(Some("clave".into()));
+        to.add_bytes(b"Saga 01.cbr".to_vec(), vec![7; 90_000], None, None)
+            .unwrap();
+        let mut from = spy(to.to_bytes().unwrap());
+        for key in ["clave", "mala"] {
+            assert!(matches!(with_key(&mut from, key), Err(Trouble::Closed)));
         }
     }
 

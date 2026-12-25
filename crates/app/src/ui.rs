@@ -188,6 +188,8 @@ pub(crate) struct Ui {
     key: Key,
     /// Las demás copias de lo que se ve, para saber si de verdad son el mismo cómic.
     copies: Vec<Task>,
+    /// La que se está leyendo.
+    comparing: Option<Task>,
     /// Las que se ha visto que son otro.
     strangers: HashSet<Place>,
     /// Cómo se llama en Telegram lo que se está viendo.
@@ -293,6 +295,8 @@ enum Key {
     Asked,
     Trying,
     Wrong,
+    /// No se ha podido leer el archivo para probarla.
+    Failed,
 }
 
 /// Lo que le falta a una ficha.
@@ -479,6 +483,7 @@ impl Ui {
             main: None,
             key: Key::Asked,
             copies: Vec::new(),
+            comparing: None,
             strangers: HashSet::new(),
             seen_file: String::new(),
             seen_source: String::new(),
@@ -2106,6 +2111,7 @@ impl Ui {
         self.main = None;
         self.key = Key::Asked;
         self.copies.clear();
+        self.comparing = None;
         if let Some(p) = &self.peeker {
             p.stop();
             if let Some(f) = file.filter(|_| self.inside && self.sees_comic()) {
@@ -2146,6 +2152,8 @@ impl Ui {
         }
         self.readings.expect(&w.wanted);
         self.peeking = Some(main.place);
+        // La que se estuviera comparando se deja para después.
+        self.copies.extend(self.comparing.take());
         self.key = Key::Trying;
         p.look(Task {
             key: Some(key.into()),
@@ -2157,10 +2165,16 @@ impl Ui {
     /// Ya se ha mirado por dentro, se haya podido abrir o no.
     pub(crate) fn peeked(&mut self, place: Place, seen: Seen) {
         let main = self.peeking.take_if(|p| *p == place).is_some();
-        if let Some(next) = self.copies.pop()
+        let copy = self.comparing.take_if(|t| t.place == place).is_some();
+        // Un aviso atrasado, de otra ficha, no puede interrumpir lo que se está leyendo.
+        if (main || copy)
+            && self.peeking.is_none()
             && let Some(p) = &self.peeker
         {
-            p.look(next);
+            self.comparing = self.copies.pop();
+            if let Some(next) = &self.comparing {
+                p.look(next.clone());
+            }
         }
         if seen == Seen::Other && self.strangers.insert(place) {
             self.show_results();
@@ -2170,6 +2184,7 @@ impl Ui {
         }
         self.key = match (self.key, seen) {
             (Key::Trying, Seen::Shut) => Key::Wrong,
+            (Key::Trying, Seen::Failed) => Key::Failed,
             _ => Key::Asked,
         };
         if let Some(w) = self.seen.as_ref().map(|s| s.wanted.clone()) {
@@ -2516,6 +2531,7 @@ impl Ui {
                 card.locked = true;
                 card.trying = self.key == Key::Trying;
                 card.wrong_key = self.key == Key::Wrong;
+                card.failed_key = self.key == Key::Failed;
             }
             Lock::Open(key) => card.password = key.as_str().into(),
             _ => {}
@@ -2815,6 +2831,9 @@ impl Ui {
         }
         if !on {
             self.picked.retain(|id| !ids.contains(id));
+            self.marks
+                .retain(|_, (_, b)| !b.files.iter().any(|f| ids.contains(&f.chat)));
+            self.show_marks();
         }
         self.show_chats();
         self.ask();

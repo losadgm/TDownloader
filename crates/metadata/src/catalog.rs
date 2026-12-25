@@ -114,6 +114,7 @@ pub fn start(
                 guess: None,
                 guess_at: Instant::now(),
                 witness: None,
+                cut: false,
             };
             if let Err(e) = c.run(&rx) {
                 eprintln!("TDownloader: se dejan de buscar portadas: {e}");
@@ -209,6 +210,8 @@ struct Catalog {
     /// Desde cuándo se le puede volver a preguntar.
     guess_at: Instant,
     witness: Option<Witness>,
+    /// La última comprobación se ha quedado a medias.
+    cut: bool,
 }
 
 impl Catalog {
