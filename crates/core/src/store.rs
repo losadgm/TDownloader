@@ -249,9 +249,10 @@ impl Store {
             tx.commit()?;
         }
         if version < SCHEMA {
-            // Se apunta hasta qué punto se cree lo que dice cada ficha.
+            // Se apunta hasta qué punto se cree lo que dice cada ficha, y las contraseñas.
             let tx = conn.transaction()?;
             tx.execute_batch(crate::trust::TABLES)?;
+            tx.execute_batch(crate::secrets::TABLE)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
         }
@@ -277,6 +278,7 @@ impl Store {
     /// Quita un chat del corpus con todo lo suyo.
     pub fn remove_chat(&mut self, id: i64) -> Result<()> {
         let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM secrets WHERE chat_id = ?1", [id])?;
         tx.execute(
             "DELETE FROM names WHERE rowid IN (SELECT id FROM items WHERE chat_id = ?1)",
             [id],

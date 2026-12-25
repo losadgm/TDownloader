@@ -8,9 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 
+use tdl_core::Secrets;
 use tdl_metadata::alike::Look;
-use tdl_metadata::inside::{self, Bytes, Inside, Trouble};
-use tdl_metadata::leaf;
+use tdl_metadata::inside::{self, Bytes, Inside, Keys, Trouble};
+use tdl_metadata::leaf::{self, Lock};
 use tdl_telegram::{ApiError, Reader, Telegram};
 
 /// El chat y el mensaje de un archivo.
@@ -22,12 +23,26 @@ const TRIES: u32 = 3;
 const PATIENCE: Duration = Duration::from_secs(5);
 
 /// Un archivo que abrir.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Task {
     pub place: Place,
     pub size: u64,
     /// Otro que debería ser el mismo cómic, ya abierto.
     pub like: Option<Place>,
+    /// La contraseña que se acaba de escribir.
+    pub key: Option<String>,
+}
+
+/// Lo que se ha visto al abrir uno.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Seen {
+    Same,
+    /// No es el mismo cómic que el otro.
+    Other,
+    /// Tiene contraseña, y no se sabe cuál.
+    Shut,
+    /// Antes no se había podido abrir, y ahora sí.
+    Unlocked,
 }
 
 pub struct Peeker {
@@ -37,12 +52,12 @@ pub struct Peeker {
 }
 
 impl Peeker {
-    /// `open` da con qué leer un archivo; `tell` avisa de los que ya se han mirado, y de
-    /// si se ha visto que no es el mismo cómic que el otro.
+    /// `open` da con qué leer un archivo; `tell` avisa de los que ya se han mirado.
     pub fn start<T: Telegram>(
         folder: PathBuf,
+        secrets: Secrets,
         open: impl Fn(Place) -> Reader<T> + Send + 'static,
-        tell: impl Fn(Place, bool) + Send + 'static,
+        tell: impl Fn(Place, Seen) + Send + 'static,
     ) -> Self {
         let (tx, rx) = channel();
         let turn = Arc::new(AtomicU64::new(0));
@@ -50,20 +65,45 @@ impl Peeker {
         std::thread::Builder::new()
             .name("hojear".into())
             .spawn(move || {
-                while let Ok((turn, Task { place, size, like })) = rx.recv() {
+                while let Ok((turn, task)) = rx.recv() {
+                    let Task { place, size, .. } = task;
                     let mut file = Remote {
                         file: open(place),
                         size,
                         turn,
                         now: &now,
                     };
-                    if file.is_current() && leaf::load(&folder, place.0, place.1).is_none() {
-                        look(&folder, place, &mut file);
+                    let was = lock(&folder, place);
+                    let keys = || match &task.key {
+                        Some(k) => vec![k.clone()],
+                        None => secrets.candidates(place.0, place.1).unwrap_or_default(),
+                    };
+                    let again = match &was {
+                        None => true,
+                        // Puede haberse sabido alguna desde entonces.
+                        Some(Lock::Shut(tried)) => keys().iter().any(|k| !tried.contains(k)),
+                        Some(_) => false,
+                    };
+                    if file.is_current() && again {
+                        look(&folder, place, &mut file, &keys);
                     }
-                    if file.is_current() {
-                        let other = like.is_some_and(|l| differ(&folder, place, l));
-                        tell(place, other);
+                    if !file.is_current() {
+                        continue;
                     }
+                    let seen = match (was, lock(&folder, place)) {
+                        (_, Some(Lock::Shut(_))) => Seen::Shut,
+                        (was, Some(Lock::Open(key))) => {
+                            if again && let Err(e) = secrets.keep(place.0, &key) {
+                                eprintln!("TDownloader: no se pudo guardar una contraseña: {e}");
+                            }
+                            match was {
+                                Some(Lock::Shut(_)) => Seen::Unlocked,
+                                _ => compare(&folder, &task),
+                            }
+                        }
+                        _ => compare(&folder, &task),
+                    };
+                    tell(place, seen);
                 }
             })
             .expect("no se pudo crear el hilo que hojea los cómics");
@@ -92,9 +132,27 @@ fn differ(folder: &Path, a: Place, b: Place) -> bool {
     !a.is_empty() && !b.is_empty() && !a.iter().any(|a| b.iter().any(|b| a.is_same(b)))
 }
 
-fn look(folder: &Path, (chat, msg): Place, file: &mut dyn Bytes) {
-    let inside = match inside::look(file) {
+fn compare(folder: &Path, task: &Task) -> Seen {
+    match task.like {
+        Some(l) if differ(folder, task.place, l) => Seen::Other,
+        _ => Seen::Same,
+    }
+}
+
+/// `None` si no se ha mirado nunca.
+fn lock(folder: &Path, (chat, msg): Place) -> Option<Lock> {
+    leaf::load(folder, chat, msg).map(|l| l.lock)
+}
+
+fn look(folder: &Path, (chat, msg): Place, file: &mut dyn Bytes, keys: Keys) {
+    let inside = match inside::look(file, keys) {
         Ok(i) => i,
+        Err(Trouble::Locked(tried)) => {
+            if let Err(e) = leaf::shut(folder, chat, msg, &tried) {
+                eprintln!("TDownloader: no se pudo apuntar que un cómic tiene contraseña: {e}");
+            }
+            return;
+        }
         // Que conste, para no volver a intentarlo.
         Err(Trouble::Closed) => Inside::default(),
         Err(Trouble::Later(_)) => return,
@@ -160,6 +218,8 @@ mod tests {
             sim::file(7, 7, "Saga 1.cbr", size),
             sim::file(8, 8, "Saga 2.cbr", 900),
             sim::file(10, 10, "Saga 1.cbz", size),
+            sim::file(11, 11, "Lucky Luke 1 [Protegido].cbz", size),
+            sim::file(12, 12, "Lucky Luke 2 [Protegido].cbz", size),
         ];
         let options = SimOptions {
             comics: true,
@@ -173,30 +233,49 @@ mod tests {
         let folder = dir.path().join("portadas");
         let (tx, rx) = channel();
         let open = move |(chat, msg)| engine.reader(chat, msg);
-        let peeker = Peeker::start(folder.clone(), open, move |p, other| {
-            let _ = tx.send((p, other));
+        let index = dir.path().join("indice.db");
+        let secrets = Secrets::open(&index).unwrap();
+        let peeker = Peeker::start(folder.clone(), secrets, open, move |p, seen| {
+            let _ = tx.send((p, seen));
         });
         let task = |msg, size, like: Option<i64>| Task {
             place: (-5, msg),
             size,
             like: like.map(|m| (-5, m)),
+            key: None,
         };
         let done = || rx.recv_timeout(Duration::from_secs(20)).unwrap();
         peeker.look(task(7, size, None));
-        assert_eq!(done(), ((-5, 7), false));
+        assert_eq!(done(), ((-5, 7), Seen::Same));
         assert_eq!(leaf::load(&folder, -5, 7).unwrap().pages.len(), 3);
         // Demasiado pequeño para ser un cómic: se apunta que no se puede abrir.
         peeker.look(task(8, 900, Some(7)));
-        assert_eq!(done(), ((-5, 8), false), "no se sabe");
+        assert_eq!(done(), ((-5, 8), Seen::Same), "no se sabe");
         assert!(leaf::load(&folder, -5, 8).unwrap().pages.is_empty());
         // El que ya no existe no deja nada apuntado.
         peeker.look(task(9, size, None));
-        assert_eq!(done(), ((-5, 9), false));
+        assert_eq!(done(), ((-5, 9), Seen::Same));
         assert_eq!(leaf::load(&folder, -5, 9), None);
         // Otro con el mismo nombre y otra portada.
         peeker.look(task(10, size, Some(7)));
-        assert_eq!(done(), ((-5, 10), true));
+        assert_eq!(done(), ((-5, 10), Seen::Other));
         peeker.look(task(7, size, Some(7)));
-        assert_eq!(done(), ((-5, 7), false));
+        assert_eq!(done(), ((-5, 7), Seen::Same));
+        // Con contraseña: se escribe una vez, y vale para los demás del chat.
+        peeker.look(task(11, size, None));
+        assert_eq!(done(), ((-5, 11), Seen::Shut));
+        let with = |msg, key: &str| Task {
+            key: Some(key.into()),
+            ..task(msg, size, None)
+        };
+        peeker.look(with(11, "mala"));
+        assert_eq!(done(), ((-5, 11), Seen::Shut));
+        peeker.look(with(11, sim::SECRET));
+        assert_eq!(done(), ((-5, 11), Seen::Unlocked));
+        assert_eq!(leaf::load(&folder, -5, 11).unwrap().pages.len(), 3);
+        peeker.look(task(12, size, None));
+        assert_eq!(done(), ((-5, 12), Seen::Same));
+        let open = leaf::load(&folder, -5, 12).unwrap();
+        assert_eq!(open.lock, Lock::Open(sim::SECRET.into()));
     }
 }

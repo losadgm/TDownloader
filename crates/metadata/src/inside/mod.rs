@@ -1,6 +1,7 @@
 //! Mira dentro de un cómic sin tenerlo entero: sus primeras páginas y lo que dice de sí
 //! mismo. Lo que pone en un nombre lo escribió cualquiera; lo que hay dentro, no.
 
+mod cipher;
 mod pdf;
 mod rar;
 mod seven;
@@ -45,6 +46,8 @@ pub struct Inside {
     /// Las primeras páginas, tal como están guardadas. Puede no haber ninguna.
     pub pages: Vec<Vec<u8>>,
     pub label: Option<Label>,
+    /// La contraseña que ha hecho falta.
+    pub password: Option<String>,
 }
 
 /// Lo que un cómic dice de sí mismo en su `ComicInfo.xml`.
@@ -60,6 +63,8 @@ pub struct Label {
 pub enum Trouble {
     /// De ese archivo no se puede sacar nada: ni ahora ni después.
     Closed,
+    /// Tiene contraseña, y no es ninguna de estas.
+    Locked(Vec<String>),
     /// Ahora no se ha podido leer.
     Later(io::Error),
 }
@@ -72,14 +77,34 @@ impl From<io::Error> for Trouble {
 
 type Result<T> = std::result::Result<T, Trouble>;
 
+/// Las contraseñas que se pueden probar. Solo se piden si hacen falta.
+pub type Keys<'a> = &'a dyn Fn() -> Vec<String>;
+
 /// Lo leído de un archivo, para no pedir nada dos veces.
 struct Window<'a> {
     from: &'a mut dyn Bytes,
     size: u64,
     known: HashMap<u64, Vec<u8>>,
+    keys: Keys<'a>,
+    tried: Option<Vec<String>>,
+    /// La buena, en cuanto se sabe.
+    password: Option<String>,
 }
 
 impl Window<'_> {
+    /// Las contraseñas con las que probar.
+    fn candidates(&mut self) -> Vec<String> {
+        match &self.password {
+            Some(p) => vec![p.clone()],
+            None => self.tried.get_or_insert_with(self.keys).clone(),
+        }
+    }
+
+    /// Ninguna ha valido.
+    fn locked(&mut self) -> Trouble {
+        Trouble::Locked(self.candidates())
+    }
+
     /// `len` octetos desde `at`, o los que queden.
     fn get(&mut self, at: u64, len: u64) -> Result<Vec<u8>> {
         let end = at.saturating_add(len).min(self.size);
@@ -105,12 +130,17 @@ impl Window<'_> {
 }
 
 /// Qué es lo dicen sus primeros octetos: muchos «cbr» son zip.
-pub fn look(from: &mut dyn Bytes) -> Result<Inside> {
-    let size = from.size();
-    let known = HashMap::new();
-    let mut w = Window { from, size, known };
+pub fn look(from: &mut dyn Bytes, keys: Keys) -> Result<Inside> {
+    let mut w = Window {
+        size: from.size(),
+        from,
+        known: HashMap::new(),
+        keys,
+        tried: None,
+        password: None,
+    };
     let head = w.get(0, 1024)?;
-    let inside = if head.starts_with(b"PK\x03\x04") {
+    let mut inside = if head.starts_with(b"PK\x03\x04") {
         zip::look(&mut w)
     } else if head.starts_with(b"Rar!\x1a\x07") {
         rar::look(&mut w)
@@ -124,6 +154,7 @@ pub fn look(from: &mut dyn Bytes) -> Result<Inside> {
     if inside == Inside::default() {
         return Err(Trouble::Closed);
     }
+    inside.password = w.password;
     Ok(inside)
 }
 
@@ -203,6 +234,16 @@ fn label(xml: &[u8]) -> Option<Label> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Sin contraseñas.
+    pub fn look(from: &mut dyn Bytes) -> Result<Inside> {
+        super::look(from, &Vec::new)
+    }
+
+    /// Con dos, y la segunda es la buena.
+    pub fn with_key(from: &mut dyn Bytes, key: &str) -> Result<Inside> {
+        super::look(from, &|| vec!["otra".into(), key.into()])
+    }
 
     /// Un archivo que apunta lo que se le pide.
     pub struct Spy {
@@ -288,6 +329,30 @@ pub(crate) mod tests {
         );
         assert_eq!(l.publisher, "Novaro");
         assert_eq!(label(b"<ComicInfo><Series></Series></ComicInfo>"), None);
+    }
+
+    /// Hechos con 7-Zip e Info-ZIP: `tests/candado`.
+    #[test]
+    fn con_contrasena() {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/candado");
+        let mut seen = 0;
+        for f in std::fs::read_dir(folder).unwrap() {
+            let path = f.unwrap().path();
+            let bytes = std::fs::read(&path).unwrap();
+            let inside = with_key(&mut spy(bytes.clone()), "clave").unwrap();
+            assert_eq!(inside.pages.len(), 3, "{path:?}");
+            let second = String::from_utf8(inside.pages[1].clone()).unwrap();
+            assert!(second.starts_with("página 2 página 2"), "{path:?}");
+            assert_eq!(inside.label.unwrap().number, Some(3), "{path:?}");
+            assert_eq!(inside.password.as_deref(), Some("clave"));
+            match with_key(&mut spy(bytes.clone()), "mala") {
+                Err(Trouble::Locked(tried)) => assert_eq!(tried, ["otra", "mala"]),
+                other => panic!("{path:?}: {other:?}"),
+            }
+            assert!(matches!(look(&mut spy(bytes)), Err(Trouble::Locked(_))));
+            seen += 1;
+        }
+        assert_eq!(seen, 6);
     }
 
     #[test]

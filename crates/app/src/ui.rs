@@ -21,6 +21,7 @@ use tdl_core::{
 };
 use tdl_metadata::catalog::{Ask as Catalog, Event as Told, Guess};
 use tdl_metadata::covers::Pixels;
+use tdl_metadata::leaf::Lock;
 use tdl_metadata::{Ask as Cards, Failure as Refused};
 use tdl_telegram::state::{MAX_PARALLEL, Settings};
 use tdl_telegram::{
@@ -33,7 +34,7 @@ use crate::finder::{Ask, Bundle, Cover, Details, Found, Request, Subject};
 use crate::format::{bytes, count, duration, tidy};
 use crate::hints::{Hint, Hints};
 use crate::identify::Readings;
-use crate::peek::{Peeker, Place, Task};
+use crate::peek::{Peeker, Place, Seen, Task};
 use crate::prefs::{MIN_HEIGHT, MIN_WIDTH, Prefs};
 use crate::provider::{Api, Chosen, Effort};
 use crate::research::{Ask as Research, Told as Researched};
@@ -177,6 +178,9 @@ pub(crate) struct Ui {
     pub(crate) peeker: Option<Peeker>,
     /// El que está abriendo ahora.
     peeking: Option<Place>,
+    /// El archivo del que es la ficha, si es un cómic en el que se puede mirar.
+    main: Option<Task>,
+    key: Key,
     /// Las demás copias de lo que se ve, para saber si de verdad son el mismo cómic.
     copies: Vec<Task>,
     /// Las que se ha visto que son otro.
@@ -275,6 +279,15 @@ fn verdict(t: Trust) -> (Certainty, &'static str) {
             "Muy probablemente está mal identificado: su portada es otra.",
         ),
     }
+}
+
+/// Cómo va la contraseña de lo que se ve, si la tiene.
+#[derive(Clone, Copy, PartialEq)]
+enum Key {
+    /// Hace falta escribirla.
+    Asked,
+    Trying,
+    Wrong,
 }
 
 /// Lo que le falta a una ficha.
@@ -455,6 +468,8 @@ impl Ui {
             readings,
             peeker: None,
             peeking: None,
+            main: None,
+            key: Key::Asked,
             copies: Vec::new(),
             strangers: HashSet::new(),
             seen_file: String::new(),
@@ -555,6 +570,7 @@ impl Ui {
         });
         app.on_show_card(|i| with(|ui| ui.open_card(i)));
         app.on_look_again(|| with(|ui| ui.research_again()));
+        app.on_unlock(|key| with(|ui| ui.unlock(&key)));
         app.on_visit_card(|| {
             with(|ui| {
                 if let Some(url) = ui.details.url() {
@@ -2047,6 +2063,7 @@ impl Ui {
             place: (f.chat, f.msg),
             size: f.size,
             like: main.map(|(place, _)| place),
+            key: None,
         });
         let copies: Vec<Task> = others.collect();
         self.seen_file = file_name(r.sources.first()).to_owned();
@@ -2057,6 +2074,8 @@ impl Ui {
         self.failed = None;
         self.readings.expect(&w);
         self.peeking = None;
+        self.main = None;
+        self.key = Key::Asked;
         self.copies.clear();
         if let Some(p) = &self.peeker {
             p.stop();
@@ -2065,7 +2084,9 @@ impl Ui {
                     place: (f.chat, f.msg),
                     size: f.size,
                     like: None,
+                    key: None,
                 };
+                self.main = Some(task.clone());
                 self.peeking = Some(task.place);
                 self.copies = copies;
                 p.look(task);
@@ -2085,24 +2106,54 @@ impl Ui {
         });
     }
 
+    /// Prueba una contraseña con lo que se ve.
+    fn unlock(&mut self, key: &str) {
+        let key = key.trim();
+        let (Some(w), Some(main), Some(p)) = (&self.seen, &self.main, &self.peeker) else {
+            return;
+        };
+        if key.is_empty() || self.key == Key::Trying {
+            return;
+        }
+        self.readings.expect(&w.wanted);
+        self.peeking = Some(main.place);
+        self.key = Key::Trying;
+        p.look(Task {
+            key: Some(key.into()),
+            ..main.clone()
+        });
+        self.show_card();
+    }
+
     /// Ya se ha mirado por dentro, se haya podido abrir o no.
-    /// `other`: no es el mismo cómic que el que se ve, aunque se llame igual.
-    pub(crate) fn peeked(&mut self, place: Place, other: bool) {
+    pub(crate) fn peeked(&mut self, place: Place, seen: Seen) {
         let main = self.peeking.take_if(|p| *p == place).is_some();
         if let Some(next) = self.copies.pop()
             && let Some(p) = &self.peeker
         {
             p.look(next);
         }
-        if other && self.strangers.insert(place) {
+        if seen == Seen::Other && self.strangers.insert(place) {
             self.show_results();
         }
         if !main {
             return;
         }
+        self.key = match (self.key, seen) {
+            (Key::Trying, Seen::Shut) => Key::Wrong,
+            _ => Key::Asked,
+        };
         if let Some(w) = self.seen.as_ref().map(|s| s.wanted.clone()) {
             self.ask_card(&w);
-            self.read_cover(w);
+            self.read_cover(w.clone());
+            if seen == Seen::Unlocked {
+                // Lo que se dijo de él fue sin haberlo visto.
+                if self.details.is_unproven() {
+                    self.forget_find(&w, true);
+                }
+                self.quest = Quest::Going;
+                self.tell_catalog(Catalog::Again(w));
+            }
         }
     }
 
@@ -2430,6 +2481,15 @@ impl Ui {
             card.has_cover = true;
             let sure = d.trust.is_some_and(|t| t >= Trust::Cover);
             card.found_cover = !d.cover.posted && !sure;
+        }
+        match &d.cover.lock {
+            Lock::Shut(_) if self.main.is_some() => {
+                card.locked = true;
+                card.trying = self.key == Key::Trying;
+                card.wrong_key = self.key == Key::Wrong;
+            }
+            Lock::Open(key) => card.password = key.as_str().into(),
+            _ => {}
         }
         if !self.sees_comic() {
             card.title = self.seen_file.as_str().into();

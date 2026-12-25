@@ -34,9 +34,7 @@ impl Entry {
 }
 
 pub(super) fn look(w: &mut Window) -> Result<Inside> {
-    let mut from = Stream::new(w);
-    let archive = Archive::read_with_memory_limit(&mut from, &Password::empty(), MEMORY);
-    let archive = archive.map_err(|_| from.trouble())?;
+    let (archive, mut key) = open(w)?;
     let entries = entries(&archive);
     let name = |e: &Entry| archive.files[e.index].name();
     let mut pages: Vec<&Entry> = entries
@@ -64,15 +62,64 @@ pub(super) fn look(w: &mut Window) -> Result<Inside> {
 
     let mut found: Vec<Option<Vec<u8>>> = vec![None; wanted.len()];
     for (i, e) in wanted.iter().enumerate() {
-        if wanted[..i].iter().all(|x| x.block != e.block) {
-            unpack(&archive, e.block, &wanted, &mut from, &mut found)?;
+        if wanted[..i].iter().any(|x| x.block == e.block) {
+            continue;
+        }
+        if key.is_empty() && archive.is_file_encrypted(e.index) {
+            // El índice se puede leer, pero las páginas no.
+            for k in w.candidates() {
+                let password = Password::new(&k);
+                unpack(&archive, e.block, &wanted, w, &password, &mut found)?;
+                if found[i].is_some() {
+                    (w.password, key) = (Some(k), password);
+                    break;
+                }
+            }
+            if key.is_empty() {
+                return Err(w.locked());
+            }
+        } else {
+            unpack(&archive, e.block, &wanted, w, &key, &mut found)?;
         }
     }
     let label = found.split_off(pages).pop().flatten();
     Ok(Inside {
         pages: found.into_iter().map_while(|p| p).collect(),
         label: label.and_then(|x| self::label(&x)),
+        password: None,
     })
+}
+
+/// El índice, y la contraseña si ha hecho falta para leerlo.
+fn open(w: &mut Window) -> Result<(Archive, Password)> {
+    let mut read = |key: &Password| {
+        let mut from = Stream::new(w);
+        Archive::read_with_memory_limit(&mut from, key, MEMORY).map_err(|e| (e, from.trouble()))
+    };
+    let empty = Password::empty();
+    match read(&empty) {
+        Ok(archive) => return Ok((archive, empty)),
+        Err((sevenz_rust2::Error::PasswordRequired, _)) => {}
+        Err((_, trouble)) => return Err(trouble),
+    }
+    for k in w.candidates() {
+        let key = Password::new(&k);
+        let mut from = Stream::new(w);
+        match Archive::read_with_memory_limit(&mut from, &key, MEMORY) {
+            // Con otra puede salir por casualidad algo que no dice nada.
+            Ok(archive) if !archive.files.is_empty() => {
+                w.password = Some(k);
+                return Ok((archive, key));
+            }
+            Ok(_) => {}
+            Err(_) => {
+                if let e @ Trouble::Later(_) = from.trouble() {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Err(w.locked())
 }
 
 fn entries(archive: &Archive) -> Vec<Entry> {
@@ -129,13 +176,14 @@ fn unpack(
     archive: &Archive,
     block: usize,
     wanted: &[&Entry],
-    from: &mut Stream,
+    w: &mut Window,
+    password: &Password,
     found: &mut [Option<Vec<u8>>],
 ) -> Result<()> {
+    let mut from = Stream::new(w);
     let mut left = wanted.iter().filter(|e| e.block == block).count();
     let mut index = archive.stream_map.block_first_file_index[block];
-    let password = Password::empty();
-    let done = BlockDecoder::new_with_memory_limit(1, MEMORY, block, archive, &password, from)
+    let done = BlockDecoder::new_with_memory_limit(1, MEMORY, block, archive, password, &mut from)
         .for_each_entries(&mut |file, bytes| {
             if let Some(i) = wanted.iter().position(|e| e.index == index) {
                 let mut out = Vec::new();
@@ -218,8 +266,8 @@ mod tests {
 
     use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderMethod};
 
-    use super::super::tests::{Spy, page, spy};
-    use super::super::{Bytes, look};
+    use super::super::Bytes;
+    use super::super::tests::{Spy, look, page, spy};
     use super::*;
 
     /// Escribe un 7z, con todo en un bloque o con cada archivo en el suyo.

@@ -532,6 +532,45 @@ async fn card(app: &App, out: &Path) {
 }
 
 /// Tipos de archivo, extensiones y varias descargas a la vez.
+/// Un cómic con contraseña: se escribe una vez, y vale para los demás de su chat.
+async fn locked(app: &App, out: &Path) {
+    clear(app);
+    write(app, "lucky luke");
+    until(app, "los dos con contraseña", || {
+        let first = app.get_rows().row_data(0);
+        first.is_some_and(|r| r.title.contains("Lucky Luke 01"))
+    })
+    .await;
+    click(app, 420.0, 190.0);
+    until(app, "pide la contraseña", || {
+        app.get_card_open() && app.get_card().locked
+    })
+    .await;
+    assert!(app.get_card().password.is_empty());
+    sleep(300).await;
+    save(app, out, "6v-con-contrasena");
+    app.invoke_unlock("mala".into());
+    assert!(app.get_card().trying);
+    until(app, "no es esa", || app.get_card().wrong_key).await;
+    sleep(100).await;
+    save(app, out, "6w-no-es-esa");
+    app.invoke_unlock(format!(" {} ", sim::SECRET).into());
+    until(app, "se abre", || {
+        let c = app.get_card();
+        !c.locked && c.password == sim::SECRET && c.has_cover && !c.found_cover
+    })
+    .await;
+    sleep(300).await;
+    save(app, out, "6x-abierto");
+    click(app, 420.0, 268.0);
+    until(app, "el otro, sin preguntar", || {
+        let c = app.get_card();
+        c.file.contains("02") && c.password == sim::SECRET && c.has_cover
+    })
+    .await;
+    app.set_card_open(false);
+}
+
 async fn kinds(app: &App, out: &Path) {
     clear(app);
     write(app, "batman");
@@ -1023,6 +1062,7 @@ async fn tour(app: App, out: PathBuf) {
     save(&app, &out, "6b-sinopsis");
     posted(&app, &out).await;
     card(&app, &out).await;
+    locked(&app, &out).await;
     kinds(&app, &out).await;
     model(&app, &out).await;
     internet(&app, &out).await;

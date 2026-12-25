@@ -1,6 +1,7 @@
 //! ZIP: el índice está al final, así que se lee eso y luego solo las páginas que hacen
 //! falta.
 
+use super::cipher::{self, Cipher};
 use super::{Inside, PAGE, PAGES, Result, Trouble, What, Window, find, label, order, what};
 
 const END: &[u8] = b"PK\x05\x06";
@@ -14,6 +15,9 @@ struct Entry {
     deflated: bool,
     packed: u64,
     at: u64,
+    cipher: Option<Cipher>,
+    /// Suma de comprobación de lo que contiene.
+    sum: u32,
 }
 
 fn u16_at(b: &[u8], at: usize) -> Option<u64> {
@@ -74,21 +78,47 @@ fn entries(index: &[u8]) -> Vec<Entry> {
         let name = u16_at(b, 28)? as usize;
         let skip = name + u16_at(b, 30)? as usize + u16_at(b, 32)? as usize;
         let (flags, method) = (u16_at(b, 8)?, u16_at(b, 10)?);
+        let extra = b.get(46 + name..)?.get(..u16_at(b, 30)? as usize)?;
         let name = String::from_utf8_lossy(b.get(46..46 + name)?).into_owned();
         at += 46 + skip;
-        // Con contraseña no hay nada que hacer.
-        let open = flags & 1 == 0 && matches!(method, 0 | 8);
-        Some(open.then_some(Entry {
+        let sum = u32_at(b, 16)? as u32;
+        let (method, cipher) = match (flags & 1, method) {
+            (0, m) => (m, None),
+            (_, 99) => match modern(extra) {
+                Some((m, strength)) => (m, Some(Cipher::Aes(strength))),
+                None => return Some(None),
+            },
+            // Según el programa, se comprueba con la suma o con la hora.
+            (_, m) => {
+                let check = [(sum >> 24) as u8, b[13]];
+                (m, Some(Cipher::Classic(check)))
+            }
+        };
+        Some(matches!(method, 0 | 8).then_some(Entry {
             name,
             deflated: method == 8,
             packed: u32_at(b, 20)?,
             at: u32_at(b, 42)?,
+            cipher,
+            sum,
         }))
     };
     while let Some(e) = next() {
         all.extend(e);
     }
     all
+}
+
+/// Con AES, el método de compresión de verdad y lo larga que es la clave.
+fn modern(mut extra: &[u8]) -> Option<(u64, u8)> {
+    loop {
+        let (id, size) = (u16_at(extra, 0)?, u16_at(extra, 2)? as usize);
+        let field = extra.get(4..4 + size)?;
+        if id == 0x9901 {
+            return Some((u16_at(field, 5)?, *field.get(4)?));
+        }
+        extra = &extra[4 + size..];
+    }
 }
 
 fn read(w: &mut Window, e: &Entry) -> Result<Vec<u8>> {
@@ -99,6 +129,24 @@ fn read(w: &mut Window, e: &Entry) -> Result<Vec<u8>> {
     let skip = u16_at(&head, 26).zip(u16_at(&head, 28));
     let (name, extra) = skip.ok_or(Trouble::Closed)?;
     let packed = w.get(e.at + 30 + name + extra, e.packed)?;
+    let Some(cipher) = e.cipher else {
+        return unpack(e, packed);
+    };
+    for key in w.candidates() {
+        let plain = cipher.open(&key, &packed);
+        let Some(Ok(bytes)) = plain.map(|p| unpack(e, p)) else {
+            continue;
+        };
+        // El cifrado clásico no dice si la contraseña era otra.
+        if matches!(cipher, Cipher::Aes(_)) || cipher::sum(&bytes) == e.sum {
+            w.password = Some(key);
+            return Ok(bytes);
+        }
+    }
+    Err(w.locked())
+}
+
+fn unpack(e: &Entry, packed: Vec<u8>) -> Result<Vec<u8>> {
     if !e.deflated {
         return Ok(packed);
     }
@@ -107,8 +155,8 @@ fn read(w: &mut Window, e: &Entry) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::super::tests::{page, spy};
-    use super::super::{CHUNK, look};
+    use super::super::CHUNK;
+    use super::super::tests::{look, page, spy};
 
     /// Escribe un ZIP. `deflated`: comprime lo que lleva.
     pub fn zip(files: &[(&str, Vec<u8>)], deflated: bool) -> Vec<u8> {

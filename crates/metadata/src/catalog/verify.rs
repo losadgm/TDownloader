@@ -75,6 +75,11 @@ impl Views {
     }
 }
 
+/// Con qué nombre se apunta que ya se le ha preguntado al modelo por un archivo.
+pub(super) fn judged(w: &Wanted) -> String {
+    format!("{MODEL}:{:?}:{:?}", w.num, w.year)
+}
+
 /// Una edición elegida.
 struct Pick {
     edition: Edition,
@@ -87,7 +92,7 @@ struct Pick {
 impl Catalog {
     /// Comprueba de qué edición es, y lo apunta. `named`: la que sale por el nombre.
     pub(super) fn verify(&mut self, w: &Wanted, named: Option<Edition>) -> Result<(), Stop> {
-        let judged = format!("{MODEL}:{:?}:{:?}", w.num, w.year);
+        let judged = judged(w);
         let old = self.cards.check(w)?.map(|c| c.trust);
         let new = self.guess.is_some() && !self.cards.asked(&w.series, &judged)?;
         if old.is_some_and(|t| t >= Trust::Title || !new) {

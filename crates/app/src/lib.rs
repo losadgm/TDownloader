@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use slint::ComponentHandle;
+use tdl_core::Secrets;
 use tdl_metadata::{Net, Web};
 use tdl_telegram::engine::index_path;
 use tdl_telegram::sim::SimOptions;
@@ -255,12 +256,18 @@ pub fn open(options: Options) -> Result<Running, Failure> {
                     Err(e) => eprintln!("TDownloader: no habrá fichas nuevas: {e}"),
                 }
                 let (reader, folder) = (engine.clone(), covers_for_peek);
-                let peeker = peek::Peeker::start(
-                    folder,
-                    move |(chat, msg)| reader.reader(chat, msg),
-                    |place, other| on_ui(move |ui| ui.peeked(place, other)),
-                );
-                on_ui(move |ui| ui.peeker = Some(peeker));
+                match Secrets::open(&index) {
+                    Ok(secrets) => {
+                        let peeker = peek::Peeker::start(
+                            folder,
+                            secrets,
+                            move |(chat, msg)| reader.reader(chat, msg),
+                            |place, seen| on_ui(move |ui| ui.peeked(place, seen)),
+                        );
+                        on_ui(move |ui| ui.peeker = Some(peeker));
+                    }
+                    Err(e) => eprintln!("TDownloader: no se mirará dentro de los cómics: {e}"),
+                }
                 let settings = engine.settings();
                 let _ = slot.set(engine);
                 on_ui(move |ui| ui.settings(&settings));

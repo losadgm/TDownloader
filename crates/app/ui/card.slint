@@ -2,7 +2,7 @@
 
 import { ListView } from "std-widgets.slint";
 import { Theme, Icons } from "theme.slint";
-import { Button, ButtonKind, Icon, StatusPage, KeyScroll, ScrollArea, ScrollZone } from "widgets.slint";
+import { Button, ButtonKind, Entry, Icon, StatusPage, KeyScroll, ScrollArea, ScrollZone } from "widgets.slint";
 
 // Lo que se puede hacer para saber más.
 export enum Offer { none, account, model, retry }
@@ -45,6 +45,12 @@ export struct Card {
     source: string,
     // Por qué no la hay.
     missing: string,
+    // Tiene contraseña, y no se sabe cuál.
+    locked: bool,
+    trying: bool,
+    wrong-key: bool,
+    // La que lo ha abierto.
+    password: string,
 }
 
 component Fact inherits VerticalLayout {
@@ -99,6 +105,42 @@ component Verdict inherits Rectangle {
     }
 }
 
+// Pide la contraseña del archivo.
+component LockBox inherits Rectangle {
+    in property <bool> trying;
+    in property <bool> wrong;
+    callback unlock(string);
+    border-radius: 8px;
+    background: Theme.card-bg;
+    VerticalLayout {
+        padding: 11px;
+        spacing: 9px;
+        Text {
+            text: root.trying ? "Probando la contraseña…"
+                : root.wrong ? "No es esa contraseña. Prueba con otra."
+                : "Este archivo tiene contraseña, y no se ha encontrado en el chat. Escríbela para ver por dentro qué cómic es.";
+            color: root.wrong && !root.trying ? Theme.error : Theme.window-fg;
+            font-size: Theme.small-size;
+            wrap: word-wrap;
+            accessible-role: text;
+            accessible-label: self.text;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            key := Entry {
+                placeholder: "Contraseña";
+                enabled: !root.trying;
+                accepted(text) => { root.unlock(text); }
+            }
+            Button {
+                text: "Abrir";
+                enabled: !root.trying && key.text != "";
+                clicked => { root.unlock(key.text); }
+            }
+        }
+    }
+}
+
 export component CardPanel inherits Rectangle {
     in property <Card> card;
     callback visit();
@@ -106,6 +148,7 @@ export component CardPanel inherits Rectangle {
     callback open-account();
     callback open-model();
     callback retry();
+    callback unlock(string);
 
     property <string> offer-text: root.card.offer == Offer.account ? "Usar una cuenta gratuita"
         : root.card.offer == Offer.model ? "Modelo de IA…"
@@ -268,6 +311,7 @@ export component CardPanel inherits Rectangle {
                             font-size: Theme.caption-size;
                             wrap: word-wrap;
                         }
+                        if c.password != "": Fact { name: "Contraseña del archivo"; value: c.password; }
                         if c.authors != "": Fact { name: "Autores"; value: c.authors; }
                         if c.writers != "": Fact { name: "Guion"; value: c.writers; }
                         if c.artists != "": Fact { name: "Dibujo"; value: c.artists; }
@@ -276,6 +320,11 @@ export component CardPanel inherits Rectangle {
                         if c.names != "": Fact { name: "También se llama"; value: c.names; }
                     }
                 }
+            }
+            if root.card.locked: LockBox {
+                trying: root.card.trying;
+                wrong: root.card.wrong-key;
+                unlock(key) => { root.unlock(key); }
             }
             if root.card.source != "": HorizontalLayout {
                 alignment: center;

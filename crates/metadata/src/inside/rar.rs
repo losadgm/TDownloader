@@ -1,11 +1,9 @@
 //! RAR: los archivos van uno detrás de otro y no hay índice. Se lee desde el principio
 //! hasta tener unas páginas; cortado entre dos archivos, sigue siendo un RAR entero.
 
-use std::io::Cursor;
+use rars::{Archive, ArchiveReadOptions, ArchiveReader};
 
-use rar_reader::{Archive, Limits};
-
-use super::{Inside, PAGE, PAGES, Result, Trouble, What, Window, label, order, what};
+use super::{Inside, MOST, PAGE, PAGES, Result, Trouble, What, Window, label, order, what};
 
 const NEW: &[u8] = b"Rar!\x1a\x07\x01\x00";
 /// Lo que ocupa la cabecera más larga que se espera.
@@ -15,16 +13,53 @@ const SMALL: u64 = 20_000;
 /// Cabeceras que se siguen antes de dejarlo.
 const BLOCKS: usize = 200;
 
+/// Lo que puede ocupar el diccionario.
+const MEMORY: u64 = 256 << 20;
+/// Lo que se va leyendo de uno que no deja ver ni los nombres.
+const STEPS: [u64; 7] = [1 << 20, 2 << 20, 3 << 20, 4 << 20, 6 << 20, 8 << 20, MOST];
+
 /// Uno de los bloques que forman un RAR.
 struct Block {
     /// Lo que ocupa con sus datos.
     len: u64,
     data: u64,
+    kind: u64,
     file: bool,
     end: bool,
 }
 
 pub(super) fn look(w: &mut Window) -> Result<Inside> {
+    if hidden(w)? {
+        return behind(w);
+    }
+    let part = visible(w)?;
+    let archive = open(&part, None).map_err(|_| Trouble::Closed)?;
+    if !archive.members().any(|m| m.meta.is_encrypted) {
+        return Ok(pages(&archive, None));
+    }
+    for key in w.candidates() {
+        let inside = pages(&archive, Some(&key));
+        if !inside.pages.is_empty() {
+            w.password = Some(key);
+            return Ok(inside);
+        }
+    }
+    Err(w.locked())
+}
+
+/// Si están cifrados hasta los nombres.
+fn hidden(w: &mut Window) -> Result<bool> {
+    let new = w.get(0, NEW.len() as u64)?.starts_with(NEW);
+    let head = w.get(if new { NEW.len() as u64 } else { 7 }, HEAD)?;
+    Ok(if new {
+        block5(&head).is_some_and(|b| b.kind == 4)
+    } else {
+        head.get(2) == Some(&0x73) && head.get(3).is_some_and(|flags| flags & 0x80 != 0)
+    })
+}
+
+/// Lo que ocupan las primeras páginas, cortado entre dos archivos.
+fn visible(w: &mut Window) -> Result<Vec<u8>> {
     let new = w.get(0, NEW.len() as u64)?.starts_with(NEW);
     let mut at = if new { NEW.len() as u64 } else { 7 };
     let mut pages = 0;
@@ -48,30 +83,66 @@ pub(super) fn look(w: &mut Window) -> Result<Inside> {
             break;
         }
     }
-    let mut limits = Limits::default();
-    limits.max_memory = 160 << 20;
-    limits.max_entry_size = PAGE as u64;
-    limits.max_total_size = 4 * PAGE as u64;
-    let part = Cursor::new(w.get(0, at)?);
-    let mut all = Archive::with_limits(part, limits).map_err(|_| Trouble::Closed)?;
-    let names: Vec<String> = all.entries().iter().map(|e| e.name.clone()).collect();
+    w.get(0, at)
+}
+
+/// Sin ver los nombres no se sabe dónde acaba cada página: se lee cada vez más, hasta tener
+/// las que hacen falta.
+fn behind(w: &mut Window) -> Result<Inside> {
+    let mut best = Inside::default();
+    for most in STEPS {
+        let part = w.get(0, most)?;
+        for key in w.candidates() {
+            let Ok(archive) = open(&part, Some(&key)) else {
+                continue;
+            };
+            w.password = Some(key.clone());
+            best = pages(&archive, Some(&key));
+            break;
+        }
+        if w.password.is_none() {
+            return Err(w.locked());
+        }
+        if best.pages.len() == PAGES || most >= w.size {
+            break;
+        }
+    }
+    Ok(best)
+}
+
+fn options(key: Option<&str>) -> ArchiveReadOptions<'_> {
+    ArchiveReadOptions::with_optional_password(key.map(str::as_bytes))
+        .with_max_header_count(10_000)
+        .with_max_member_output_bytes(PAGE as u64)
+        .with_max_total_output_bytes(4 * PAGE as u64)
+        .with_max_rar50_dictionary_bytes(MEMORY)
+        .with_max_reader_workspace_bytes(2 * MEMORY)
+        .with_threads(1)
+}
+
+fn open(part: &[u8], key: Option<&str>) -> rars::Result<Archive> {
+    // Está cortado a propósito. Lo que se saque de él sí tiene que estar entero.
+    ArchiveReader::read_with_options(part, options(key).with_salvage(true))
+}
+
+fn pages(archive: &Archive, key: Option<&str>) -> Inside {
     let mut inside = Inside::default();
+    let names: Vec<String> = archive.members().map(|m| m.meta.name_lossy()).collect();
+    let wanted = |(i, name): (usize, &String)| (what(name) != What::Nothing).then_some(i);
+    let wanted: Vec<usize> = names.iter().enumerate().filter_map(wanted).collect();
     let mut found = Vec::new();
     // En el orden en que están: los de un archivo compacto dependen de los anteriores.
-    for (i, name) in names.iter().enumerate() {
-        match what(name) {
-            What::Nothing => {}
-            What::Label => inside.label = all.extract_to_vec(i).ok().and_then(|x| label(&x)),
-            What::Page => {
-                let page = all.extract_to_vec(i).ok();
-                let page = page.filter(|p| p.len() as u64 > SMALL);
-                found.extend(page.map(|p| (order(name), p)));
-            }
+    let all = archive.read_members_iter(&wanted, options(key));
+    for (i, bytes) in all.into_iter().flatten().flatten() {
+        match what(&names[i]) {
+            What::Label => inside.label = label(&bytes),
+            What::Page if bytes.len() as u64 > SMALL => found.push((order(&names[i]), bytes)),
+            _ => {}
         }
     }
     found.sort_by(|a, b| a.0.cmp(&b.0));
     inside.pages = found.into_iter().map(|(_, p)| p).take(PAGES).collect();
-    Ok(inside)
+    inside
 }
 
 /// Hasta la versión 4.
@@ -93,6 +164,7 @@ fn block4(b: &[u8]) -> Option<Block> {
     Some(Block {
         len: u64::from(head).checked_add(data)?,
         data,
+        kind: kind.into(),
         file,
         end: kind == 0x7b,
     })
@@ -124,6 +196,7 @@ fn block5(b: &[u8]) -> Option<Block> {
     Some(Block {
         len: after.checked_add(size)?.checked_add(data)?,
         data,
+        kind,
         file: kind == 2,
         end: kind == 5,
     })
@@ -131,8 +204,11 @@ fn block5(b: &[u8]) -> Option<Block> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{Spy, page, spy};
-    use super::super::{Bytes, CHUNK, Trouble, look};
+    use rars::ArchiveVersion;
+    use rars::builder::Builder;
+
+    use super::super::tests::{Spy, look, page, spy, with_key};
+    use super::super::{Bytes, CHUNK, Trouble};
 
     /// Escribe un RAR 4 sin comprimir.
     fn rar(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
@@ -204,6 +280,50 @@ mod tests {
         assert!(matches!(alone, Err(Trouble::Closed)));
     }
 
+    fn built(format: ArchiveVersion, pages: u32, how: impl Fn(Builder) -> Builder) -> Spy {
+        let mut to = how(Builder::new(format).compression_level(Some(1)));
+        for n in 1..=pages {
+            let name = format!("Saga/{n:02}.jpg").into_bytes();
+            to.add_bytes(name, page(n, 410, 300_000), None, None)
+                .unwrap();
+        }
+        spy(to.to_bytes().unwrap())
+    }
+
+    #[test]
+    fn con_contrasena() {
+        for format in [ArchiveVersion::Rar40, ArchiveVersion::Rar50] {
+            for hidden in [false, true] {
+                let locked = |b: Builder| {
+                    b.store(true)
+                        .password(Some("clave".into()))
+                        .header_encryption(hidden)
+                };
+                let mut from = built(format, 20, locked);
+                let whole = from.size() / CHUNK;
+                let inside = with_key(&mut from, "clave").unwrap();
+                assert_eq!(inside.pages.len(), 3, "{format:?} {hidden}");
+                assert!(inside.pages[2] == page(3, 410, 300_000));
+                assert_eq!(inside.password.as_deref(), Some("clave"));
+                let asked = from.asked.len() as u64;
+                assert!(asked <= 4 && whole > 10, "{asked} de {whole}");
+                let bad = with_key(&mut spy(from.bytes), "mala");
+                assert!(matches!(bad, Err(Trouble::Locked(t)) if t.len() == 2));
+            }
+        }
+    }
+
+    /// En los compactos cada archivo depende de los anteriores.
+    #[test]
+    fn los_compactos() {
+        for format in [ArchiveVersion::Rar40, ArchiveVersion::Rar50] {
+            let mut from = built(format, 5, |b| b.solid(true));
+            let inside = look(&mut from).unwrap();
+            assert_eq!(inside.pages.len(), 3, "{format:?}");
+            assert!(inside.pages[1] == page(2, 410, 300_000));
+        }
+    }
+
     #[test]
     fn cortado_por_cualquier_sitio() {
         let whole = rar(&[("1.jpg", page(1, 20, 0)), ("2.jpg", page(2, 20, 0))]);
@@ -220,7 +340,7 @@ mod tests {
         for f in std::fs::read_dir(folder).unwrap() {
             let path = f.unwrap().path();
             let mut from = spy(std::fs::read(&path).unwrap());
-            let found = look(&mut from)
+            let found = with_key(&mut from, "clave")
                 .map(|i| (i.pages.iter().map(Vec::len).collect::<Vec<_>>(), i.label));
             println!(
                 "{:?}: {found:?}, {} de {} trozos",

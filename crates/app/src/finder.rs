@@ -12,7 +12,7 @@ use tdl_core::{
 };
 use tdl_metadata::catalog::Proof;
 use tdl_metadata::covers::{self, Pixels};
-use tdl_metadata::leaf;
+use tdl_metadata::leaf::{self, Leaf, Lock};
 use tdl_telegram::NewDownload;
 
 pub enum Ask {
@@ -56,6 +56,7 @@ pub struct Cover {
     pub posted: bool,
     /// Lo que hay para saber qué cómic es. Las imágenes pueden no haber llegado.
     pub proof: Proof,
+    pub lock: Lock,
 }
 
 /// Sin texto se pide el catálogo.
@@ -101,8 +102,12 @@ impl Details {
     /// No se ha podido comprobar, y hay con qué.
     pub fn is_doubtful(&self) -> bool {
         let proof = &self.cover.proof;
+        self.is_unproven() && !(proof.covers.is_empty() && proof.shared.is_none())
+    }
+
+    /// Lo que se dice de él sale solo de su nombre.
+    pub fn is_unproven(&self) -> bool {
         self.trust.is_none_or(|t| t <= Trust::Name)
-            && !(proof.covers.is_empty() && proof.shared.is_none())
     }
 
     pub fn has_summary(&self) -> bool {
@@ -331,11 +336,19 @@ fn cover(s: Option<&Searcher>, folder: &Path, of: &Subject, most: Option<(u32, u
     let path = shot.map(|s| covers::posted(folder, s.chat, s.msg));
     let there = path.as_ref().is_some_and(|p| p.exists());
     let copies = of.items.iter().take(COPIES);
-    let mut leaves = copies.filter_map(|i| {
+    let leaves = copies.filter_map(|i| {
         let (chat, msg) = s?.place(*i).ok()??;
         leaf::load(folder, chat, msg)
     });
-    let leaf = leaves.next().unwrap_or_default();
+    // Mejor una que se haya podido abrir.
+    let mut leaves: Vec<Leaf> = leaves.collect();
+    let open = leaves.iter().position(|l| !l.pages.is_empty());
+    leaves.truncate(1 + open.unwrap_or(0));
+    let leaf = match open {
+        Some(_) => leaves.pop(),
+        None => leaves.into_iter().next(),
+    };
+    let leaf = leaf.unwrap_or_default();
     let mut proof = Proof {
         label: leaf.label,
         ..Proof::default()
@@ -363,6 +376,7 @@ fn cover(s: Option<&Searcher>, folder: &Path, of: &Subject, most: Option<(u32, u
             settled: true,
             posted: true,
             proof,
+            lock: leaf.lock,
         };
     }
     let known = covers::load(&covers::path(folder, &of.wanted), most);
@@ -372,6 +386,7 @@ fn cover(s: Option<&Searcher>, folder: &Path, of: &Subject, most: Option<(u32, u
         shot,
         posted: false,
         proof,
+        lock: leaf.lock,
     }
 }
 

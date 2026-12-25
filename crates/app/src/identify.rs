@@ -1205,7 +1205,10 @@ mod tests {
 
     /// Las páginas de un archivo, guardadas como si se hubiera abierto.
     fn opened(dir: &Path, pages: Vec<Vec<u8>>) -> Proof {
-        let inside = tdl_metadata::inside::Inside { pages, label: None };
+        let inside = tdl_metadata::inside::Inside {
+            pages,
+            ..Default::default()
+        };
         leaf::save(dir, 1, 2, &inside).unwrap();
         Proof {
             covers: leaf::load(dir, 1, 2).unwrap().pages,

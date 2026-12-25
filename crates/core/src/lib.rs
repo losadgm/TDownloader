@@ -9,6 +9,7 @@ mod kinds;
 pub mod links;
 pub mod parser;
 pub mod search;
+mod secrets;
 pub mod store;
 pub mod text;
 mod trust;
@@ -21,6 +22,7 @@ pub use issues::{Edition, Issue, Wanted};
 pub use kinds::{Kind, Kinds};
 pub use parser::{ParsedName, Range};
 pub use search::{Filter, Ideas, Outcome, Part, ResultGroup, Searcher, Source, Stretch, Tier};
+pub use secrets::Secrets;
 pub use store::{FileInfo, Link, Message, Picture, Shot, Store};
 pub use trust::{Check, Trust};
 

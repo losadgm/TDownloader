@@ -255,6 +255,7 @@ export component App inherits Window {
     in-out property <bool> card-open;
     callback show-card(int);
     callback look-again();
+    callback unlock(string);
     callback visit-card();
     callback reject-card();
     callback viewed(int, int);
@@ -761,6 +762,7 @@ export component App inherits Window {
                     open-account => { root.open-account(); }
                     open-model => { root.open-model(); }
                     retry => { root.look-again(); }
+                    unlock(key) => { root.unlock(key); }
                 }
                 if root.panel-open && !root.card-open: DownloadsPanel {
                     width: root.panel-w;

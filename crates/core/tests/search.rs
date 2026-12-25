@@ -540,6 +540,7 @@ fn un_indice_anterior_se_pone_al_dia() {
          ALTER TABLE items DROP COLUMN kind;
          ALTER TABLE items DROP COLUMN ext;
          DROP TABLE checks;
+         DROP TABLE secrets;
          ALTER TABLE editions DROP COLUMN main;
          ALTER TABLE finds DROP COLUMN trust;
          UPDATE items SET title_key = '1';
@@ -598,6 +599,7 @@ fn una_imagen_no_es_un_comic() {
          ALTER TABLE items DROP COLUMN kind;
          ALTER TABLE items DROP COLUMN ext;
          DROP TABLE checks;
+         DROP TABLE secrets;
          ALTER TABLE editions DROP COLUMN main;
          ALTER TABLE finds DROP COLUMN trust;
          INSERT INTO items VALUES(90, 1, 1, 0, 0, NULL, '0124IM219.jpg', NULL, 1, '0124im219', NULL, NULL);

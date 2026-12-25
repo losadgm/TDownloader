@@ -137,10 +137,10 @@ async fn recoge_busca_y_olvida() {
     );
 
     r.engine.select_chat(-1003, true);
-    assert_eq!(r.synced(dc + 1).await, dc + 39);
+    assert_eq!(r.synced(dc + 1).await, dc + 41);
     r.engine.select_chat(-1001, false);
     r.until("olvidado", |e| {
-        matches!(e, Event::Sync(s) if s.chat.is_empty() && s.indexed == 39).then_some(())
+        matches!(e, Event::Sync(s) if s.chat.is_empty() && s.indexed == 41).then_some(())
     })
     .await;
     assert_eq!(first(dir.path(), "watchmen"), None);
@@ -160,7 +160,7 @@ async fn se_pueden_elegir_chats_mientras_se_leen_otros() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     // Puede quedar al día un momento, antes de empezar con los últimos elegidos.
-    let total = 358 + 382 + 39 + 218;
+    let total = 358 + 382 + 41 + 218;
     assert_eq!(r.synced(total).await, total);
 }
 

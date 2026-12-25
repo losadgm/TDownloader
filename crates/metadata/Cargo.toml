@@ -6,17 +6,21 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+aes = "0.9"
+hmac = "0.13"
 tdl-core = { path = "../core" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 miniz_oxide = "0.9"
 ocrs = { version = "0.14", default-features = false, features = ["onnx"] }
-rar-reader = "0.1"
+rars = { version = "0.13", default-features = false, features = ["encryption"] }
 rten = { version = "0.28", default-features = false, features = ["onnx_format"] }
 serde_json = "1"
-sevenz-rust2 = { version = "0.30", default-features = false }
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["aes256"] }
+sha1 = "0.11"
 sha2 = "0.11"
 ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
 
 [dev-dependencies]
-sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress"] }
+rars = { version = "0.13", default-features = false, features = ["encryption", "write"] }
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["aes256", "compress"] }
 tempfile = "3"

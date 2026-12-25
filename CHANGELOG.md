@@ -5,6 +5,8 @@
 - Los cómics se identifican por lo que llevan dentro, y no solo por su nombre. Al abrir la
   ficha se leen sus primeras páginas, sin descargarlo, y se compara la portada con la del
   catálogo. Vale con CBZ, CBR, CB7 y PDF escaneados.
+- También se abren los que tienen contraseña, si está escrita en el chat. Si no, se escribe en
+  la ficha una vez y vale para los demás de ese chat.
 - La ficha dice cuánto hay que creerla, y avisa si muy probablemente está mal identificada.
 - Si no hay imagen en el chat, la portada es la primera página del propio archivo.
 - El modelo de IA ve también la página de créditos, con el título, el número y el año en

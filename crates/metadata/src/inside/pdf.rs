@@ -50,8 +50,7 @@ fn is_page(jpeg: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::look;
-    use super::super::tests::{page, spy};
+    use super::super::tests::{look, page, spy};
 
     fn pdf(images: &[Vec<u8>]) -> Vec<u8> {
         let mut out = b"%PDF-1.4\n1 0 obj <</Length 4>> stream\nq Q\nendstream endobj\n".to_vec();

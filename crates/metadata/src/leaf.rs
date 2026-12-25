@@ -13,11 +13,23 @@ const LEAST: u32 = 200;
 /// Se tiene que poder leer la letra pequeña de los créditos.
 const SIZE: (u32, u32) = (1000, 1500);
 
+/// Si un archivo tiene contraseña.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Lock {
+    #[default]
+    None,
+    /// La suya es esta.
+    Open(String),
+    /// Ninguna de estas lo abre.
+    Shut(Vec<String>),
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Leaf {
     /// Sus primeras páginas, con la portada delante. Vacío si no se puede abrir.
     pub pages: Vec<PathBuf>,
     pub label: Option<Label>,
+    pub lock: Lock,
 }
 
 fn name(folder: &Path, chat: i64, msg: i64) -> PathBuf {
@@ -53,8 +65,15 @@ pub fn save(folder: &Path, chat: i64, msg: i64, inside: &Inside) -> Result<()> {
     let label = inside.label.as_ref().map(|l| {
         json!({"series": l.series, "number": l.number, "year": l.year, "publisher": l.publisher})
     });
-    let v = json!({"pages": pages, "front": 0, "label": label});
+    let v = json!({"pages": pages, "front": 0, "label": label, "password": inside.password});
     covers::write(&about, v.to_string().as_bytes())
+}
+
+/// Tiene contraseña, y no es ninguna de esas.
+pub fn shut(folder: &Path, chat: i64, msg: i64, tried: &[String]) -> Result<()> {
+    std::fs::create_dir_all(folder)?;
+    let v = json!({"pages": 0, "front": 0, "tried": tried});
+    covers::write(&name(folder, chat, msg), v.to_string().as_bytes())
 }
 
 /// `None` si no se ha mirado todavía, o se ha borrado para hacer sitio.
@@ -78,7 +97,15 @@ pub fn load(folder: &Path, chat: i64, msg: i64) -> Option<Leaf> {
         year: number(&l["year"]),
         publisher: l["publisher"].as_str().unwrap_or_default().into(),
     });
-    Some(Leaf { pages, label })
+    let lock = match (&v["password"], &v["tried"]) {
+        (Value::String(key), _) => Lock::Open(key.clone()),
+        (_, Value::Array(all)) => {
+            let all = all.iter().filter_map(Value::as_str);
+            Lock::Shut(all.map(str::to_owned).collect())
+        }
+        _ => Lock::None,
+    };
+    Some(Leaf { pages, label, lock })
 }
 
 /// Si esa imagen es una página guardada, y no la que acompaña a un archivo.
@@ -137,10 +164,12 @@ mod tests {
                 image(400, 600),
             ],
             label: Some(label.clone()),
+            password: Some("clave".into()),
         };
         save(&folder, -5, 7, &inside).unwrap();
         let leaf = load(&folder, -5, 7).unwrap();
         assert_eq!((leaf.pages.len(), leaf.label), (2, Some(label)));
+        assert_eq!(leaf.lock, Lock::Open("clave".into()));
         let front = covers::load(&leaf.pages[0], None).unwrap();
         assert_eq!((front.width, front.height), (1000, 1333));
         assert!(front.rgb[3 * 500] > 200, "se ha quedado la de detrás");
@@ -152,6 +181,9 @@ mod tests {
         // Lo que no se puede abrir también se apunta.
         save(&folder, -5, 8, &Inside::default()).unwrap();
         assert_eq!(load(&folder, -5, 8), Some(Leaf::default()));
+        let tried = vec!["una".to_owned(), "otra".to_owned()];
+        shut(&folder, -5, 9, &tried).unwrap();
+        assert_eq!(load(&folder, -5, 9).unwrap().lock, Lock::Shut(tried));
         std::fs::remove_file(&leaf.pages[1]).unwrap();
         assert_eq!(load(&folder, -5, 7), None);
     }

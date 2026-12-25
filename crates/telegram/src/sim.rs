@@ -180,15 +180,51 @@ struct Comic {
     size: u64,
 }
 
+/// Los que llevan esto en el nombre tienen contraseña, y es esta otra.
+const LOCKED: &str = "[Protegido]";
+pub const SECRET: &str = "irreductibles";
+
+/// El cifrado clásico de los ZIP.
+fn encrypt(plain: &[u8]) -> Vec<u8> {
+    let mut keys = [0x1234_5678_u32, 0x2345_6789, 0x3456_7890];
+    let mut stir = |b: u8| {
+        let t = (keys[2] | 2) & 0xffff;
+        keys[0] = crc(keys[0], b);
+        let sum = keys[1].wrapping_add(keys[0] & 0xff);
+        keys[1] = sum.wrapping_mul(134_775_813).wrapping_add(1);
+        keys[2] = crc(keys[2], (keys[1] >> 24) as u8);
+        b ^ (t.wrapping_mul(t ^ 1) >> 8) as u8
+    };
+    SECRET.bytes().for_each(|b| {
+        stir(b);
+    });
+    // Delante van doce octetos, y el último sirve para comprobar la contraseña.
+    let sum = checksum(plain);
+    let head = [[0; 11].as_slice(), &[(sum >> 24) as u8]].concat();
+    head.iter().chain(plain).map(|b| stir(*b)).collect()
+}
+
+fn crc(sum: u32, b: u8) -> u32 {
+    let turn = |c: u32, _| (c >> 1) ^ (0xedb8_8320 & (c & 1).wrapping_neg());
+    (sum >> 8) ^ (0..8).fold((sum ^ u32::from(b)) & 0xff, turn)
+}
+
+fn checksum(bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(!0, |s, b| crc(s, *b))
+}
+
 impl Comic {
-    fn new(msg: i64, size: u64) -> Option<Self> {
+    fn new(msg: i64, size: u64, locked: bool) -> Option<Self> {
         let (mut head, mut index) = (Vec::new(), Vec::new());
         for n in 0..3_u8 {
             let page = poster(msg + 40 * i64::from(n));
             let name = format!("{}.png", n + 1);
             let long = (page.len() as u32).to_le_bytes();
-            let mut about = vec![20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-            about.extend([long, long].concat());
+            let sum = checksum(&page).to_le_bytes();
+            let page = if locked { encrypt(&page) } else { page };
+            let packed = (page.len() as u32).to_le_bytes();
+            let mut about = vec![20, 0, locked.into(), 0, 0, 0, 0, 0, 0, 0];
+            about.extend([sum, packed, long].concat());
             about.extend([name.len() as u8, 0, 0, 0]);
             index.extend(b"PK\x01\x02\x14\x00");
             index.extend(&about);
@@ -396,7 +432,9 @@ impl Telegram for Sim {
             size,
             chunk_time,
             fails_in: fails.then_some(6),
-            comic: comic.then(|| Comic::new(msg, size)).flatten(),
+            comic: comic
+                .then(|| Comic::new(msg, size, name.contains(LOCKED)))
+                .flatten(),
         })
     }
 }
@@ -559,6 +597,9 @@ fn demo_chats() -> Vec<(ChatInfo, Vec<Message>)> {
     b.photo("Corto Maltés, la balada del mar salado\nhttps://mega.nz/file/demostracion");
     for n in 1..=29 {
         b.file(&format!("Corto Maltés - {n:02}.cbr"));
+    }
+    for n in 1..=2 {
+        b.file(&format!("Lucky Luke {n:02} {LOCKED}.cbz"));
     }
     add(-1003, "La biblioteca de Obélix", Group, b);
 

@@ -52,6 +52,8 @@ pub enum Ask {
     Open(Wanted),
     /// Ese archivo no es de esa edición.
     Reject(Wanted, i64),
+    /// Se ha podido abrir por dentro: lo comprobado antes ya no vale.
+    Again(Wanted),
     /// A quién preguntar por los que no se reconocen, si se puede.
     Guess(Option<Guess>),
     /// De dónde sacar la portada de un archivo.
@@ -253,6 +255,13 @@ impl Catalog {
                         self.open_at = Instant::now();
                     }
                     Ask::Reject(w, id) => self.reject(w, id)?,
+                    Ask::Again(w) => {
+                        self.cards.forget_check(&w)?;
+                        self.cards.ask_again(&w.series, &verify::judged(&w))?;
+                        self.nothing.remove(&w);
+                        self.open = Some(w);
+                        self.open_at = Instant::now();
+                    }
                 }
             }
         }
