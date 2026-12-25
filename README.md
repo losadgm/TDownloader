@@ -53,7 +53,7 @@ Buscar no depende de lo que sepa hacer el modelo:
 En el menú, «Modelo de IA» pide la dirección, la clave y el nombre del modelo de cualquier
 servicio compatible con la API de OpenAI, y cuánto debe razonar. Con DeepSeek:
 `https://api.deepseek.com` y `deepseek-flash`; cada pregunta cuesta alrededor de una décima
-de céntimo, y completar una ficha, unas pocas.
+de céntimo, y completar una ficha, menos de un céntimo.
 
 Ahí mismo se pone el **límite de gasto al mes**, que empieza en 0,50 $. Antes de cada
 pregunta se aparta lo que podría costar como mucho, así que no se pasa. El precio lo dice
