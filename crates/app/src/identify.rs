@@ -1226,7 +1226,9 @@ mod tests {
             path: var("PORTADA").into(),
             shared: std::env::var("TANDA").is_ok(),
         };
-        for cover in [None, Some(own)] {
+        // Sin ella primero, para ver qué aporta, si se pide.
+        let bare = std::env::var("SIN").is_ok().then_some(None);
+        for cover in bare.into_iter().chain([Some(own)]) {
             readings.forget(&w);
             readings.cover(&w, cover);
             let t = Tools {
