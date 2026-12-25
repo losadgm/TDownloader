@@ -225,6 +225,7 @@ export component CardPanel inherits Rectangle {
                 }
             }
             if root.card.source != "": HorizontalLayout {
+                alignment: center;
                 spacing: 8px;
                 Button {
                     text: "Ver en la web";
@@ -233,10 +234,8 @@ export component CardPanel inherits Rectangle {
                     icon: Icons.link;
                     clicked => { root.visit(); }
                 }
-                Rectangle { horizontal-stretch: 1; }
                 Button {
                     text: "No es este";
-                    kind: ButtonKind.flat;
                     tooltip: "Buscar otra edición";
                     clicked => { root.reject(); }
                 }

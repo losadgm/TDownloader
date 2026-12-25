@@ -66,9 +66,10 @@ const COMIC: &[&str] = &[
     "cbr", "cbz", "cb7", "cbt", "cba", "pdf", "epub", "mobi", "azw3", "djvu",
 ];
 const ARCHIVE: &[&str] = &["rar", "zip", "7z", "tar", "gz"];
+const IMAGE: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "avif"];
 const OTHER: &[&str] = &[
-    "mp4", "mkv", "avi", "mp3", "flac", "m4a", "ogg", "jpg", "jpeg", "png", "webp", "gif", "txt",
-    "doc", "docx", "apk", "exe", "iso", "nfo", "srt",
+    "mp4", "mkv", "avi", "mp3", "flac", "m4a", "ogg", "txt", "doc", "docx", "apk", "exe", "iso",
+    "nfo", "srt", "url",
 ];
 
 /// Formatos de lectura.
@@ -77,7 +78,16 @@ pub fn is_comic_ext(ext: &str) -> bool {
 }
 
 pub fn is_known_ext(ext: &str) -> bool {
-    COMIC.contains(&ext) || ARCHIVE.contains(&ext) || OTHER.contains(&ext)
+    COMIC.contains(&ext) || ARCHIVE.contains(&ext) || is_foreign_ext(ext)
+}
+
+/// Lo que se sabe que no es un cómic: una portada suelta, un vídeo, un texto…
+pub fn is_foreign_ext(ext: &str) -> bool {
+    is_image_ext(ext) || OTHER.contains(&ext)
+}
+
+pub fn is_image_ext(ext: &str) -> bool {
+    IMAGE.contains(&ext)
 }
 
 /// Idioma que nombra una palabra. `strict` admite solo las que no se confunden

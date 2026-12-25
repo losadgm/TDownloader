@@ -540,3 +540,49 @@ fn un_indice_anterior_se_pone_al_dia() {
     let found = found.search("memorias faro", &Filter::default()).unwrap();
     assert_eq!(found.results.len(), 1);
 }
+
+#[test]
+fn una_imagen_no_es_un_comic() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let mut store = Store::open(&path).unwrap();
+    store.add_chat(1, "Cómics").unwrap();
+    let file = |id: i64, name: &str| Message {
+        id,
+        file: Some(FileInfo {
+            name: name.into(),
+            size: 1,
+        }),
+        picture: Some(Picture::Preview),
+        ..Message::default()
+    };
+    let bare = Message {
+        picture: None,
+        ..file(2, "El faro 01.cbr")
+    };
+    let all = [file(1, "0124IM219.jpg"), bare, file(3, "Presentación.mp4")];
+    store.upsert(1, &all).unwrap();
+    let check = || {
+        let s = Searcher::open(&path).unwrap();
+        let faro = s.search("faro", &Filter::default()).unwrap();
+        let item = faro.results[0].sources[0].parts[0].item;
+        // La imagen es la portada del que la sigue.
+        let shot = s.picture(&[item]).unwrap().unwrap();
+        assert_eq!((shot.msg, shot.exact), (1, true));
+    };
+    assert_eq!(store.item_count().unwrap(), 1);
+    check();
+    drop(store);
+
+    // Como los guardaba la versión anterior.
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch(
+        "INSERT INTO items VALUES(90, 1, 1, 0, 0, NULL, '0124IM219.jpg', NULL, 1, '0124im219', NULL, NULL);
+         INSERT INTO items VALUES(91, 1, 3, 0, 0, NULL, 'Presentación.mp4', NULL, 1, 'presentacion', NULL, NULL);
+         UPDATE pictures SET photo = 0;
+         PRAGMA user_version = 7;",
+    )
+    .unwrap();
+    assert_eq!(Store::open(&path).unwrap().item_count().unwrap(), 1);
+    check();
+}

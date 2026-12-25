@@ -1,6 +1,7 @@
 //! Base de datos local: chats, mensajes con texto, archivos y enlaces, y el
 //! índice de texto completo.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::time::Duration;
 
@@ -10,7 +11,7 @@ use crate::parser::{self, ParsedName, Range};
 use crate::text::{index_tokens, stem};
 use crate::{Error, Result, links};
 
-const SCHEMA: i64 = 7;
+const SCHEMA: i64 = 8;
 
 /// Hasta dónde llega el texto que encabeza una tanda de archivos.
 const HEADER_WINDOW: i64 = 120;
@@ -201,14 +202,22 @@ impl Store {
             tx.pragma_update(None, "user_version", 6)?;
             tx.commit()?;
         }
+        if version < 8 {
+            // Las imágenes, los vídeos y demás dejan de contar como cómics.
+            let tx = conn.transaction()?;
+            drop_foreign(&tx)?;
+            tx.commit()?;
+        }
         if version < 7 {
             // Los nombres se entienden mejor, y lo que no se encontraba se busca de
             // otra manera.
             let tx = conn.transaction()?;
             reread(&tx)?;
             tx.execute("DELETE FROM finds WHERE title = ''", [])?;
-            tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
+        }
+        if version < SCHEMA {
+            conn.pragma_update(None, "user_version", SCHEMA)?;
         }
         Ok(Self { conn })
     }
@@ -244,6 +253,7 @@ impl Store {
     pub fn upsert(&mut self, chat: i64, messages: &[Message]) -> Result<()> {
         let tx = self.conn.transaction()?;
         for m in messages {
+            let m = &tidy(m);
             write_text(&tx, chat, m)?;
             write_items(&tx, chat, m)?;
             write_picture(&tx, chat, m)?;
@@ -307,6 +317,54 @@ impl Store {
         )?;
         Ok(())
     }
+}
+
+fn extension(name: &str) -> String {
+    parser::split_extension(name).1
+}
+
+/// Un mensaje con lo que interesa: un archivo que no es un cómic no cuenta, y si es una
+/// imagen vale como una foto, que suele ser la portada de lo que sigue.
+fn tidy(m: &Message) -> Cow<'_, Message> {
+    let ext = m.file.as_ref().map(|f| extension(&f.name));
+    let Some(ext) = ext.filter(|e| parser::is_foreign_ext(e)) else {
+        return Cow::Borrowed(m);
+    };
+    let image = parser::is_image_ext(&ext);
+    Cow::Owned(Message {
+        file: None,
+        picture: m.picture.filter(|_| image).map(|_| Picture::Photo),
+        ..m.clone()
+    })
+}
+
+/// Lo mismo que [`tidy`], con lo que ya estaba guardado.
+fn drop_foreign(tx: &Transaction) -> Result<()> {
+    let mut all = tx.prepare("SELECT id, chat_id, msg_id, name FROM items WHERE url IS NULL")?;
+    let mut foreign = Vec::new();
+    let mut rows = all.query([])?;
+    while let Some(r) = rows.next()? {
+        let ext = extension(&r.get::<_, String>(3)?);
+        if parser::is_foreign_ext(&ext) {
+            let at: (i64, i64, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            foreign.push((at, parser::is_image_ext(&ext)));
+        }
+    }
+    for ((id, chat, msg), image) in foreign {
+        tx.execute("DELETE FROM names WHERE rowid = ?1", [id])?;
+        tx.execute("DELETE FROM items WHERE id = ?1", [id])?;
+        for sql in [
+            "UPDATE messages SET has_file = 0 WHERE chat_id = ?1 AND msg_id = ?2",
+            if image {
+                "UPDATE pictures SET photo = 1 WHERE chat_id = ?1 AND msg_id = ?2"
+            } else {
+                "DELETE FROM pictures WHERE chat_id = ?1 AND msg_id = ?2"
+            },
+        ] {
+            tx.execute(sql, [chat, msg])?;
+        }
+    }
+    Ok(())
 }
 
 fn write_text(tx: &Transaction, chat: i64, m: &Message) -> Result<()> {

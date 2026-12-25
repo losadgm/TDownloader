@@ -15,6 +15,10 @@
   busca en internet con ayuda del modelo de IA, sea cual sea. Solo gasta en lo que se abre.
 - La ficha muestra el nombre de verdad del cómic y debajo el de su archivo. La lista
   muestra siempre el del archivo, tal como está en Telegram.
+- Para saber qué cómic es se lee también lo que pone en su portada, sin que la imagen
+  salga del equipo. Un código como nombre ya no se toma por una serie.
+- Las imágenes, los vídeos y los textos sueltos ya no salen como cómics. Una imagen suelta
+  sirve de portada a los archivos que la siguen.
 - Se entienden mejor los nombres que empiezan por un puesto, un intervalo o una fecha, y
   los firmados con «@canal». El índice que ya hubiera se pone al día al abrir.
 - La ficha y las descargas tienen cada una su botón, y se alterna entre ellas.

@@ -23,6 +23,10 @@ pub trait Net: Send + Sync + std::fmt::Debug {
     fn fetch(&self, url: &str, body: Option<&Value>) -> Result<Value, Failure>;
     /// Baja una imagen.
     fn image(&self, url: &str) -> Result<Vec<u8>, Failure>;
+    /// Baja un archivo grande.
+    fn file(&self, url: &str) -> Result<Vec<u8>, Failure> {
+        self.image(url)
+    }
     /// Lee una página, o su principio si es muy larga.
     fn page(&self, url: &str) -> Result<String, Failure>;
     /// Clave de la cuenta en el catálogo. Solo se le envía a él.
@@ -36,6 +40,8 @@ const JSON: &str = "application/json";
 const LARGEST_IMAGE: u64 = 12 << 20;
 /// Se leen varias a la vez, y si una tarda se sigue sin ella.
 const PAGE_WAIT: Duration = Duration::from_secs(10);
+const IMAGE_WAIT: Duration = Duration::from_secs(20);
+const FILE_WAIT: Duration = Duration::from_secs(180);
 const LARGEST_PAGE: u64 = 1 << 20;
 
 /// Internet de verdad.
@@ -101,16 +107,11 @@ impl Net for Web {
     }
 
     fn image(&self, url: &str) -> Result<Vec<u8>, Failure> {
-        self.turn(host(url));
-        let mut response = self.agent.get(url).call().map_err(|_| Failure::Later)?;
-        match response.status().as_u16() {
-            200 => {
-                let body = response.body_mut().with_config().limit(LARGEST_IMAGE);
-                body.read_to_vec().map_err(|_| Failure::Later)
-            }
-            404 | 410 => Err(Failure::Missing),
-            _ => Err(Failure::Later),
-        }
+        self.download(url, IMAGE_WAIT)
+    }
+
+    fn file(&self, url: &str) -> Result<Vec<u8>, Failure> {
+        self.download(url, FILE_WAIT)
     }
 
     fn page(&self, url: &str) -> Result<String, Failure> {
@@ -136,6 +137,23 @@ impl Net for Web {
 
     fn has_token(&self) -> bool {
         self.token().is_some()
+    }
+}
+
+impl Web {
+    fn download(&self, url: &str, wait: Duration) -> Result<Vec<u8>, Failure> {
+        self.turn(host(url));
+        let ask = self.agent.get(url).config();
+        let ask = ask.timeout_global(Some(wait)).build();
+        let mut response = ask.call().map_err(|_| Failure::Later)?;
+        match response.status().as_u16() {
+            200 => {
+                let body = response.body_mut().with_config().limit(LARGEST_IMAGE);
+                body.read_to_vec().map_err(|_| Failure::Later)
+            }
+            404 | 410 => Err(Failure::Missing),
+            _ => Err(Failure::Later),
+        }
     }
 }
 

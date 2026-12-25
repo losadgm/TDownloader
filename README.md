@@ -32,7 +32,10 @@ Es opcional, y de serie no hay ninguno. Hace tres cosas:
   le pregunta con Intro. Se le envía solo esa frase.
 - **Averiguar cómo se llama de verdad** un cómic que el catálogo no encuentra, por mal
   escrito, abreviado o traducido. Solo al abrirlo. Se le envían el título, lo que siga al
-  número, el número y el año que se leen en el nombre del archivo. La ficha muestra el
+  número, el número y el año que se leen en el nombre del archivo, y el texto de la
+  portada con la que se publicó, que a menudo dice más que el nombre. La portada la lee
+  la aplicación en el equipo, sin enviar la imagen; la primera vez baja de este
+  repositorio [los modelos](modelos/LEEME.md) que necesita, 12 MB. La ficha muestra el
   nombre bueno y debajo el del archivo; la lista y las descargas conservan el de Telegram.
 - **Completar la ficha** con lo que el catálogo no sepa: qué es, su portada o su
   argumento. La aplicación pregunta fuera con los nombres y las búsquedas que propone el

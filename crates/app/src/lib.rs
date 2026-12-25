@@ -191,7 +191,10 @@ pub fn open(options: Options) -> Result<Running, Failure> {
     let meter = Meter::open(&options.data.join("gasto.json"), chosen.limit);
     let meter = Arc::new(meter);
     let spending = meter.clone();
-    let readings = Arc::new(identify::Readings::default());
+    let readings = Arc::new(identify::Readings::new(tdl_metadata::ocr::Reader::new(
+        options.data.join("lectura"),
+        options.net.clone(),
+    )));
     let read = readings.clone();
     let assistant = assistant::start(meter.clone(), |a| on_ui(move |ui| ui.assisted(a)));
     Ui::install(

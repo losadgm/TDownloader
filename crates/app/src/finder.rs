@@ -46,6 +46,8 @@ pub struct Cover {
     pub settled: bool,
     /// Es la de Telegram, y solo de este cómic.
     pub posted: bool,
+    /// Dónde está esa, o estará cuando se baje.
+    pub own: Option<PathBuf>,
 }
 
 /// Sin texto se pide el catálogo.
@@ -263,6 +265,7 @@ fn cover(s: Option<&Searcher>, folder: &Path, of: &Subject, most: Option<(u32, u
             shot: None,
             settled: true,
             posted: true,
+            own: posted.clone(),
         };
     }
     let known = known();
@@ -273,6 +276,7 @@ fn cover(s: Option<&Searcher>, folder: &Path, of: &Subject, most: Option<(u32, u
         shot: missing.filter(|_| exact || !settled),
         settled,
         posted: false,
+        own: posted.clone().filter(|_| exact),
     }
 }
 

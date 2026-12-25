@@ -10,6 +10,7 @@ pub mod covers;
 pub mod gcd;
 pub mod library;
 pub mod net;
+pub mod ocr;
 pub mod pages;
 mod sources;
 mod worker;

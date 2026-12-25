@@ -40,7 +40,7 @@ pub fn save(to: &Path, bytes: &[u8]) -> std::io::Result<bool> {
     Ok(true)
 }
 
-fn decode(bytes: &[u8]) -> Option<image::DynamicImage> {
+pub(crate) fn decode(bytes: &[u8]) -> Option<image::DynamicImage> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;

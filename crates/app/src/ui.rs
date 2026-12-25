@@ -682,6 +682,7 @@ impl Ui {
             Found::Card(w, details) => {
                 if self.is_seen(&w) {
                     self.details = *details;
+                    self.readings.cover(&w, self.details.cover.own.clone());
                     self.reading = self.reading.saturating_sub(1);
                     self.research();
                     self.show_card();
@@ -1753,6 +1754,13 @@ impl Ui {
         let mut keep = Vec::new();
         for (chat, msg, bytes) in all {
             self.arrived.insert((chat, msg));
+            let shot = self.details.cover.shot;
+            if bytes.is_none()
+                && shot.is_some_and(|s| (s.chat, s.msg) == (chat, msg))
+                && let Some(s) = &self.seen
+            {
+                self.readings.cover(&s.wanted, None);
+            }
             keep.extend(bytes.map(|b| (chat, msg, b)));
         }
         let here = |s: &Shot| keep.iter().any(|k| (k.0, k.1) == (s.chat, s.msg));
@@ -2014,7 +2022,7 @@ impl Ui {
                 let mut text =
                     "No se ha encontrado nada, ni en el catálogo ni en internet.".to_owned();
                 if self.details.found().is_some() {
-                    text += " El título lo ha deducido la IA del nombre del archivo.";
+                    text += " El título lo ha deducido la IA del nombre del archivo y de lo que se lee en su portada.";
                 }
                 let wide = self.chosen.current().is_none_or(|a| a.engine().is_some());
                 if !wide {
