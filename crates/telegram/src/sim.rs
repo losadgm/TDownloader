@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use tdl_core::{FileInfo, Message, Picture};
+use tdl_core::{FileInfo, Kind, Message, Picture};
 
 use crate::api::{
     ApiError, ApiResult, CHUNK, ChatInfo, ChatKind, Chunks, History, Page, SignIn, Telegram,
@@ -33,6 +33,8 @@ pub struct SimOptions {
     pub session: Option<PathBuf>,
     /// Empieza sin `api_id` ni `api_hash`.
     pub keyless: bool,
+    /// Los cómics se pueden abrir; si no, su contenido es el de [`content`].
+    pub comics: bool,
 }
 
 impl SimOptions {
@@ -45,6 +47,7 @@ impl SimOptions {
             news_every: Duration::ZERO,
             session: None,
             keyless: false,
+            comics: false,
         }
     }
     /// Parecido a una conexión normal.
@@ -56,6 +59,7 @@ impl SimOptions {
             news_every: Duration::from_secs(20),
             session: Some(session),
             keyless: false,
+            comics: true,
         }
     }
 }
@@ -165,6 +169,59 @@ pub struct SimDownload {
     chunk_time: Duration,
     /// Trozos hasta que se corta la conexión.
     fails_in: Option<u64>,
+    /// Si lo que se baja es un cómic que se puede abrir.
+    comic: Option<Comic>,
+}
+
+/// Un cómic de mentira: un ZIP con tres páginas y relleno hasta el tamaño que dice tener.
+struct Comic {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    size: u64,
+}
+
+impl Comic {
+    fn new(msg: i64, size: u64) -> Option<Self> {
+        let (mut head, mut index) = (Vec::new(), Vec::new());
+        for n in 0..3_u8 {
+            let page = poster(msg + 40 * i64::from(n));
+            let name = format!("{}.png", n + 1);
+            let long = (page.len() as u32).to_le_bytes();
+            let mut about = vec![20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            about.extend([long, long].concat());
+            about.extend([name.len() as u8, 0, 0, 0]);
+            index.extend(b"PK\x01\x02\x14\x00");
+            index.extend(&about);
+            index.extend([0; 10]);
+            index.extend((head.len() as u32).to_le_bytes());
+            index.extend(name.as_bytes());
+            head.extend(b"PK\x03\x04");
+            head.extend(about);
+            head.extend(name.as_bytes());
+            head.extend(page);
+        }
+        let mut tail = index.clone();
+        tail.extend(b"PK\x05\x06\0\0\0\0\x03\0\x03\0");
+        tail.extend((index.len() as u32).to_le_bytes());
+        let at = size.checked_sub(tail.len() as u64 + 6)?;
+        tail.extend(u32::try_from(at).ok()?.to_le_bytes());
+        tail.extend([0; 2]);
+        (at >= head.len() as u64).then_some(Self { head, tail, size })
+    }
+
+    fn part(&self, offset: u64, len: usize) -> Vec<u8> {
+        let mut out = vec![0; len];
+        let tail = self.size - self.tail.len() as u64;
+        for (start, bytes) in [(0, &self.head), (tail, &self.tail)] {
+            let from = start.max(offset);
+            let to = (start + bytes.len() as u64).min(offset + len as u64);
+            if from < to {
+                let piece = &bytes[(from - start) as usize..(to - start) as usize];
+                out[(from - offset) as usize..][..piece.len()].copy_from_slice(piece);
+            }
+        }
+        out
+    }
 }
 
 impl Chunks for SimDownload {
@@ -180,9 +237,16 @@ impl Chunks for SimDownload {
         }
         tokio::time::sleep(self.chunk_time).await;
         let len = CHUNK.min(self.size - self.offset);
-        let bytes = content(self.msg, self.offset, len as usize);
+        let bytes = match &self.comic {
+            Some(c) => c.part(self.offset, len as usize),
+            None => content(self.msg, self.offset, len as usize),
+        };
         self.offset += len;
         Ok(Some(bytes))
+    }
+
+    fn seek(&mut self, offset: u64) {
+        self.offset = offset;
     }
 }
 
@@ -315,13 +379,14 @@ impl Telegram for Sim {
     async fn download(&self, chat: i64, msg: i64, offset: u64) -> ApiResult<SimDownload> {
         self.request().await?;
         let chats = lock(&self.chats);
-        let size = chats
+        let file = chats
             .iter()
             .find(|c| c.info.id == chat)
             .and_then(|c| c.messages.iter().find(|m| m.id == msg))
-            .and_then(|m| m.file.as_ref())
-            .map(|f| f.size)
-            .ok_or(ApiError::Gone)?;
+            .and_then(|m| m.file.as_ref());
+        let FileInfo { name, size } = file.ok_or(ApiError::Gone)?;
+        let comic = self.options.comics && Kind::of(name).is_comic();
+        let size = *size;
         let n = self.calls.load(Ordering::Relaxed);
         let fails = self.options.fail_every > 0 && n.is_multiple_of(5);
         let chunk_time = self.options.chunk_time;
@@ -331,6 +396,7 @@ impl Telegram for Sim {
             size,
             chunk_time,
             fails_in: fails.then_some(6),
+            comic: comic.then(|| Comic::new(msg, size)).flatten(),
         })
     }
 }
@@ -358,16 +424,23 @@ pub fn text(id: i64, date: i64, text: &str) -> Message {
 
 const DEMO_NEWS: i64 = -1001;
 
-/// Una portada distinta para cada mensaje: franjas de un color.
-fn poster(msg: i64) -> Vec<u8> {
+/// Una portada distinta para cada mensaje: cuadros de un color.
+pub fn poster(msg: i64) -> Vec<u8> {
     let (w, h) = (120_u32, 180_u32);
     let base = [
         60 + msg * 37 % 180,
         60 + msg * 71 % 180,
         60 + msg * 113 % 180,
     ];
+    let shade = |x: u32, y: u32| {
+        let cell = i64::from(y / 30 * 4 + x / 30) + msg * 24;
+        2 + (cell
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15_u64 as i64)
+            .rotate_left(9)
+            & 3)
+    };
     let pixels: Vec<u8> = (0..h)
-        .flat_map(|y| std::iter::repeat_n(if y / 20 % 2 == 0 { 2 } else { 3 }, w as usize))
+        .flat_map(|y| (0..w).map(move |x| shade(x, y)))
         .flat_map(|d| base.map(|c| (c * 2 / d) as u8))
         .collect();
     let mut out = Vec::new();

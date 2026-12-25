@@ -42,11 +42,12 @@ Es opcional, y de serie no hay ninguno. Hace tres cosas:
 
 - **Deducir un cómic por su argumento.** Si lo escrito no encaja claramente con nada, se
   le pregunta con Intro. Se le envía solo esa frase.
-- **Averiguar cómo se llama de verdad** un cómic que el catálogo no encuentra, por mal
-  escrito, abreviado o traducido. Solo al abrirlo. Se le envían el título, lo que siga al
-  número, el número y el año que se leen en el nombre del archivo, y la portada con la que
-  se publicó, que a menudo dice más que el nombre. Si el modelo no admite imágenes, la
-  aplicación lee en el equipo lo que pone en ella y le envía el texto; la primera vez
+- **Averiguar qué cómic es de verdad** uno que el catálogo no encuentra, o cuya portada no
+  coincide con la que debería. Solo al abrirlo. Se le envían el título, lo que siga al
+  número, el número y el año que se leen en el nombre del archivo, la imagen con la que se
+  publicó y sus tres primeras páginas, donde suelen estar la portada y los créditos. Si el
+  modelo no admite imágenes, la aplicación lee en el equipo lo que pone en la portada y le
+  envía el texto; la primera vez
   baja de este repositorio [los modelos](modelos/LEEME.md) que necesita, 12 MB. La ficha muestra el
   nombre bueno y debajo el del archivo; la lista y las descargas conservan el de Telegram.
 - **Completar la ficha** con lo que el catálogo no sepa: qué es, su portada o su
@@ -82,9 +83,36 @@ la puede leer tu usuario.
 ## Fichas y portadas
 
 La portada es la imagen del propio mensaje de Telegram: la foto, la vista previa del
-enlace, la miniatura del archivo, la foto de su álbum o la que lo encabeza. Solo si no
-hay ninguna se usa la que se encuentre en internet, y la ficha avisa de que puede no ser
-la de ese archivo.
+enlace, la miniatura del archivo o la foto de su álbum. Si no tiene, es la primera página
+del cómic; después, la imagen que encabeza varios archivos. Solo si no hay ninguna se usa
+la que se encuentre en internet, y la ficha avisa de que puede no ser la de ese archivo.
+
+### Cómo se sabe qué cómic es
+
+El nombre del archivo solo propone. Al abrir la ficha se lee por dentro el cómic, sin
+descargarlo: de un CBZ, un CBR o un PDF escaneado se piden a Telegram unos pocos megas, los
+de las primeras páginas. Después se comprueba, por este orden:
+
+1. Lo que el propio archivo dice de sí mismo, si lleva un `ComicInfo.xml`.
+2. Si su portada es la misma que tiene en el catálogo ese número. Se comparan los dibujos
+   en el equipo, sin IA. Si no coincide, se prueba con otras ediciones que se llamen igual.
+3. Lo que el modelo de IA lea en la portada y en los créditos, si hay uno puesto. Lo que
+   diga se busca en el catálogo y en internet, y se vuelven a comparar las portadas.
+
+La ficha dice cuánto hay que creerla:
+
+| Aviso | Por qué |
+| --- | --- |
+| Es este | Coincide la portada, o lo dice el archivo |
+| Probablemente es este | En la portada pone ese título, pero no se ha encontrado la misma |
+| Puede no ser este | Solo coincide el nombre |
+| Muy probablemente está mal identificado | Se ha visto su portada, y es otra |
+
+Si de un cómic hay varias copias, se comparan también entre sí. La que tenga otra portada
+queda marcada como otro cómic.
+
+No se puede mirar dentro de los enlaces, los archivos con contraseña ni los 7z. Lo leído
+queda en la carpeta de datos, en `portadas`, y no se vuelve a pedir.
 
 Al pulsar un cómic se ve qué número es exactamente, con su portada, fecha, páginas,
 autores y personajes. Lo da [Grand Comics Database](https://www.comics.org/), que
@@ -99,8 +127,8 @@ contraseña. Las portadas quedan en la carpeta de datos, en `portadas`.
 De Wikipedia, MangaUpdates y Open Library salen otros títulos y argumentos, que
 sirven para buscar: «red son» encuentra «Superman - Hijo Rojo».
 
-A internet solo salen el título, el número y el año, o el nombre que les dan el catálogo o
-la IA. Se desactiva en el menú, en «Fichas y portadas de internet».
+A los catálogos solo se les envían el título, el número y el año, o el nombre que les dan el
+propio archivo, el catálogo o la IA. Se desactiva en el menú, en «Fichas y portadas de internet».
 
 Para ver qué cómic se cree que es cada archivo:
 

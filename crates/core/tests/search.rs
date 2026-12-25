@@ -539,6 +539,9 @@ fn un_indice_anterior_se_pone_al_dia() {
          CREATE INDEX items_title ON items(title_key, num, chat_id);
          ALTER TABLE items DROP COLUMN kind;
          ALTER TABLE items DROP COLUMN ext;
+         DROP TABLE checks;
+         ALTER TABLE editions DROP COLUMN main;
+         ALTER TABLE finds DROP COLUMN trust;
          UPDATE items SET title_key = '1';
          INSERT INTO finds VALUES('1', 2, 0, '', '', NULL, '', '', '', 0);
          INSERT INTO finds VALUES('memoriasdelfaro', 2, 0, 'Algo', '', NULL, '', '', 'https://x.es', 0);
@@ -594,6 +597,9 @@ fn una_imagen_no_es_un_comic() {
          CREATE INDEX items_title ON items(title_key, num, chat_id);
          ALTER TABLE items DROP COLUMN kind;
          ALTER TABLE items DROP COLUMN ext;
+         DROP TABLE checks;
+         ALTER TABLE editions DROP COLUMN main;
+         ALTER TABLE finds DROP COLUMN trust;
          INSERT INTO items VALUES(90, 1, 1, 0, 0, NULL, '0124IM219.jpg', NULL, 1, '0124im219', NULL, NULL);
          INSERT INTO items VALUES(91, 1, 3, 0, 0, NULL, 'Presentación.mp4', NULL, 1, 'presentacion', NULL, NULL);
          UPDATE pictures SET photo = 0;

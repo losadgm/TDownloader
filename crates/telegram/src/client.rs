@@ -23,6 +23,13 @@ impl Chunks for Download {
             Self::Demo(d) => d.next().await,
         }
     }
+
+    fn seek(&mut self, offset: u64) {
+        match self {
+            Self::Real(d) => d.seek(offset),
+            Self::Demo(d) => d.seek(offset),
+        }
+    }
 }
 
 macro_rules! either {

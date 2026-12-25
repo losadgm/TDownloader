@@ -3,7 +3,7 @@
 use std::cmp::Reverse;
 
 use serde_json::{Value, json};
-use tdl_core::text::key;
+use tdl_core::text::{fold, key};
 use tdl_core::{Edition, Issue, Wanted};
 
 use crate::net::{Failure, Net};
@@ -84,8 +84,19 @@ impl Candidate {
 }
 
 pub fn best<'a>(all: &'a [Candidate], w: &Wanted, rejected: &[i64]) -> Option<&'a Candidate> {
-    let all = all.iter().filter(|c| !rejected.contains(&c.edition.id));
-    all.min_by_key(|c| {
+    ranked(all, w, rejected).into_iter().next()
+}
+
+/// De la que mejor encaja a la que peor, y cada una una vez.
+pub fn ranked<'a>(all: &'a [Candidate], w: &Wanted, rejected: &[i64]) -> Vec<&'a Candidate> {
+    let mut found: Vec<&Candidate> = Vec::new();
+    for c in all {
+        let id = c.edition.id;
+        if !rejected.contains(&id) && found.iter().all(|o| o.edition.id != id) {
+            found.push(c);
+        }
+    }
+    found.sort_by_cached_key(|c| {
         (
             w.num.is_some_and(|n| n > c.edition.issues),
             !c.plausible(w),
@@ -94,7 +105,28 @@ pub fn best<'a>(all: &'a [Candidate], w: &Wanted, rejected: &[i64]) -> Option<&'
             c.drift(w),
             Reverse(c.edition.issues),
         )
-    })
+    });
+    found
+}
+
+/// Si dos nombres son de la misma editorial: «Norma» es «Norma Editorial».
+pub fn same_publisher(a: &str, b: &str) -> bool {
+    const COMMON: [&str; 7] = [
+        "comics",
+        "comic",
+        "editorial",
+        "ediciones",
+        "editions",
+        "the",
+        "grupo",
+    ];
+    let main = |s: &str| {
+        let s = fold(s);
+        let mut words = s.split(|c: char| !c.is_alphanumeric());
+        let known = words.find(|w| w.len() > 1 && !COMMON.contains(w));
+        known.map(str::to_owned)
+    };
+    main(a).is_some_and(|a| main(b) == Some(a))
 }
 
 /// Los números de una edición y dónde está hoy la portada de cada uno. `which` elige

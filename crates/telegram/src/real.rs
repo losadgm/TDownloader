@@ -1141,6 +1141,7 @@ impl Telegram for Real {
             size,
             at: offset,
             coming: VecDeque::new(),
+            ahead: WINDOW,
         })
     }
 }
@@ -1154,6 +1155,8 @@ pub struct RealDownload {
     at: u64,
     /// Pedidos y aún sin entregar, en orden.
     coming: VecDeque<JoinHandle<ApiResult<Vec<u8>>>>,
+    /// Cuántos se piden a la vez.
+    ahead: usize,
 }
 
 impl RealDownload {
@@ -1190,16 +1193,25 @@ impl RealDownload {
 
 impl Chunks for RealDownload {
     async fn next(&mut self) -> ApiResult<Option<Vec<u8>>> {
-        while self.coming.len() < WINDOW && self.at < self.size {
+        while self.coming.len() < self.ahead && self.at < self.size {
             self.coming.push_back(self.ask(self.at));
             self.at += CHUNK;
         }
+        self.ahead = (self.ahead + 1).min(WINDOW);
         let Some(first) = self.coming.front_mut() else {
             return Ok(None);
         };
         let got = first.await.map_err(|e| ApiError::Network(e.to_string()))?;
         self.coming.pop_front();
         Ok(Some(got?).filter(|b| !b.is_empty()))
+    }
+
+    fn seek(&mut self, offset: u64) {
+        for c in self.coming.drain(..) {
+            c.abort();
+        }
+        self.at = offset;
+        self.ahead = 1;
     }
 }
 

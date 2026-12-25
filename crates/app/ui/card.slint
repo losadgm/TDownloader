@@ -7,6 +7,9 @@ import { Button, ButtonKind, Icon, StatusPage, KeyScroll, ScrollArea, ScrollZone
 // Lo que se puede hacer para saber más.
 export enum Offer { none, account, model, retry }
 
+// Hasta qué punto se cree que el archivo es ese cómic.
+export enum Certainty { unknown, wrong, doubtful, likely, sure }
+
 export struct Card {
     // El de verdad, si se sabe.
     title: string,
@@ -20,6 +23,9 @@ export struct Card {
     has-cover: bool,
     // Se ha encontrado por el nombre: no es la que venía con él.
     found-cover: bool,
+    trust: Certainty,
+    // Lo mismo, con su porqué.
+    verdict: string,
     summary: string,
     // Quién dice eso, si no es el catálogo.
     credit: string,
@@ -55,6 +61,41 @@ component Fact inherits VerticalLayout {
         color: Theme.window-fg;
         font-size: Theme.font-size;
         wrap: word-wrap;
+    }
+}
+
+// Un aviso con el color de lo que dice.
+component Verdict inherits Rectangle {
+    in property <Certainty> trust;
+    in property <string> text;
+    // El color de acento lo elige cada uno, y puede ser rojo: aquí parecería un error.
+    property <color> tint: root.trust == Certainty.sure || root.trust == Certainty.likely ? Theme.success
+        : root.trust == Certainty.doubtful ? Theme.warning
+        : Theme.error;
+    border-radius: 8px;
+    background: root.tint.with-alpha(root.trust == Certainty.likely ? 0.07 : 0.14);
+    HorizontalLayout {
+        padding: 9px;
+        padding-left: 11px;
+        padding-right: 11px;
+        spacing: 9px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: root.tint;
+            }
+        }
+        Text {
+            text: root.text;
+            color: Theme.window-fg;
+            font-size: Theme.small-size;
+            font-weight: root.trust == Certainty.wrong ? 700 : 400;
+            horizontal-stretch: 1;
+            wrap: word-wrap;
+        }
     }
 }
 
@@ -195,6 +236,10 @@ export component CardPanel inherits Rectangle {
                                     wrap: word-wrap;
                                 }
                             }
+                        }
+                        if c.trust != Certainty.unknown: Verdict {
+                            trust: c.trust;
+                            text: c.verdict;
                         }
                         if c.note != "": Text {
                             text: c.note;

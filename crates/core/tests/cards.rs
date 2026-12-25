@@ -1,7 +1,8 @@
 //! Fichas: qué se pregunta, qué se guarda y cómo ayudan a buscar.
 
 use tdl_core::{
-    Card, Cards, Edition, FileInfo, Filter, Issue, Message, Outcome, Searcher, Store, Tier, Wanted,
+    Card, Cards, Check, Edition, FileInfo, Filter, Issue, Message, Outcome, Searcher, Store, Tier,
+    Trust, Wanted,
 };
 use tempfile::TempDir;
 
@@ -249,4 +250,62 @@ fn cada_archivo_con_su_edicion_y_su_numero() {
     cards.save_edition(&wanted(None, None), &norma).unwrap();
     assert_eq!(searcher.issue(&wanted(Some(2), None)).unwrap(), None);
     assert_eq!(cards.rejected_editions(&wanted(None, None)).unwrap(), [7]);
+}
+
+#[test]
+fn cada_archivo_con_lo_que_se_ha_comprobado_de_el() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    drop(Store::open(&path).unwrap());
+    let mut cards = Cards::open(&path).unwrap();
+    let file = |num| Wanted {
+        series: "superman".into(),
+        title: "Superman".into(),
+        num: Some(num),
+        ..Wanted::default()
+    };
+    let edition = |id, publisher: &str| Edition {
+        id,
+        name: "Superman".into(),
+        publisher: publisher.into(),
+        issues: 50,
+        ..Edition::default()
+    };
+    let publisher = |cards: &Cards, num| cards.edition(&file(num)).unwrap().map(|e| e.publisher);
+    let (zinco, ecc) = (edition(4, "Zinco"), edition(9, "ECC"));
+    cards.save_edition(&file(1), &zinco).unwrap();
+    cards.save_edition(&file(1), &ecc).unwrap();
+    // Solo por el nombre no se cambia la de los demás.
+    let mut check = Check {
+        edition: Some(9),
+        ..Check::default()
+    };
+    cards.save_check(&file(1), &check).unwrap();
+    assert_eq!(publisher(&cards, 1).as_deref(), Some("ECC"));
+    assert_eq!(publisher(&cards, 2).as_deref(), Some("Zinco"));
+    check.trust = Trust::Cover;
+    cards.save_check(&file(1), &check).unwrap();
+    assert_eq!(publisher(&cards, 2).as_deref(), Some("ECC"));
+    // Otro puede no ser de ninguna, o tener otro número del que dice.
+    cards.save_check(&file(3), &Check::default()).unwrap();
+    assert_eq!(publisher(&cards, 3), None);
+    let issue = |id, number: &str| Issue {
+        id,
+        number: number.into(),
+        ..Issue::default()
+    };
+    let both = [issue(70, "7"), issue(80, "8")];
+    cards.save_issues(4, &both).unwrap();
+    let odd = Check {
+        edition: Some(4),
+        issue: Some(80),
+        trust: Trust::Label,
+    };
+    cards.save_check(&file(7), &odd).unwrap();
+    assert_eq!(cards.issue(&zinco, &file(7)).unwrap().unwrap().number, "8");
+    assert_eq!(cards.check(&file(7)).unwrap(), Some(odd));
+    // Al descartarla se vuelve a empezar con ese.
+    cards.reject_edition(&file(7), 4).unwrap();
+    assert_eq!(cards.check(&file(7)).unwrap(), None);
+    assert_eq!(publisher(&cards, 7).as_deref(), Some("ECC"));
 }

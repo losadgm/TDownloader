@@ -2,6 +2,14 @@
 
 ## Sin publicar
 
+- Los cómics se identifican por lo que llevan dentro, y no solo por su nombre. Al abrir la
+  ficha se leen sus primeras páginas, sin descargarlo, y se compara la portada con la del
+  catálogo. Vale con CBZ, CBR y PDF escaneados.
+- La ficha dice cuánto hay que creerla, y avisa si muy probablemente está mal identificada.
+- Si no hay imagen en el chat, la portada es la primera página del propio archivo.
+- El modelo de IA ve también la página de créditos, con el título, el número y el año en
+  letra pequeña.
+- Las copias de un cómic se comparan entre sí: la que tiene otra portada queda marcada.
 - Se eligen los tipos de archivo: lectura, comprimidos, imágenes, vídeos, audio,
   documentos y otros. Cada uno se despliega para elegir extensiones concretas.
 - Casillas para descargar varios a la vez, y «Seleccionar todo» para lo que sale con la

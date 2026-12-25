@@ -8,9 +8,11 @@ use std::time::{Duration, Instant};
 
 use tdl_core::{
     Card, Edition, Filter, Find, Ideas, Issue, Kind, Outcome, ResultGroup, Searcher, Shot, Source,
-    Stretch, Wanted,
+    Stretch, Trust, Wanted,
 };
+use tdl_metadata::catalog::Proof;
 use tdl_metadata::covers::{self, Pixels};
+use tdl_metadata::leaf;
 use tdl_telegram::NewDownload;
 
 pub enum Ask {
@@ -49,18 +51,11 @@ pub struct Cover {
     pub shot: Option<Shot>,
     /// No hace falta la del catálogo.
     pub settled: bool,
-    /// Es la de Telegram. Si no, puede no ser la suya: se ha encontrado por el nombre.
+    /// Es la suya: la que lo acompaña en Telegram o su primera página. Si no, puede no
+    /// serlo: se ha encontrado por el nombre.
     pub posted: bool,
-    /// Dónde está la imagen de Telegram, o estará cuando se baje.
-    pub own: Option<Own>,
-}
-
-/// La imagen con la que se publicó un cómic.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Own {
-    pub path: PathBuf,
-    /// Encabeza varios archivos: puede ser la de otro número.
-    pub shared: bool,
+    /// Lo que hay para saber qué cómic es. Las imágenes pueden no haber llegado.
+    pub proof: Proof,
 }
 
 /// Sin texto se pide el catálogo.
@@ -82,6 +77,8 @@ pub struct Details {
     /// Lo encontrado en internet, si ya se ha buscado.
     pub find: Option<Find>,
     pub cover: Cover,
+    /// Hasta qué punto se cree lo de arriba, si ya se ha comprobado.
+    pub trust: Option<Trust>,
 }
 
 impl Details {
@@ -99,6 +96,13 @@ impl Details {
     /// Lo encontrado en internet, si había algo.
     pub fn found(&self) -> Option<&Find> {
         self.find.as_ref().filter(|f| !f.is_empty())
+    }
+
+    /// No se ha podido comprobar, y hay con qué.
+    pub fn is_doubtful(&self) -> bool {
+        let proof = &self.cover.proof;
+        self.trust.is_none_or(|t| t <= Trust::Name)
+            && !(proof.covers.is_empty() && proof.shared.is_none())
     }
 
     pub fn has_summary(&self) -> bool {
@@ -316,34 +320,58 @@ fn run(rx: &Receiver<Ask>, folder: &Path, answer: &dyn Fn(String, Result<Found, 
     }
 }
 
-/// La imagen con que se publicó y, si no hay, la del catálogo: esa se ha buscado por el
-/// nombre, y puede ser la de otro que se llame igual.
+/// Archivos de un cómic en los que se busca si ya se ha mirado alguno por dentro.
+const COPIES: usize = 8;
+
+/// La imagen que acompaña solo a ese archivo; si no, su primera página; si no, la que
+/// encabeza varios; y si no hay ninguna, la del catálogo: esa se ha buscado por el nombre,
+/// y puede ser la de otro que se llame igual.
 fn cover(s: Option<&Searcher>, folder: &Path, of: &Subject, most: Option<(u32, u32)>) -> Cover {
     let shot = s.and_then(|s| s.picture(&of.items).unwrap_or_default());
     let path = shot.map(|s| covers::posted(folder, s.chat, s.msg));
     let there = path.as_ref().is_some_and(|p| p.exists());
-    let own = shot.zip(path).map(|(s, path)| Own {
-        path,
-        shared: !s.exact,
+    let copies = of.items.iter().take(COPIES);
+    let mut leaves = copies.filter_map(|i| {
+        let (chat, msg) = s?.place(*i).ok()??;
+        leaf::load(folder, chat, msg)
     });
-    let posted = own.as_ref().filter(|_| there);
-    let posted = posted.and_then(|o| covers::load(&o.path, most));
-    if posted.is_some() {
+    let leaf = leaves.next().unwrap_or_default();
+    let mut proof = Proof {
+        label: leaf.label,
+        ..Proof::default()
+    };
+    let mut shown: Vec<&PathBuf> = Vec::new();
+    match (&path, shot) {
+        (Some(path), Some(shot)) if shot.exact => {
+            proof.covers.push(path.clone());
+            shown.push(path);
+            shown.extend(leaf.pages.first());
+        }
+        (path, _) => {
+            proof.shared.clone_from(path);
+            shown.extend(leaf.pages.first());
+            shown.extend(path);
+        }
+    }
+    let own = shown.into_iter().find_map(|p| covers::load(p, most));
+    proof.covers.extend(leaf.pages.iter().cloned());
+    let shot = shot.filter(|_| !there);
+    if own.is_some() {
         return Cover {
-            pixels: posted,
-            shot: None,
+            pixels: own,
+            shot,
             settled: true,
             posted: true,
-            own,
+            proof,
         };
     }
     let known = covers::load(&covers::path(folder, &of.wanted), most);
     Cover {
         settled: known.is_some(),
         pixels: known,
-        shot: shot.filter(|_| !there),
+        shot,
         posted: false,
-        own,
+        proof,
     }
 }
 
@@ -357,13 +385,37 @@ fn everything(s: &Searcher, filter: &Filter) -> tdl_core::Result<Vec<Bundle>> {
 
 fn details(s: &Searcher, folder: &Path, of: &Subject) -> tdl_core::Result<Details> {
     let w = &of.wanted;
+    let find = s.find(w)?;
+    let cover = cover(Some(s), folder, of, None);
+    let check = s.check(w)?.map(|c| c.trust);
+    let found = find.as_ref().filter(|f| !f.is_empty()).map(|f| f.trust);
+    // Se enseña lo que esté mejor comprobado, y no las dos cosas mezcladas.
+    let name = check.unwrap_or_default();
+    // De un título suelto, sin página de donde sale, solo vale que desmienta.
+    let page = find.as_ref().is_some_and(|f| !f.url.is_empty());
+    let web = found.is_some_and(|f| f > name) && (page || name == Trust::Other);
+    if web {
+        return Ok(Details {
+            find,
+            cover,
+            trust: found,
+            ..Details::default()
+        });
+    }
     let (edition, issue) = s.issue(w)?.unzip();
+    let card = s.card(&w.series)?;
+    let trust = if edition.is_some() || card.is_some() {
+        check
+    } else {
+        found
+    };
     Ok(Details {
         edition,
         issue: issue.flatten(),
-        card: s.card(&w.series)?,
-        find: s.find(w)?,
-        cover: cover(Some(s), folder, of, None),
+        card,
+        find,
+        cover,
+        trust,
     })
 }
 

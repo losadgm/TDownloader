@@ -11,6 +11,7 @@ pub mod parser;
 pub mod search;
 pub mod store;
 pub mod text;
+mod trust;
 mod vocab;
 
 pub use cards::{Card, Cards, Series};
@@ -21,6 +22,7 @@ pub use kinds::{Kind, Kinds};
 pub use parser::{ParsedName, Range};
 pub use search::{Filter, Ideas, Outcome, Part, ResultGroup, Searcher, Source, Stretch, Tier};
 pub use store::{FileInfo, Link, Message, Picture, Shot, Store};
+pub use trust::{Check, Trust};
 
 #[derive(Debug)]
 pub enum Error {

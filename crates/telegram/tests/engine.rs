@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tdl_core::{Filter, Kind, Kinds, Picture, Searcher};
+use tdl_telegram::api::{ApiError, CHUNK};
 use tdl_telegram::engine::index_path;
 use tdl_telegram::sim::{self, SimOptions};
 use tdl_telegram::{ChatInfo, ChatKind, ChatRow, Engine, Event, Login, Sim, SyncStatus};
@@ -535,4 +536,33 @@ async fn los_tipos_nuevos_se_buscan_en_lo_ya_leido() {
     rig.engine.need_kinds(Kinds::default());
     rig.engine.need_kinds(with(Kind::Image));
     assert_eq!(rig.synced(500).await, 500);
+}
+
+/// Un archivo se lee a saltos, y un fallo no impide seguir.
+#[tokio::test(flavor = "multi_thread")]
+async fn se_leen_trozos_sueltos() {
+    let dir = tempfile::tempdir().unwrap();
+    let info = ChatInfo {
+        id: -5,
+        title: "Cómics".into(),
+        kind: ChatKind::Channel,
+    };
+    let size = 3 * CHUNK + 100;
+    let chats = vec![(info, vec![sim::file(7, 7, "Saga 1.cbz", size)])];
+    let rig = start(Sim::new(SimOptions::instant(), chats), dir.path());
+    let mut file = rig.engine.reader(-5, 7);
+    let mut lost = rig.engine.reader(-5, 8);
+    let read = tokio::task::spawn_blocking(move || {
+        assert_eq!(lost.chunk(0), Err(ApiError::Gone));
+        for n in [0, 3, 1, 2, 2] {
+            let len = if n == 3 { 100 } else { CHUNK as usize };
+            assert!(
+                file.chunk(n).unwrap() == sim::content(7, n * CHUNK, len),
+                "{n}"
+            );
+        }
+        assert_eq!(file.chunk(4), Err(ApiError::Gone));
+        file.chunk(1).unwrap().len()
+    });
+    assert_eq!(read.await.unwrap() as u64, CHUNK);
 }

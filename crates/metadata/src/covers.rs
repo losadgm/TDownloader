@@ -89,9 +89,14 @@ pub fn load(from: &Path, most: Option<(u32, u32)>) -> Option<Pixels> {
 }
 
 /// Reduce una imagen a lo que se guarda.
-fn shrink(mut image: image::DynamicImage) -> Option<Vec<u8>> {
-    if image.width() > WIDTH || image.height() > HEIGHT {
-        image = image.thumbnail(WIDTH, HEIGHT);
+fn shrink(image: image::DynamicImage) -> Option<Vec<u8>> {
+    reduce(image, (WIDTH, HEIGHT))
+}
+
+/// Como JPEG, y no mayor que eso.
+pub(crate) fn reduce(mut image: image::DynamicImage, (w, h): (u32, u32)) -> Option<Vec<u8>> {
+    if image.width() > w || image.height() > h {
+        image = image.thumbnail(w, h);
     }
     let mut out = Vec::new();
     JpegEncoder::new_with_quality(&mut out, 82)

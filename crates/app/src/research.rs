@@ -103,7 +103,10 @@ fn look(
     let lead = identify::search(&with, w, known, avoid)?;
     let mut find = lead.find;
     let to = covers::path(&tools.folder, w);
-    if !to.exists()
+    // La que haya puede ser la del que se creía que era.
+    let check = cards.check(w).map_err(local)?.unwrap_or_default();
+    let better = !find.url.is_empty() && find.trust > check.trust;
+    if (better || !to.exists())
         && let Some(bytes) = lead.covers.iter().find_map(|i| pages::cover(net, i))
     {
         std::fs::create_dir_all(&tools.folder)

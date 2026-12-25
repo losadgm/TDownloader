@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::Result;
 use crate::issues::Wanted;
+use crate::trust::Trust;
 
 /// Sin título, se buscó y no había nada; sin dirección, el título lo ha deducido el
 /// modelo del nombre del archivo.
@@ -19,6 +20,7 @@ pub struct Find {
     pub url: String,
     /// La portada guardada es la de esa página.
     pub cover: bool,
+    pub trust: Trust,
 }
 
 impl Find {
@@ -36,17 +38,13 @@ pub(crate) const TABLES: &str = "
       cover INTEGER NOT NULL,
       PRIMARY KEY(title_key, num, year)) WITHOUT ROWID;";
 
-fn number(w: &Wanted) -> i64 {
-    w.num.map_or(-1, i64::from)
-}
-
 pub(crate) fn find(conn: &Connection, w: &Wanted) -> Result<Option<Find>> {
     Ok(conn
         .prepare_cached(
-            "SELECT title, publisher, began, authors, summary, url, cover FROM finds
+            "SELECT title, publisher, began, authors, summary, url, cover, trust FROM finds
              WHERE title_key = ?1 AND num = ?2 AND year = ?3",
         )?
-        .query_row(params![w.series, number(w), w.year.unwrap_or(0)], |r| {
+        .query_row(params![w.series, w.num_key(), w.year_key()], |r| {
             let authors: String = r.get(3)?;
             Ok(Find {
                 title: r.get(0)?,
@@ -56,6 +54,7 @@ pub(crate) fn find(conn: &Connection, w: &Wanted) -> Result<Option<Find>> {
                 summary: r.get(4)?,
                 url: r.get(5)?,
                 cover: r.get(6)?,
+                trust: Trust::read(r.get(7)?),
             })
         })
         .optional()?)
@@ -63,18 +62,19 @@ pub(crate) fn find(conn: &Connection, w: &Wanted) -> Result<Option<Find>> {
 
 pub(crate) fn save(conn: &Connection, w: &Wanted, f: &Find) -> Result<()> {
     conn.execute(
-        "INSERT OR REPLACE INTO finds VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT OR REPLACE INTO finds VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             w.series,
-            number(w),
-            w.year.unwrap_or(0),
+            w.num_key(),
+            w.year_key(),
             f.title,
             f.publisher,
             f.year,
             f.authors.join("\n"),
             f.summary,
             f.url,
-            f.cover
+            f.cover,
+            f.trust as i64
         ],
     )?;
     Ok(())
@@ -83,7 +83,7 @@ pub(crate) fn save(conn: &Connection, w: &Wanted, f: &Find) -> Result<()> {
 pub(crate) fn forget(conn: &Connection, w: &Wanted) -> Result<()> {
     conn.execute(
         "DELETE FROM finds WHERE title_key = ?1 AND num = ?2 AND year = ?3",
-        params![w.series, number(w), w.year.unwrap_or(0)],
+        params![w.series, w.num_key(), w.year_key()],
     )?;
     Ok(())
 }

@@ -7,6 +7,7 @@ mod finder;
 mod format;
 mod hints;
 mod identify;
+mod peek;
 mod prefs;
 mod provider;
 mod research;
@@ -244,6 +245,7 @@ pub fn open(options: Options) -> Result<Running, Failure> {
                     Ok(r) => on_ui(move |ui| ui.research = Some(r)),
                     Err(e) => eprintln!("TDownloader: no se buscará en internet: {e}"),
                 }
+                let covers_for_peek = covers.clone();
                 match tdl_metadata::catalog::start(&index, covers, net.clone(), told) {
                     Ok(c) => on_ui(move |ui| ui.catalogue_ready(c)),
                     Err(e) => eprintln!("TDownloader: no habrá portadas nuevas: {e}"),
@@ -252,6 +254,13 @@ pub fn open(options: Options) -> Result<Running, Failure> {
                     Ok(cards) => on_ui(move |ui| ui.cards_ready(cards)),
                     Err(e) => eprintln!("TDownloader: no habrá fichas nuevas: {e}"),
                 }
+                let (reader, folder) = (engine.clone(), covers_for_peek);
+                let peeker = peek::Peeker::start(
+                    folder,
+                    move |(chat, msg)| reader.reader(chat, msg),
+                    |place, other| on_ui(move |ui| ui.peeked(place, other)),
+                );
+                on_ui(move |ui| ui.peeker = Some(peeker));
                 let settings = engine.settings();
                 let _ = slot.set(engine);
                 on_ui(move |ui| ui.settings(&settings));

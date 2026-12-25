@@ -15,7 +15,7 @@ pub mod sync;
 pub use api::{ApiError, ChatInfo, ChatKind, Telegram};
 pub use client::Client;
 pub use downloads::{DownloadState, DownloadView, Downloads, NewDownload};
-pub use engine::{ChatRow, Engine, Event, Login};
+pub use engine::{ChatRow, Engine, Event, Login, Reader};
 pub use real::{Credentials, Real};
 pub use sim::Sim;
 pub use state::{Settings, State};

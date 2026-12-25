@@ -15,9 +15,9 @@ use serde_json::{Value, json};
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{ComponentHandle, LogicalPosition, Model, Timer};
 use tdl_metadata::{Failure, Net};
-use tdl_telegram::sim::SimOptions;
+use tdl_telegram::sim::{self, SimOptions};
 use tdownloader::update::{Hub, Release};
-use tdownloader::{App, Fetch, Offer, Options, Phase, Stage, Theme, View};
+use tdownloader::{App, Certainty, Fetch, Offer, Options, Phase, Stage, Theme, View};
 
 async fn sleep(ms: u64) {
     #[derive(Default)]
@@ -313,22 +313,13 @@ impl Net for Encyclopedia {
         let seed = url
             .bytes()
             .fold(7u32, |h, b| h.wrapping_mul(31) + u32::from(b));
-        let (w, h) = (200, 300);
-        let pixels: Vec<u8> = (0..h)
-            .flat_map(|y| (0..w).map(move |x| (x, y)))
-            .flat_map(|(x, y)| {
-                let stripe = if (x + y) / 40 % 2 == 0 { 60 } else { 0 };
-                [seed % 190 + stripe, (seed / 7) % 190 + stripe, y * 200 / h]
-            })
-            .map(|v| v as u8)
-            .collect();
-        let mut out = Vec::new();
-        let mut png = png::Encoder::new(&mut out, w, h);
-        png.set_color(png::ColorType::Rgb);
-        png.write_header()
-            .and_then(|mut p| p.write_image_data(&pixels))
-            .map_err(|_| Failure::Missing)?;
-        Ok(out)
+        // La de ese es la misma que lleva dentro el archivo.
+        let red_son = url.ends_with("/1000.png");
+        Ok(sim::poster(if red_son {
+            RED_SON
+        } else {
+            1000 + i64::from(seed % 1000)
+        }))
     }
 
     fn page(&self, url: &str) -> Result<String, Failure> {
@@ -484,6 +475,9 @@ async fn posted(app: &App, out: &Path) {
     app.invoke_set_cards(true);
 }
 
+/// El mensaje de «Superman - Hijo Rojo» en su chat.
+const RED_SON: i64 = 362;
+
 /// La ficha de una serie: se busca por otro título, se abre y se descarta.
 async fn card(app: &App, out: &Path) {
     clear(app);
@@ -497,11 +491,13 @@ async fn card(app: &App, out: &Path) {
     click(app, 420.0, 190.0);
     until(app, "abre la ficha", || {
         let c = app.get_card();
-        app.get_card_open() && c.has_cover && c.writers == "Mark Millar"
+        app.get_card_open() && c.writers == "Mark Millar" && c.trust != Certainty::Unknown
     })
     .await;
     let c = app.get_card();
     assert_eq!(c.origin, "ECC Ediciones · 2013");
+    assert!(c.has_cover && !c.found_cover, "no es su primera página");
+    assert_eq!(c.trust, Certainty::Sure, "{}", c.verdict);
     assert!(c.summary.starts_with("La nave") && c.characters.contains("Lex Luthor"));
     until(app, "portada en la lista", || {
         app.get_rows().row_data(0).is_some_and(|r| r.has_cover)
@@ -511,10 +507,13 @@ async fn card(app: &App, out: &Path) {
     save(app, out, "6h-ficha");
     app.invoke_reject_card();
     until(app, "descarta la edición", || {
-        !app.get_card().missing.is_empty() && !app.get_card().missing.contains("Buscándolo")
+        let c = app.get_card();
+        c.origin.is_empty() && c.note.contains("no aparece")
     })
     .await;
-    assert!(!app.get_rows().row_data(0).unwrap().has_cover);
+    // La portada es suya, sea el cómic que sea.
+    assert!(app.get_card().has_cover && app.get_rows().row_data(0).unwrap().has_cover);
+    assert_eq!(app.get_card().trust, Certainty::Unknown);
     save(app, out, "6i-sin-ficha");
     app.invoke_open_account();
     app.invoke_account_enter("".into(), "".into());
@@ -527,7 +526,7 @@ async fn card(app: &App, out: &Path) {
     assert!(!app.get_account_active());
     app.set_account_open(false);
     app.invoke_set_cards(false);
-    assert!(app.get_card().missing.contains("desactivadas"));
+    assert!(app.get_card().note.is_empty() && app.get_card().has_cover);
     app.set_card_open(false);
     assert!(!app.get_card_open());
 }
@@ -651,7 +650,7 @@ async fn looks(app: &App, out: &Path) {
 
 /// Lo que el catálogo no sabe se busca en internet al abrirlo, y solo una vez.
 async fn internet(app: &App, out: &Path) {
-    let missing = |what: &str| app.get_card().missing.contains(what);
+    let missing = |what: &str| app.get_card().note.contains(what);
     clear(app);
     write(app, "akira");
     until(app, "akira", || {
@@ -679,6 +678,7 @@ async fn internet(app: &App, out: &Path) {
     })
     .await;
     let c = app.get_card();
+    assert_eq!(c.trust, Certainty::Likely, "{}", c.verdict);
     assert_eq!(
         (c.title.as_str(), c.source.as_str()),
         ("Akira nº 1", "openlibrary.org")
@@ -724,7 +724,6 @@ async fn internet(app: &App, out: &Path) {
         missing("ni en el catálogo ni en internet") && app.get_card().offer == Offer::Retry
     })
     .await;
-    assert!(!app.get_rows().row_data(0).unwrap().has_cover);
     sleep(100).await;
     save(app, out, "6o-nada");
     app.invoke_look_again();

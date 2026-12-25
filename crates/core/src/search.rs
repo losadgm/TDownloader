@@ -17,6 +17,7 @@ use crate::store::{
     text_tokens,
 };
 use crate::text::{fold, index_tokens, is_stopword, is_vague, key, key_of, stem, words};
+use crate::trust::{self, Check};
 use crate::vocab::Vocab;
 use crate::{Result, links};
 
@@ -705,6 +706,20 @@ impl Searcher {
     /// Lo que se encontró de él en internet, si se ha buscado.
     pub fn find(&self, w: &Wanted) -> Result<Option<Find>> {
         finds::find(&self.conn, w)
+    }
+
+    /// Lo que salió de comprobar si es ese, si ya se hizo.
+    pub fn check(&self, w: &Wanted) -> Result<Option<Check>> {
+        trust::check(&self.conn, w)
+    }
+
+    /// En qué chat y mensaje está un archivo.
+    pub fn place(&self, item: i64) -> Result<Option<(i64, i64)>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT chat_id, msg_id FROM items WHERE id = ?1 AND url IS NULL")?
+            .query_row([item], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?)
     }
 
     /// La edición a la que pertenece un archivo y su número en ella, si se saben.

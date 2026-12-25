@@ -5,9 +5,12 @@
 //! [`catalog`] identifica el número exacto y su portada; [`worker`] busca los demás
 //! nombres y el argumento de las series, para poder encontrarlas.
 
+pub mod alike;
 pub mod catalog;
 pub mod covers;
 pub mod gcd;
+pub mod inside;
+pub mod leaf;
 pub mod library;
 pub mod net;
 pub mod ocr;

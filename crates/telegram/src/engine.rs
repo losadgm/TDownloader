@@ -12,7 +12,9 @@ use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use crate::api::{ApiError, ApiResult, ChatInfo, ChatKind, History, SignIn, Telegram, patiently};
+use crate::api::{
+    ApiError, ApiResult, CHUNK, ChatInfo, ChatKind, Chunks, History, SignIn, Telegram, patiently,
+};
 use crate::downloads::{DownloadView, Downloads, NewDownload};
 use crate::state::{Settings, State};
 use crate::sync::{Sync, SyncStatus};
@@ -22,6 +24,8 @@ use crate::{lock, recommend};
 const SAMPLE: usize = 50;
 /// Imágenes que se piden de una vez.
 const SHOTS: usize = 8;
+/// Lo que se espera por un trozo suelto.
+const CHUNK_WAIT: Duration = Duration::from_secs(20);
 /// Descanso entre chat y chat al recomendar: una cuenta puede tener cientos.
 const BREATH: Duration = Duration::from_millis(250);
 
@@ -93,6 +97,49 @@ struct Inner<T: Telegram> {
 pub struct Engine<T: Telegram> {
     inner: Arc<Inner<T>>,
     rt: Handle,
+}
+
+/// Un archivo de Telegram del que se leen trozos sueltos.
+pub struct Reader<T: Telegram> {
+    client: Arc<T>,
+    rt: Handle,
+    /// Su chat y su mensaje.
+    place: (i64, i64),
+    /// Abierto, y el trozo que daría ahora.
+    open: Option<(T::Download, u64)>,
+}
+
+impl<T: Telegram> Reader<T> {
+    /// El trozo `n`, de [`CHUNK`] octetos. Espera a que llegue: no vale desde el entorno
+    /// de tokio.
+    pub fn chunk(&mut self, n: u64) -> ApiResult<Vec<u8>> {
+        let rt = self.rt.clone();
+        rt.block_on(async {
+            let late = |_| ApiError::Network("tarda demasiado".into());
+            tokio::time::timeout(CHUNK_WAIT, self.get(n))
+                .await
+                .map_err(late)?
+        })
+    }
+
+    async fn get(&mut self, n: u64) -> ApiResult<Vec<u8>> {
+        let (chat, msg) = self.place;
+        let (mut file, next) = match self.open.take() {
+            Some(open) => open,
+            None => {
+                let mut file = self.client.download(chat, msg, 0).await?;
+                file.seek(0);
+                (file, 0)
+            }
+        };
+        if next != n {
+            file.seek(n * CHUNK);
+        }
+        // Si falla no se vuelve a guardar: la próxima vez se abre de nuevo.
+        let got = file.next().await?.ok_or(ApiError::Gone)?;
+        self.open = Some((file, n + 1));
+        Ok(got)
+    }
 }
 
 impl<T: Telegram> Clone for Engine<T> {
@@ -468,6 +515,16 @@ impl<T: Telegram> Engine<T> {
             lock(&self.inner.shots).retain(|s| !batch.contains(s));
             let answer = msgs.into_iter().map(|m| (chat, m, got.remove(&m)));
             self.emit(Event::Pictures(answer.collect()));
+        }
+    }
+
+    /// Para leer trozos de un archivo sin bajarlo.
+    pub fn reader(&self, chat: i64, msg: i64) -> Reader<T> {
+        Reader {
+            client: self.inner.client.clone(),
+            rt: self.rt.clone(),
+            place: (chat, msg),
+            open: None,
         }
     }
 

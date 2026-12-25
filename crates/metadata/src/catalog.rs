@@ -3,6 +3,8 @@
 //! El catálogo admite pocas consultas, así que van por orden: lo que se ha abierto,
 //! lo que se está viendo y, si sobran, las series que aún no se conocen.
 
+mod verify;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,18 +20,21 @@ use crate::{covers, gcd, sources};
 const NAME: &str = "Grand Comics Database";
 /// Lo que valen las direcciones de las portadas, que caducan.
 const FRESH: Duration = Duration::from_secs(20 * 60);
-/// Con este nombre se guardan los títulos que ha dado el modelo de IA.
+/// Con este nombre se apunta que ya se ha preguntado al modelo de IA.
 const MODEL: &str = "modelo de IA";
 /// Si el modelo no contesta, se deja en paz este tiempo.
 const MODEL_REST: Duration = Duration::from_secs(300);
-/// Consultas que puede necesitar comprobar lo que diga.
-const TO_CHECK: f32 = 4.0;
 const REST: Duration = Duration::from_secs(60);
 const LONGEST_REST: Duration = Duration::from_secs(3600);
 
-/// Con qué nombres puede estar en el catálogo uno que no aparece. `None` si ahora no se
-/// puede saber; vacío, si no lo reconoce.
-pub type Guess = Arc<dyn Fn(&Wanted) -> Option<Vec<String>> + Send + Sync>;
+pub use verify::{Clue, Proof};
+
+/// Qué cree el modelo que es un archivo. `None` si ahora no se puede saber; sin nombres,
+/// si no lo reconoce.
+pub type Guess = Arc<dyn Fn(&Wanted) -> Option<Clue> + Send + Sync>;
+/// Lo que se tiene de un archivo para comprobar qué es. Espera a que llegue; `None` si ya
+/// no se está viendo.
+pub type Witness = Arc<dyn Fn(&Wanted) -> Option<Proof> + Send + Sync>;
 
 pub enum Ask {
     /// Puede haber series nuevas.
@@ -47,8 +52,10 @@ pub enum Ask {
     Open(Wanted),
     /// Ese archivo no es de esa edición.
     Reject(Wanted, i64),
-    /// A quién preguntar por los que no aparecen, si se puede.
+    /// A quién preguntar por los que no se reconocen, si se puede.
     Guess(Option<Guess>),
+    /// De dónde sacar la portada de un archivo.
+    Witness(Witness),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,7 +111,7 @@ pub fn start(
                 nothing: HashSet::new(),
                 guess: None,
                 guess_at: Instant::now(),
-                guessed: HashMap::new(),
+                witness: None,
             };
             if let Err(e) = c.run(&rx) {
                 eprintln!("TDownloader: se dejan de buscar portadas: {e}");
@@ -199,8 +206,7 @@ struct Catalog {
     guess: Option<Guess>,
     /// Desde cuándo se le puede volver a preguntar.
     guess_at: Instant,
-    /// Lo que ha contestado y aún no se ha podido comprobar.
-    guessed: HashMap<String, Vec<String>>,
+    witness: Option<Witness>,
 }
 
 impl Catalog {
@@ -241,6 +247,7 @@ impl Catalog {
                         self.guess = g;
                         self.guess_at = Instant::now();
                     }
+                    Ask::Witness(f) => self.witness = Some(f),
                     Ask::Open(w) => {
                         self.open = Some(w);
                         self.open_at = Instant::now();
@@ -337,7 +344,7 @@ impl Catalog {
             ..Wanted::default()
         };
         let found = self.edition(&w, 0.0).and_then(|e| match e {
-            Some(e) => self.list(&e, &w, 0.0).map(|l| Some((e, l))),
+            Some(e) => self.list(&e, &w, 0.0, true).map(|l| Some((e, l))),
             None => Ok(None),
         });
         let card = match found {
@@ -357,7 +364,6 @@ impl Catalog {
         self.cards.reject_edition(&w, id)?;
         self.cards.ask_again(&w.series, &asked(&w))?;
         self.cards.reject(&w.series, NAME)?;
-        self.cards.reject(&w.series, MODEL)?;
         // La portada también era de esa edición; las demás de la serie se irán
         // sustituyendo al pedirlas.
         let _ = std::fs::remove_file(covers::path(&self.folder, &w));
@@ -370,15 +376,19 @@ impl Catalog {
 
     /// Todo lo de un cómic: edición, número con su contenido y portada.
     fn complete(&mut self, w: &Wanted) -> Result<(), Stop> {
-        let mut edition = self.edition(w, 0.0)?;
-        if edition.is_none() && self.can_guess(w)? && self.budget.left() >= TO_CHECK {
-            edition = self.guess(w, 0.0)?;
-        }
-        if let Some(e) = &edition {
+        let named = self.edition(w, 0.0)?;
+        if let Some(e) = &named {
+            // Lo que dice el nombre se enseña ya, mientras se comprueba.
             self.nothing.remove(w);
-            (self.tell)(Event::Issue(w.clone()));
             if self.cards.issue(e, w)?.is_none() {
-                self.list(e, w, 0.0)?;
+                self.list(e, w, 0.0, true)?;
+            }
+            (self.tell)(Event::Issue(w.clone()));
+        }
+        self.verify(w, named)?;
+        if let Some(e) = &self.cards.edition(w)? {
+            if self.cards.issue(e, w)?.is_none() {
+                self.list(e, w, 0.0, true)?;
             }
             if let Some(i) = self.cards.issue(e, w)?.filter(|i| !i.detailed) {
                 let id = i.id;
@@ -414,7 +424,7 @@ impl Catalog {
             return Ok(true);
         }
         if let Some(e) = self.edition(w, reserve)? {
-            let list = self.list(&e, w, reserve)?;
+            let list = self.list(&e, w, reserve, true)?;
             let known = self.cards.issue(&e, w)?.map(|i| i.id);
             // Una serie entera se representa con su primer número.
             let first = || w.num.is_none().then(|| list.first()).flatten();
@@ -508,6 +518,10 @@ impl Catalog {
         if let Some(e) = self.cards.edition(w)? {
             return Ok(Some(e));
         }
+        // Se ha visto que no era la que decía su nombre.
+        if self.cards.check(w)?.is_some_and(|c| c.edition.is_none()) {
+            return Ok(None);
+        }
         // «24.cbr» no es de la serie «24».
         if w.is_bare() || self.cards.asked(&w.series, &asked(w))? {
             return Ok(None);
@@ -548,60 +562,6 @@ impl Catalog {
         Ok(found)
     }
 
-    /// Si se puede preguntar al modelo por este, que no se ha encontrado.
-    fn can_guess(&self, w: &Wanted) -> tdl_core::Result<bool> {
-        // De una serie hay muchas ediciones, y con solo un número no se sabe de cuál es:
-        // eso lo dice su portada, comparándola con las de internet.
-        Ok(self.guess.is_some()
-            && !w.is_bare()
-            && self.guess_at <= Instant::now()
-            && self.cards.edition(w)?.is_none()
-            && self.cards.rejected_editions(w)?.is_empty()
-            // Al manga ya se le ha puesto nombre.
-            && self.cards.url(&w.series, sources::MANGADEX)?.is_none()
-            && !self.cards.asked(&w.series, MODEL)?)
-    }
-
-    /// Busca la edición con los nombres que diga el modelo. Él solo propone: vale lo
-    /// que esté de verdad en el catálogo, con ese mismo nombre.
-    fn guess(&mut self, w: &Wanted, reserve: f32) -> Result<Option<Edition>, Stop> {
-        let names = match self.guessed.get(&w.series) {
-            Some(n) => n.clone(),
-            None => {
-                let Some(n) = self.guess.as_ref().and_then(|ask| ask(w)) else {
-                    self.guess_at = Instant::now() + MODEL_REST;
-                    return Ok(None);
-                };
-                self.guessed.insert(w.series.clone(), n.clone());
-                n
-            }
-        };
-        let mut found = None;
-        for name in names {
-            if tdl_core::text::key(&name) == w.series {
-                continue;
-            }
-            let all = self.editions(&name, "", reserve)?;
-            if let Some(c) = gcd::best(&all, w, &[]).filter(|c| fits(c, w)) {
-                found = Some((name, c.edition.clone()));
-                break;
-            }
-        }
-        let card = found.as_ref().map(|(name, _)| Card {
-            source: MODEL.into(),
-            title: name.clone(),
-            hidden: true,
-            ..Card::default()
-        });
-        self.cards.save(&w.series, MODEL, card.as_slice())?;
-        self.guessed.remove(&w.series);
-        let Some((_, e)) = found else {
-            return Ok(None);
-        };
-        self.cards.save_edition(w, &e)?;
-        Ok(Some(e))
-    }
-
     fn editions(
         &mut self,
         title: &str,
@@ -618,12 +578,14 @@ impl Catalog {
         Ok(found)
     }
 
-    /// Los números de una edición, con portadas que aún se pueden bajar.
+    /// Los números de una edición, con portadas que aún se pueden bajar. `own`: es la de
+    /// este archivo, y sirven también para los demás de su serie.
     fn list(
         &mut self,
         e: &Edition,
         w: &Wanted,
         reserve: f32,
+        own: bool,
     ) -> Result<Vec<(Issue, String)>, Stop> {
         self.fresh.retain(|_, (at, _)| at.elapsed() < FRESH);
         let has = |list: &[(Issue, String)]| {
@@ -647,7 +609,9 @@ impl Catalog {
         }
         let issues: Vec<Issue> = found.iter().map(|(i, _)| i.clone()).collect();
         self.cards.save_issues(e.id, &issues)?;
-        self.gather(w, &found)?;
+        if own {
+            self.gather(w, &found)?;
+        }
         let (at, list) = self
             .fresh
             .entry(e.id)
@@ -904,12 +868,16 @@ mod tests {
             num: Some(num),
             ..Wanted::default()
         };
+        let clue = |names: &[&str]| Clue {
+            names: names.iter().map(|n| (*n).to_owned()).collect(),
+            ..Clue::default()
+        };
         let log = asked.clone();
         let guess: Guess = Arc::new(move |w| {
             log.lock().unwrap().push(w.title.clone());
             match w.title.as_str() {
-                "Gato" | "Largo" => Some(vec!["No existe".into(), "Blacksad".into()]),
-                "Raro" => Some(vec![]),
+                "Gato" | "Largo" => Some(clue(&["No existe", "Blacksad"])),
+                "Raro" => Some(clue(&[])),
                 _ => None,
             }
         });

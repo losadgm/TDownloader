@@ -16,7 +16,9 @@ use slint::{
 };
 use tdl_core::parser::split_extension;
 use tdl_core::text::{fold, is_vague, words};
-use tdl_core::{Filter, Ideas, Kind, Kinds, Outcome, ResultGroup, Shot, Source, Tier, Wanted};
+use tdl_core::{
+    Filter, Ideas, Kind, Kinds, Outcome, ResultGroup, Shot, Source, Tier, Trust, Wanted,
+};
 use tdl_metadata::catalog::{Ask as Catalog, Event as Told, Guess};
 use tdl_metadata::covers::Pixels;
 use tdl_metadata::{Ask as Cards, Failure as Refused};
@@ -31,6 +33,7 @@ use crate::finder::{Ask, Bundle, Cover, Details, Found, Request, Subject};
 use crate::format::{bytes, count, duration, tidy};
 use crate::hints::{Hint, Hints};
 use crate::identify::Readings;
+use crate::peek::{Peeker, Place, Task};
 use crate::prefs::{MIN_HEIGHT, MIN_WIDTH, Prefs};
 use crate::provider::{Api, Chosen, Effort};
 use crate::research::{Ask as Research, Told as Researched};
@@ -38,6 +41,9 @@ use crate::shelf::Shelf;
 use crate::spend::{self, Meter, Price};
 use crate::theme::{Look, Painter};
 use crate::update::{Ask as Renew, Hub, Told as Renewed};
+
+/// Copias de un cómic que se comparan con la primera.
+const COPIES: usize = 4;
 
 slint::include_modules!();
 
@@ -167,6 +173,14 @@ pub(crate) struct Ui {
     /// Quien busca en internet lo que el catálogo no sabe.
     pub(crate) research: Option<Sender<Research>>,
     readings: Arc<Readings>,
+    /// Quien abre los cómics por dentro.
+    pub(crate) peeker: Option<Peeker>,
+    /// El que está abriendo ahora.
+    peeking: Option<Place>,
+    /// Las demás copias de lo que se ve, para saber si de verdad son el mismo cómic.
+    copies: Vec<Task>,
+    /// Las que se ha visto que son otro.
+    strangers: HashSet<Place>,
     /// Cómo se llama en Telegram lo que se está viendo.
     seen_file: String,
     /// De qué chat es, y cuánto ocupa.
@@ -243,10 +257,32 @@ enum Quest {
     Until(Instant),
 }
 
+/// Cómo se dice lo que se cree una ficha.
+fn verdict(t: Trust) -> (Certainty, &'static str) {
+    match t {
+        Trust::Label => (Certainty::Sure, "Es este: lo dice el propio archivo."),
+        Trust::Cover => (Certainty::Sure, "Es este: su portada es la misma."),
+        Trust::Title => (
+            Certainty::Likely,
+            "Probablemente es este: coincide el título de su portada.",
+        ),
+        Trust::Name => (
+            Certainty::Doubtful,
+            "Puede no ser este: solo coincide el nombre.",
+        ),
+        Trust::Other => (
+            Certainty::Wrong,
+            "Muy probablemente está mal identificado: su portada es otra.",
+        ),
+    }
+}
+
 /// Lo que le falta a una ficha.
 #[derive(Clone, Copy, PartialEq)]
 enum Lacking {
     Nothing,
+    /// Saber si de verdad es ese.
+    Proof,
     Cover,
     Summary,
     Both,
@@ -417,6 +453,10 @@ impl Ui {
             reading: 0,
             research: None,
             readings,
+            peeker: None,
+            peeking: None,
+            copies: Vec::new(),
+            strangers: HashSet::new(),
             seen_file: String::new(),
             seen_source: String::new(),
             looking: None,
@@ -801,14 +841,13 @@ impl Ui {
                     self.details = *details;
                     let cover = &self.details.cover;
                     let coming = self.is_coming(cover.shot);
-                    // Una que ya se sabe que no llega no se espera.
-                    let own = cover.own.clone();
-                    self.readings
-                        .cover(&w, own.filter(|_| cover.shot.is_none() || coming));
-                    if coming {
+                    self.reading = self.reading.saturating_sub(1);
+                    // Una lectura posterior puede traer más.
+                    let settled = !coming && self.peeking.is_none() && self.reading == 0;
+                    self.readings.show(&w, cover.proof.clone(), settled);
+                    if (coming || self.peeking.is_some()) && !cover.posted {
                         self.details.cover.pixels = None;
                     }
-                    self.reading = self.reading.saturating_sub(1);
                     self.research();
                     self.show_card();
                     if self.details.cover.shot.is_some() {
@@ -1111,7 +1150,7 @@ impl Ui {
         let guess = api.map(|api| {
             let (meter, readings) = (self.meter.clone(), self.readings.clone());
             let ask = move |w: &Wanted| match readings.of(&api, &meter, w) {
-                Ok(r) => Some(r.names),
+                Ok(r) => Some(r.into()),
                 Err(e) => {
                     eprintln!("TDownloader: el modelo no ha puesto nombre a un cómic: {e}");
                     None
@@ -1408,6 +1447,12 @@ impl Ui {
             snippet: r.snippet.as_deref().unwrap_or_default().into(),
             warning: if s.incomplete {
                 "Faltan partes".into()
+            } else if s
+                .parts
+                .first()
+                .is_some_and(|p| self.strangers.contains(&(s.chat_id, p.msg_id)))
+            {
+                "Parece otro cómic: su portada es distinta".into()
             } else {
                 SharedString::new()
             },
@@ -1847,6 +1892,8 @@ impl Ui {
         self.app(|a| a.set_account_active(token.is_some()));
         self.tell_catalog(Catalog::Token(token));
         self.offer_guess();
+        let readings = self.readings.clone();
+        self.tell_catalog(Catalog::Witness(Arc::new(move |w| readings.wait(w))));
         self.tell_catalog(Catalog::Enable(self.cards_on));
     }
 
@@ -1989,12 +2036,41 @@ impl Ui {
         let of = subject(r);
         let w = of.wanted.clone();
         let row = r.sources.first().map(|s| self.row(r, s, 0, 0, false));
+        let mut files = r.sources.iter().filter_map(Bundle::of);
+        let mut files = files.by_ref().filter_map(|b| b.files.into_iter().next());
+        let file = files.next();
+        // Las que ocupan lo mismo son el mismo archivo.
+        let main = file.as_ref().map(|f| ((f.chat, f.msg), f.size));
+        let others = files.filter(|f| Kind::of(&f.name).is_comic());
+        let others = others.filter(|f| main.is_some_and(|(_, size)| size != f.size));
+        let others = others.take(COPIES).map(|f| Task {
+            place: (f.chat, f.msg),
+            size: f.size,
+            like: main.map(|(place, _)| place),
+        });
+        let copies: Vec<Task> = others.collect();
         self.seen_file = file_name(r.sources.first()).to_owned();
         self.seen_source = row.map(|r| r.source.into()).unwrap_or_default();
         self.seen = Some(of);
         self.details = Details::default();
         self.reading = 0;
         self.failed = None;
+        self.readings.expect(&w);
+        self.peeking = None;
+        self.copies.clear();
+        if let Some(p) = &self.peeker {
+            p.stop();
+            if let Some(f) = file.filter(|_| self.inside && self.sees_comic()) {
+                let task = Task {
+                    place: (f.chat, f.msg),
+                    size: f.size,
+                    like: None,
+                };
+                self.peeking = Some(task.place);
+                self.copies = copies;
+                p.look(task);
+            }
+        }
         self.ask_card(&w);
         if self.sees_comic() {
             self.quest = Quest::Going;
@@ -2009,13 +2085,34 @@ impl Ui {
         });
     }
 
+    /// Ya se ha mirado por dentro, se haya podido abrir o no.
+    /// `other`: no es el mismo cómic que el que se ve, aunque se llame igual.
+    pub(crate) fn peeked(&mut self, place: Place, other: bool) {
+        let main = self.peeking.take_if(|p| *p == place).is_some();
+        if let Some(next) = self.copies.pop()
+            && let Some(p) = &self.peeker
+        {
+            p.look(next);
+        }
+        if other && self.strangers.insert(place) {
+            self.show_results();
+        }
+        if !main {
+            return;
+        }
+        if let Some(w) = self.seen.as_ref().map(|s| s.wanted.clone()) {
+            self.ask_card(&w);
+            self.read_cover(w);
+        }
+    }
+
     // ---- Lo que el catálogo no sabe.
 
     /// Qué se echa en falta de lo que se está viendo.
     fn lacking(&self) -> Lacking {
         let d = &self.details;
         // La de Telegram puede estar todavía de camino.
-        let coming = self.is_coming(d.cover.shot);
+        let coming = self.is_coming(d.cover.shot) || self.peeking.is_some();
         let cover = d.cover.pixels.is_none();
         // Con solo el nombre todavía no se sabe nada.
         let found = d.found().is_some_and(|f| !f.url.is_empty());
@@ -2026,6 +2123,8 @@ impl Ui {
             (true, true) => Lacking::Both,
             (true, false) => Lacking::Cover,
             (false, true) => Lacking::Summary,
+            // Con su portada delante se puede salir de dudas.
+            (false, false) if d.is_doubtful() && d.find.is_none() => Lacking::Proof,
             (false, false) => Lacking::Nothing,
         }
     }
@@ -2055,7 +2154,9 @@ impl Ui {
         };
         let d = &self.details;
         let began = number(d.edition.as_ref().and_then(|e| e.year));
+        // Si no se está seguro, que lo busque sin ideas previas.
         let known = match (&d.edition, &d.card) {
+            _ if d.is_doubtful() => Vec::new(),
             (Some(e), _) => {
                 let title = d.issue.as_ref().map_or("", |i| i.title.as_str());
                 vec![e.name.as_str(), title, &e.publisher, &began]
@@ -2211,13 +2312,6 @@ impl Ui {
         let known: HashSet<(i64, i64)> = all.iter().map(|a| (a.0, a.1)).collect();
         for (chat, msg, bytes) in all {
             self.arrived.insert((chat, msg));
-            let shot = self.details.cover.shot;
-            if bytes.is_none()
-                && shot.is_some_and(|s| (s.chat, s.msg) == (chat, msg))
-                && let Some(s) = &self.seen
-            {
-                self.readings.cover(&s.wanted, None);
-            }
             keep.extend(bytes.map(|b| (chat, msg, b)));
         }
         let here = |s: &Shot| known.contains(&(s.chat, s.msg));
@@ -2334,7 +2428,8 @@ impl Ui {
         if let Some(p) = &d.cover.pixels {
             card.cover = picture(p);
             card.has_cover = true;
-            card.found_cover = !d.cover.posted;
+            let sure = d.trust.is_some_and(|t| t >= Trust::Cover);
+            card.found_cover = !d.cover.posted && !sure;
         }
         if !self.sees_comic() {
             card.title = self.seen_file.as_str().into();
@@ -2347,6 +2442,7 @@ impl Ui {
         let web = self.web_progress(lacking, looking);
         let progress = match &self.quest {
             _ if !self.cards_on => String::new(),
+            Quest::Going if lacking != Lacking::All => "Comprobando que es este cómic…".into(),
             Quest::Going => "Buscándolo en el catálogo…".into(),
             Quest::Over => String::new(),
             Quest::Until(at) => {
@@ -2361,6 +2457,14 @@ impl Ui {
                 }
             }
         };
+        if let Some(t) = d
+            .trust
+            .filter(|_| found.is_some() || d.edition.is_some() || d.card.is_some())
+        {
+            let (trust, text) = verdict(t);
+            card.trust = trust;
+            card.verdict = text.into();
+        }
         let exhausted = matches!(self.quest, Quest::Until(_)) && !self.has_account();
         let (web, offer) = match web {
             Some((text, offer)) if self.cards_on => (text, offer),
@@ -2457,6 +2561,7 @@ impl Ui {
             Lacking::Cover => "la portada",
             Lacking::Summary => "el argumento",
             Lacking::Both => "ni la portada ni el argumento",
+            Lacking::Proof => "",
         };
         let all = lacking == Lacking::All;
         let name = self.chosen.current().map_or("", Api::name);
@@ -2465,6 +2570,7 @@ impl Ui {
                 Lacking::All => "Buscándolo",
                 Lacking::Cover => "Buscando la portada",
                 Lacking::Summary => "Buscando el argumento",
+                Lacking::Proof => "Comprobando qué cómic es",
                 _ => "Buscando la portada y el argumento",
             };
             return Some((format!("{what} en internet con {name}…"), Offer::None));
@@ -2479,6 +2585,9 @@ impl Ui {
                 Offer::Retry
             };
             return Some((format!("No se ha podido buscar en internet. {why}"), offer));
+        }
+        if lacking == Lacking::Proof {
+            return None;
         }
         if self.details.find.is_some() {
             return Some(if all {

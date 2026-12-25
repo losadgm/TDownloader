@@ -4,6 +4,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::Result;
 use crate::text::key;
+use crate::trust;
 
 /// Una publicación: «Blacksad», de Norma, desde el 2000.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -74,6 +75,15 @@ impl Wanted {
         }
     }
 
+    /// Como se guardan el número y el año: también cuando no se saben.
+    pub(crate) fn num_key(&self) -> i64 {
+        self.num.map_or(-1, i64::from)
+    }
+
+    pub(crate) fn year_key(&self) -> u32 {
+        self.year.unwrap_or(0)
+    }
+
     /// Su nombre es solo un número: por él no se puede saber de qué serie es.
     pub fn is_bare(&self) -> bool {
         self.series.contains('@')
@@ -96,10 +106,6 @@ pub(crate) const TABLES: &str = "
       artists TEXT NOT NULL DEFAULT '', characters TEXT NOT NULL DEFAULT '');
     CREATE INDEX issues_edition ON issues(edition, num);";
 
-fn year_key(w: &Wanted) -> u32 {
-    w.year.unwrap_or(0)
-}
-
 /// El número con el que se ordena: «12», «012», «12a».
 fn leading(number: &str) -> Option<u32> {
     let digits = number.trim_start_matches(|c: char| !c.is_ascii_digit());
@@ -109,13 +115,21 @@ fn leading(number: &str) -> Option<u32> {
     digits[..end].parse().ok()
 }
 
+/// La comprobada para ese archivo y, si no se ha comprobado, la de su serie.
 pub(crate) fn edition(conn: &Connection, w: &Wanted) -> Result<Option<Edition>> {
+    let check = trust::check(conn, w)?;
+    if check.is_some_and(|c| c.edition.is_none()) {
+        return Ok(None);
+    }
+    let id = check.and_then(|c| c.edition);
     Ok(conn
         .prepare_cached(
             "SELECT id, name, publisher, began, language, issues FROM editions
-             WHERE title_key = ?1 AND year = ?2 AND rejected = 0 LIMIT 1",
+             WHERE title_key = ?1 AND year = ?2
+               AND (id = ?3 OR ?3 IS NULL AND rejected = 0)
+             ORDER BY main DESC LIMIT 1",
         )?
-        .query_row(params![w.series, year_key(w)], |r| {
+        .query_row(params![w.series, w.year_key(), id], |r| {
             Ok(Edition {
                 id: r.get(0)?,
                 name: r.get(1)?,
@@ -153,6 +167,16 @@ fn read(r: &Row) -> rusqlite::Result<Issue> {
 pub(crate) fn issue(conn: &Connection, e: &Edition, w: &Wanted) -> Result<Option<Issue>> {
     let columns =
         "id, number, title, date, pages, isbn, detailed, summary, writers, artists, characters";
+    if let Some(id) = trust::check(conn, w)?.and_then(|c| c.issue) {
+        let sql = format!("SELECT {columns} FROM issues WHERE id = ?1 AND edition = ?2");
+        let one = conn
+            .prepare_cached(&sql)?
+            .query_row([id, e.id], read)
+            .optional()?;
+        if one.is_some() {
+            return Ok(one);
+        }
+    }
     if w.num.is_none() && e.issues > 1 {
         let sql =
             format!("SELECT {columns} FROM issues WHERE edition = ?1 AND title <> '' ORDER BY id");
@@ -181,8 +205,17 @@ pub(crate) fn save_edition(conn: &Connection, w: &Wanted, e: &Edition) -> Result
         "INSERT OR IGNORE INTO editions(title_key, year, id, name, publisher, began, language, issues)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
-            w.series, year_key(w), e.id, e.name, e.publisher, e.year, e.language, e.issues
+            w.series, w.year_key(), e.id, e.name, e.publisher, e.year, e.language, e.issues
         ],
+    )?;
+    Ok(())
+}
+
+/// Pasa a ser la de su serie: se ha comprobado con un archivo, y las otras no.
+pub(crate) fn prefer(conn: &Connection, w: &Wanted, id: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE editions SET main = (id = ?3) WHERE title_key = ?1 AND year = ?2",
+        params![w.series, w.year_key(), id],
     )?;
     Ok(())
 }
@@ -193,14 +226,14 @@ pub(crate) fn rejected(conn: &Connection, w: &Wanted) -> Result<Vec<i64>> {
         .prepare_cached(
             "SELECT id FROM editions WHERE title_key = ?1 AND year = ?2 AND rejected = 1",
         )?
-        .query_map(params![w.series, year_key(w)], |r| r.get(0))?
+        .query_map(params![w.series, w.year_key()], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
 }
 
 pub(crate) fn reject(conn: &Connection, w: &Wanted, id: i64) -> Result<()> {
     conn.execute(
         "UPDATE editions SET rejected = 1 WHERE title_key = ?1 AND year = ?2 AND id = ?3",
-        params![w.series, year_key(w), id],
+        params![w.series, w.year_key(), id],
     )?;
     Ok(())
 }

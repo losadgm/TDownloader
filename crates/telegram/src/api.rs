@@ -94,6 +94,8 @@ pub fn is_channel(chat: i64) -> bool {
 pub trait Chunks: Send {
     /// El siguiente trozo, o `None` al terminar.
     fn next(&mut self) -> impl Future<Output = ApiResult<Option<Vec<u8>>>> + Send;
+    /// Sigue desde otro sitio, múltiplo de [`CHUNK`], pidiendo solo lo justo.
+    fn seek(&mut self, offset: u64);
 }
 
 /// Las descargas se reanudan siempre en un múltiplo de este tamaño.

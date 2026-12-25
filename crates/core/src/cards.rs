@@ -9,6 +9,7 @@ use crate::finds::{self, Find};
 use crate::issues::{self, Edition, Issue, Wanted};
 use crate::store::{COMIC, open_connection, text_tokens};
 use crate::text::key;
+use crate::trust::{self, Check, Trust};
 use crate::{Result, parser};
 
 /// Lo que una fuente dice de una serie.
@@ -263,6 +264,24 @@ impl Cards {
         issues::save_edition(&self.conn, w, e)
     }
 
+    /// Lo que salió de comprobar un archivo, si ya se hizo.
+    pub fn check(&self, w: &Wanted) -> Result<Option<Check>> {
+        trust::check(&self.conn, w)
+    }
+
+    /// Guarda lo comprobado. `edition` ha de estar guardada.
+    pub fn save_check(&self, w: &Wanted, c: &Check) -> Result<()> {
+        trust::save(&self.conn, w, c)?;
+        match c.edition {
+            Some(id) if c.trust >= Trust::Cover => issues::prefer(&self.conn, w, id),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn forget_check(&self, w: &Wanted) -> Result<()> {
+        trust::forget(&self.conn, w)
+    }
+
     pub fn save_issues(&mut self, edition: i64, all: &[Issue]) -> Result<()> {
         issues::save_issues(&mut self.conn, edition, all)
     }
@@ -273,6 +292,7 @@ impl Cards {
 
     /// Esa edición no es la del archivo. Se podrá buscar otra.
     pub fn reject_edition(&self, w: &Wanted, id: i64) -> Result<()> {
+        trust::forget(&self.conn, w)?;
         issues::reject(&self.conn, w, id)
     }
 

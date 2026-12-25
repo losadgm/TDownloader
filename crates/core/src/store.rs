@@ -12,7 +12,7 @@ use crate::parser::{self, ParsedName, Range};
 use crate::text::{index_tokens, stem};
 use crate::{Error, Result, links};
 
-const SCHEMA: i64 = 10;
+const SCHEMA: i64 = 11;
 
 /// Hasta dónde llega el texto que encabeza una tanda de archivos.
 const HEADER_WINDOW: i64 = 120;
@@ -227,7 +227,7 @@ impl Store {
             tx.pragma_update(None, "user_version", 8)?;
             tx.commit()?;
         }
-        if version < SCHEMA {
+        if version < 10 {
             // Los nombres se entienden mejor, y se apunta de qué tipo es cada archivo.
             let tx = conn.transaction()?;
             tx.execute_batch(
@@ -245,6 +245,13 @@ impl Store {
                     [],
                 )?;
             }
+            tx.pragma_update(None, "user_version", 10)?;
+            tx.commit()?;
+        }
+        if version < SCHEMA {
+            // Se apunta hasta qué punto se cree lo que dice cada ficha.
+            let tx = conn.transaction()?;
+            tx.execute_batch(crate::trust::TABLES)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
         }
