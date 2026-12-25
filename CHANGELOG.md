@@ -1,6 +1,6 @@
 # Novedades
 
-## Sin publicar
+## 0.5.0
 
 - Se elige de qué se recomiendan chats: cómics, libros, vídeos, música o cualquier archivo.
 - También con palabras: `batman -anime` busca en tus chats los que tienen archivos de lo
