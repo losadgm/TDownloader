@@ -111,8 +111,9 @@ La ficha dice cuánto hay que creerla:
 Si de un cómic hay varias copias, se comparan también entre sí. La que tenga otra portada
 queda marcada como otro cómic.
 
-No se puede mirar dentro de los enlaces, los archivos con contraseña ni los 7z. Lo leído
-queda en la carpeta de datos, en `portadas`, y no se vuelve a pedir.
+No se puede mirar dentro de los enlaces, los archivos con contraseña ni los 7z. De algunos RAR
+compactos antiguos solo se saca la primera página. Lo leído queda en la carpeta de datos, en
+`portadas`, y no se vuelve a pedir.
 
 Al pulsar un cómic se ve qué número es exactamente, con su portada, fecha, páginas,
 autores y personajes. Lo da [Grand Comics Database](https://www.comics.org/), que

@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use crate::covers;
 use crate::inside::{Inside, Label};
 
+/// Lo que mide de ancho y de alto una página, por lo menos: menos es una miniatura.
+const LEAST: u32 = 200;
 /// Se tiene que poder leer la letra pequeña de los créditos.
 const SIZE: (u32, u32) = (1000, 1500);
 
@@ -37,6 +39,9 @@ pub fn save(folder: &Path, chat: i64, msg: i64, inside: &Inside) -> Result<()> {
         };
         // Una portada desplegada lleva la de delante a la derecha.
         let (w, h) = (image.width(), image.height());
+        if w.min(h) < LEAST {
+            continue;
+        }
         if pages == 0 && w * 10 > h * 11 {
             image = image.crop_imm(w / 2, 0, w - w / 2, h);
         }
@@ -125,7 +130,12 @@ mod tests {
             ..Label::default()
         };
         let inside = Inside {
-            pages: vec![image(3000, 2000), b"rota".to_vec(), image(400, 600)],
+            pages: vec![
+                image(80, 120),
+                image(3000, 2000),
+                b"rota".to_vec(),
+                image(400, 600),
+            ],
             label: Some(label.clone()),
         };
         save(&folder, -5, 7, &inside).unwrap();

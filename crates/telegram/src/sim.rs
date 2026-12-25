@@ -426,14 +426,14 @@ const DEMO_NEWS: i64 = -1001;
 
 /// Una portada distinta para cada mensaje: cuadros de un color.
 pub fn poster(msg: i64) -> Vec<u8> {
-    let (w, h) = (120_u32, 180_u32);
+    let (w, h) = (240_u32, 360_u32);
     let base = [
         60 + msg * 37 % 180,
         60 + msg * 71 % 180,
         60 + msg * 113 % 180,
     ];
     let shade = |x: u32, y: u32| {
-        let cell = i64::from(y / 30 * 4 + x / 30) + msg * 24;
+        let cell = i64::from(y / 60 * 4 + x / 60) + msg * 24;
         2 + (cell
             .wrapping_mul(0x9e37_79b9_7f4a_7c15_u64 as i64)
             .rotate_left(9)

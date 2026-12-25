@@ -62,7 +62,11 @@ pub(super) fn look(w: &mut Window) -> Result<Inside> {
         match what(name) {
             What::Nothing => {}
             What::Label => inside.label = all.extract_to_vec(i).ok().and_then(|x| label(&x)),
-            What::Page => found.extend(all.extract_to_vec(i).ok().map(|p| (order(name), p))),
+            What::Page => {
+                let page = all.extract_to_vec(i).ok();
+                let page = page.filter(|p| p.len() as u64 > SMALL);
+                found.extend(page.map(|p| (order(name), p)));
+            }
         }
     }
     found.sort_by(|a, b| a.0.cmp(&b.0));
@@ -128,7 +132,7 @@ fn block5(b: &[u8]) -> Option<Block> {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{Spy, page, spy};
-    use super::super::{Bytes, CHUNK, look};
+    use super::super::{Bytes, CHUNK, Trouble, look};
 
     /// Escribe un RAR 4 sin comprimir.
     fn rar(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
@@ -187,6 +191,17 @@ mod tests {
         assert!(inside.pages[2] == page(3, 410, 800_000));
         let asked = from.asked.len() as u64;
         assert!(asked <= 6 && whole > 40, "{asked} de {whole}");
+    }
+
+    /// De los compactos antiguos solo se abre el primer archivo, y puede ser una miniatura.
+    #[test]
+    fn una_miniatura_no_es_la_portada() {
+        let small = ("0.jpg", page(9, 20, 0));
+        let mut from = spy(rar(&[small.clone(), ("1.jpg", page(1, 410, 30_000))]));
+        let inside = look(&mut from).unwrap();
+        assert!(inside.pages == [page(1, 410, 30_000)]);
+        let alone = look(&mut spy(rar(&[small])));
+        assert!(matches!(alone, Err(Trouble::Closed)));
     }
 
     #[test]
