@@ -1,5 +1,11 @@
 # Novedades
 
+## Sin publicar
+
+- Se elige de qué se recomiendan chats: cómics, libros, vídeos, música o cualquier archivo.
+- También con palabras: `batman -anime` busca en tus chats los que tienen archivos de lo
+  primero, sin contar lo segundo, y dice cuántos hay en cada uno.
+
 ## 0.4.0
 
 - Los cómics se identifican por lo que llevan dentro, y no solo por su nombre. Al abrir la

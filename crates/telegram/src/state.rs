@@ -9,6 +9,7 @@ use tdl_core::Kinds;
 
 use crate::api::ChatInfo;
 use crate::downloads::{DownloadState, Entry};
+use crate::recommend::Scores;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -56,8 +57,12 @@ impl State {
                id INTEGER PRIMARY KEY, chat INTEGER NOT NULL, msg INTEGER NOT NULL,
                name TEXT NOT NULL, size INTEGER NOT NULL, path TEXT NOT NULL,
                state INTEGER NOT NULL, error TEXT NOT NULL DEFAULT '');
-             CREATE TABLE IF NOT EXISTS scores(
-               chat INTEGER PRIMARY KEY, score REAL NOT NULL, at INTEGER NOT NULL);",
+             -- Solo decía si había cómics.
+             DROP TABLE IF EXISTS scores;
+             CREATE TABLE IF NOT EXISTS tastes(
+               chat INTEGER PRIMARY KEY, comics REAL NOT NULL, books REAL NOT NULL,
+               videos REAL NOT NULL, music REAL NOT NULL, whole REAL NOT NULL,
+               at INTEGER NOT NULL);",
         )?;
         Ok(Self { conn })
     }
@@ -113,19 +118,26 @@ impl State {
 
     // ---- Recomendaciones ya calculadas: mirar cada chat cuesta una petición.
 
-    pub fn score(&self, chat: i64) -> Result<Option<f32>> {
+    pub fn scores(&self, chat: i64) -> Result<Option<Scores>> {
         self.conn
             .prepare_cached(
-                "SELECT score FROM scores WHERE chat = ?1 AND at > unixepoch() - 7 * 86400",
+                "SELECT comics, books, videos, music, whole FROM tastes
+                 WHERE chat = ?1 AND at > unixepoch() - 7 * 86400",
             )?
-            .query_row([chat], |r| r.get(0))
+            .query_row([chat], |r| {
+                let all = [r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?];
+                Ok(Scores(all))
+            })
             .optional()
     }
 
-    pub fn save_score(&self, chat: i64, score: f32) -> Result<()> {
+    pub fn save_scores(&self, chat: i64, scores: Scores) -> Result<()> {
+        let [comics, books, videos, music, whole] = scores.0;
         self.conn
-            .prepare_cached("INSERT OR REPLACE INTO scores VALUES(?1, ?2, unixepoch())")?
-            .execute(params![chat, score])?;
+            .prepare_cached(
+                "INSERT OR REPLACE INTO tastes VALUES(?1, ?2, ?3, ?4, ?5, ?6, unixepoch())",
+            )?
+            .execute(params![chat, comics, books, videos, music, whole])?;
         Ok(())
     }
 

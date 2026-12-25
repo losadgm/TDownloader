@@ -24,6 +24,17 @@ está en el llavero del sistema o, si no hay, en un archivo que solo puede leer 
 usuario. Al cerrar sesión se borra. De los chats que no permiten guardar su contenido no
 se descarga nada.
 
+## Qué chats se recomiendan
+
+En «Chats», los filtros eligen de qué: cómics, libros, vídeos, música o cualquier archivo.
+Para saberlo se mira el nombre de cada chat, cuántos archivos tiene de cada clase y cómo se
+llaman los 50 últimos; se vuelve a mirar a la semana. Solo salen chats en los que ya estás.
+
+Con palabras, «Recomendar» busca en Telegram qué chats tienen archivos que las lleven, y
+cuántos: `batman -anime` pide unos y quita los otros. Se miran primero los que más prometen,
+hasta 60 consultas, y de cada chat se cuentan como mucho 100 archivos de cada clase. Al elegir
+un chat de vídeos o de música, el buscador empieza a enseñar también ese tipo de archivo.
+
 ## Qué se busca y se descarga
 
 El botón de la derecha, sobre la lista, elige los tipos de archivo: lectura, comprimidos,

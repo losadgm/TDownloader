@@ -9,8 +9,8 @@ use std::time::Duration;
 use tdl_core::{FileInfo, Kind, Message, Picture};
 
 use crate::api::{
-    ApiError, ApiResult, CHUNK, ChatInfo, ChatKind, Chunks, History, Page, SignIn, Telegram,
-    Update, is_channel,
+    ApiError, ApiResult, CHUNK, ChatInfo, ChatKind, Chunks, Counts, History, Matches, Page, Shelf,
+    SignIn, Telegram, Update, is_channel,
 };
 use crate::lock;
 use crate::real::Credentials;
@@ -286,6 +286,15 @@ impl Chunks for SimDownload {
     }
 }
 
+fn shelf(m: &Message) -> Option<Shelf> {
+    Some(match Kind::of(&m.file.as_ref()?.name) {
+        Kind::Image => return None,
+        Kind::Video => Shelf::Videos,
+        Kind::Audio => Shelf::Music,
+        _ => Shelf::Documents,
+    })
+}
+
 impl Telegram for Sim {
     type Download = SimDownload;
 
@@ -370,6 +379,45 @@ impl Telegram for Sim {
             next,
             total,
         })
+    }
+
+    async fn counts(&self, chat: i64) -> ApiResult<Counts> {
+        self.request().await?;
+        let chats = lock(&self.chats);
+        let c = chats.iter().find(|c| c.info.id == chat);
+        let mut n = Counts::default();
+        for m in &c.ok_or(ApiError::Gone)?.messages {
+            match shelf(m) {
+                Some(Shelf::Documents) => n.documents += 1,
+                Some(Shelf::Videos) => n.videos += 1,
+                Some(Shelf::Music) => n.music += 1,
+                None => n.photos += u64::from(m.picture.is_some()),
+            }
+        }
+        Ok(n)
+    }
+
+    async fn find(&self, chat: Option<i64>, words: &str, on: Shelf) -> ApiResult<Matches> {
+        self.request().await?;
+        let words = tdl_core::text::fold(words);
+        let has = |m: &Message| {
+            let name = m.file.as_ref().map_or("", |f| f.name.as_str());
+            let text = tdl_core::text::fold(&format!("{name} {}", m.text));
+            words.split_whitespace().all(|w| text.contains(w))
+        };
+        let chats = lock(&self.chats);
+        let asked = chats
+            .iter()
+            .filter(|c| chat.is_none_or(|id| c.info.id == id));
+        let mut files: Vec<(i64, Message)> = asked
+            .flat_map(|c| c.messages.iter().map(|m| (c.info.id, m)))
+            .filter(|(_, m)| shelf(m) == Some(on) && has(m))
+            .map(|(id, m)| (id, m.clone()))
+            .collect();
+        files.sort_by_key(|(_, m)| -m.date);
+        let more = files.len() > 100;
+        files.truncate(100);
+        Ok(Matches { files, more })
     }
 
     async fn messages(&self, chat: i64, ids: &[i64]) -> ApiResult<Vec<Message>> {
@@ -649,6 +697,19 @@ fn demo_chats() -> Vec<(ChatInfo, Vec<Message>)> {
             "Libros técnicos",
             Channel,
             &["Aprende Rust.pdf", "Redes.epub"][..],
+        ),
+        (
+            -1009,
+            "Cine clásico",
+            Channel,
+            &[
+                "Metrópolis (1927).mp4",
+                "El gabinete del doctor Caligari (1920).mp4",
+                "Nosferatu (1922).mp4",
+                "Batman (1943).mp4",
+                "Viaje a la Luna (1902).mp4",
+                "El maquinista de la General (1926).mp4",
+            ][..],
         ),
     ] {
         let mut b = Builder::default();

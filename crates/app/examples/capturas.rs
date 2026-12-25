@@ -203,7 +203,7 @@ async fn switches(app: &App, expected: &[bool]) {
     sleep(300).await;
     let image = app.window().take_snapshot().expect("captura");
     let on = |i: usize| {
-        let (x, y) = (727, 259 + 65 * i);
+        let (x, y) = (727, 353 + 65 * i);
         let p = image.as_slice()[y * image.width() as usize + x];
         // Encendido, ahí está el color de realce; apagado, el botón blanco.
         p.r.abs_diff(p.b) > 40
@@ -212,6 +212,62 @@ async fn switches(app: &App, expected: &[bool]) {
     let real: Vec<bool> = app.get_chats().iter().map(|c| c.selected).collect();
     assert_eq!(real, expected, "lo elegido");
     assert_eq!(seen, expected, "lo que se ve");
+}
+
+/// Qué chats se recomiendan, según lo que se busque y con qué palabras.
+async fn tastes(app: &App, out: &Path) {
+    let titles = || -> Vec<String> {
+        let all = app.get_chats();
+        all.iter().map(|c| c.title.to_string()).collect()
+    };
+    app.set_view(View::Chats);
+    app.invoke_set_chats_all(false);
+    app.invoke_set_taste(3);
+    assert_eq!(titles(), ["Música libre"]);
+    app.invoke_set_taste(2);
+    assert_eq!(titles(), ["Cine clásico"]);
+    sleep(200).await;
+    save(app, out, "11-videos");
+    // Al elegirlo, el buscador enseña también los vídeos.
+    let videos = || app.get_kinds().row_data(3).unwrap().on;
+    assert!(!videos());
+    app.invoke_select_chat(app.get_chats().row_data(0).unwrap().key, true);
+    assert!(videos());
+
+    app.invoke_set_taste(0);
+    let all = titles().len();
+    // Escrito en la casilla y con el botón.
+    click(app, 420.0, 241.0);
+    write(app, "batman -anime");
+    click(app, 720.0, 241.0);
+    assert!(app.get_hunting());
+    until(app, "chats con esas palabras", || !app.get_hunting()).await;
+    sleep(200).await;
+    save(app, out, "11b-palabras");
+    let first = app.get_chats().row_data(0).unwrap();
+    assert!(first.kind.contains("con «batman»"), "{}", first.kind);
+    assert!(titles().len() < all && !titles().contains(&"Manga y anime".into()));
+    // Las mismas palabras, en los vídeos.
+    app.invoke_set_taste(2);
+    until(app, "vídeos con esas palabras", || !app.get_hunting()).await;
+    assert_eq!(titles(), ["Cine clásico"]);
+    app.invoke_set_taste(3);
+    until(app, "música con esas palabras", || !app.get_hunting()).await;
+    assert!(titles().is_empty());
+    sleep(200).await;
+    save(app, out, "11c-ninguno");
+    // Al volver siguen puestas; al borrarlas, sale todo otra vez.
+    app.invoke_set_taste(0);
+    app.set_view(View::Search);
+    sleep(100).await;
+    app.set_view(View::Chats);
+    sleep(100).await;
+    assert_eq!(app.get_chats_words(), "batman -anime");
+    click(app, 420.0, 241.0);
+    write(app, &"\u{8}".repeat(13));
+    assert_eq!(titles().len(), all);
+    app.invoke_toggle_kind(3);
+    app.set_view(View::Search);
 }
 
 /// Lo que ocupa de alto una fila.
@@ -272,7 +328,11 @@ async fn catalogue(app: &App, out: &Path) {
     app.invoke_pick(picks.row_data(1).unwrap().key);
     until(app, "catálogo de dos chats", || app.get_note() != one).await;
     app.invoke_pick_none();
-    until(app, "catálogo entero otra vez", || app.get_note() == note).await;
+    // Puede haber llegado algo nuevo entretanto.
+    until(app, "catálogo entero otra vez", || {
+        all.row_count().abs_diff(long) < long / 20
+    })
+    .await;
 }
 
 /// Un internet que solo sabe de unos pocos cómics.
@@ -985,14 +1045,14 @@ async fn tour(app: App, out: PathBuf) {
     app.invoke_select_chat(first.clone(), true);
     switches(&app, &[true, false, false, false]).await;
     // Pulsados con el ratón, que es como se estropeaban.
-    click(&app, 740.0, 259.0);
-    click(&app, 740.0, 389.0);
+    click(&app, 740.0, 353.0);
+    click(&app, 740.0, 483.0);
     switches(&app, &[false, false, true, false]).await;
     app.invoke_select_all_chats();
     switches(&app, &[true; 4]).await;
     app.invoke_select_all_chats();
     switches(&app, &[false, false, true, false]).await;
-    click(&app, 740.0, 389.0);
+    click(&app, 740.0, 483.0);
     app.invoke_select_chat(first, true);
     switches(&app, &[true, false, false, false]).await;
     let total = app.get_chats().row_count() as i32;
@@ -1108,6 +1168,7 @@ async fn tour(app: App, out: PathBuf) {
     save(&app, &out, "10-filtro");
     app.invoke_pick_none();
     layout(&app, &out).await;
+    tastes(&app, &out).await;
     looks(&app, &out).await;
     updates(&app, &out).await;
     slint::quit_event_loop().unwrap();
@@ -1155,7 +1216,7 @@ fn main() {
     assert!(
         saved.contains("ancho = 1180\n")
             && saved.contains("panel_ancho = 390\nfichas = no\ntipos = 3\n")
-            && saved.contains("apariencia = sistema\npistas = no\n"),
+            && saved.contains("apariencia = sistema\nrecomendar = comics\npistas = no\n"),
         "{saved}"
     );
     println!("recorrido completo");

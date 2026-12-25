@@ -13,12 +13,14 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crate::api::{
-    ApiError, ApiResult, CHUNK, ChatInfo, ChatKind, Chunks, History, SignIn, Telegram, patiently,
+    ApiError, ApiResult, CHUNK, ChatInfo, ChatKind, Chunks, History, Shelf, SignIn, Telegram,
+    patiently,
 };
 use crate::downloads::{DownloadView, Downloads, NewDownload};
+use crate::lock;
+use crate::recommend::{self, Query, Scores, Taste};
 use crate::state::{Settings, State};
 use crate::sync::{Sync, SyncStatus};
-use crate::{lock, recommend};
 
 /// Archivos recientes que se miran para recomendar un chat.
 const SAMPLE: usize = 50;
@@ -28,6 +30,8 @@ const SHOTS: usize = 8;
 const CHUNK_WAIT: Duration = Duration::from_secs(20);
 /// Descanso entre chat y chat al recomendar: una cuenta puede tener cientos.
 const BREATH: Duration = Duration::from_millis(250);
+/// Preguntas a Telegram, como mucho, para buscar unas palabras chat por chat.
+const HUNTED: usize = 60;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Login {
@@ -46,14 +50,31 @@ pub enum Login {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatRow {
     pub info: ChatInfo,
-    pub score: f32,
+    pub scores: Scores,
     pub selected: bool,
 }
 
 impl ChatRow {
-    pub fn recommended(&self) -> bool {
-        self.score >= recommend::RECOMMENDED
+    pub fn recommended(&self, t: Taste) -> bool {
+        self.scores.of(t) >= recommend::RECOMMENDED
     }
+}
+
+/// Los archivos de un chat que tienen las palabras que se buscan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Hit {
+    pub files: usize,
+    /// Hay más: solo se cuentan los primeros.
+    pub more: bool,
+}
+
+/// Lo que se lleva encontrado en los chats con [`Engine::hunt`].
+#[derive(Debug, Clone, Default)]
+pub struct Hunt {
+    /// El número que dio [`Engine::hunt`].
+    pub turn: u64,
+    pub hits: HashMap<i64, Hit>,
+    pub busy: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +86,7 @@ pub enum Event {
         rows: Vec<ChatRow>,
         analysing: bool,
     },
+    Hunt(Hunt),
     Sync(SyncStatus),
     /// Llegaron mensajes nuevos: conviene repetir la búsqueda visible.
     Changed,
@@ -90,6 +112,8 @@ struct Inner<T: Telegram> {
     /// Imágenes por pedir: chat y mensaje.
     shots: Mutex<Vec<(i64, i64)>>,
     look: Notify,
+    /// La búsqueda en marcha, y cuántas van.
+    hunt: Mutex<(u64, Option<JoinHandle<()>>)>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     sink: Sink,
 }
@@ -197,6 +221,7 @@ impl<T: Telegram> Engine<T> {
                 analysing: AtomicBool::new(false),
                 shots: Mutex::default(),
                 look: Notify::new(),
+                hunt: Mutex::default(),
                 tasks: Mutex::default(),
                 sink,
             }),
@@ -283,6 +308,7 @@ impl<T: Telegram> Engine<T> {
         for t in lock(&self.inner.tasks).drain(..) {
             t.abort();
         }
+        self.stop_hunt();
         self.inner.downloads.pause(None);
         lock(&self.inner.sync.live).clear();
         lock(&self.inner.chats).clear();
@@ -342,15 +368,15 @@ impl<T: Telegram> Engine<T> {
             .into_iter()
             .map(|(id, _)| id)
             .collect();
-        let known: HashMap<i64, f32> = {
+        let known: HashMap<i64, Scores> = {
             let state = lock(&self.inner.state);
-            let score = |i: &ChatInfo| Some((i.id, state.score(i.id).ok()??));
-            infos.iter().filter_map(score).collect()
+            let scores = |i: &ChatInfo| Some((i.id, state.scores(i.id).ok()??));
+            infos.iter().filter_map(scores).collect()
         };
         let rows = infos.into_iter().map(|info| ChatRow {
-            score: match known.get(&info.id) {
+            scores: match known.get(&info.id) {
                 Some(s) => *s,
-                None => recommend::score(&info.title, None),
+                None => Scores::new(&info.title, None),
             },
             selected: selected.contains(&info.id),
             info,
@@ -361,7 +387,14 @@ impl<T: Telegram> Engine<T> {
         let mut order: Vec<(i64, String, ChatKind, f32)> = lock(&self.inner.chats)
             .iter()
             .filter(|r| !known.contains_key(&r.info.id))
-            .map(|r| (r.info.id, r.info.title.clone(), r.info.kind, r.score))
+            .map(|r| {
+                (
+                    r.info.id,
+                    r.info.title.clone(),
+                    r.info.kind,
+                    r.scores.of(Taste::Any),
+                )
+            })
             .collect();
         // Los prometedores primero; en los privados rara vez hay un archivo de cómics.
         order.sort_by(|a, b| {
@@ -369,16 +402,22 @@ impl<T: Telegram> Engine<T> {
                 .then((a.2 == ChatKind::Private).cmp(&(b.2 == ChatKind::Private)))
         });
         for (id, title, ..) in order {
-            let page = patiently(
-                || self.inner.client.history(id, History::Files, None, SAMPLE),
-                |_| {},
-            )
-            .await;
-            let Ok(page) = page else { continue };
-            let score = recommend::score(&title, Some(&page.messages));
-            let _ = lock(&self.inner.state).save_score(id, score);
+            let client = &self.inner.client;
+            let Ok(counts) = patiently(|| client.counts(id), |_| {}).await else {
+                continue;
+            };
+            let mut sample = Vec::new();
+            if counts.documents > 0 {
+                let ask = || client.history(id, History::Files, None, SAMPLE);
+                let Ok(page) = patiently(ask, |_| {}).await else {
+                    continue;
+                };
+                sample = page.messages;
+            }
+            let scores = Scores::new(&title, Some((&counts, &sample)));
+            let _ = lock(&self.inner.state).save_scores(id, scores);
             if let Some(r) = lock(&self.inner.chats).iter_mut().find(|r| r.info.id == id) {
-                r.score = score;
+                r.scores = scores;
             }
             self.publish_chats(true);
             tokio::time::sleep(BREATH).await;
@@ -398,6 +437,120 @@ impl<T: Telegram> Engine<T> {
             rows: chats.to_vec(),
             analysing: self.inner.analysing.load(Relaxed),
         });
+    }
+
+    /// Busca en qué chats hay archivos con esas palabras. Lo va contando con
+    /// [`Event::Hunt`], y sustituye a la búsqueda anterior.
+    pub fn hunt(&self, query: Query, taste: Taste) -> u64 {
+        let mut hunt = lock(&self.inner.hunt);
+        if let Some(old) = hunt.1.take() {
+            old.abort();
+        }
+        hunt.0 += 1;
+        let (e, turn) = (self.clone(), hunt.0);
+        hunt.1 = Some(
+            self.rt
+                .spawn(async move { e.track(turn, query, taste).await }),
+        );
+        turn
+    }
+
+    pub fn stop_hunt(&self) {
+        if let Some(old) = lock(&self.inner.hunt).1.take() {
+            old.abort();
+        }
+    }
+
+    async fn track(&self, turn: u64, query: Query, taste: Taste) {
+        let mut found = Hunt {
+            turn,
+            busy: true,
+            ..Default::default()
+        };
+        // De una vez en toda la cuenta: enseguida se ve algo, pero solo lo último.
+        let mut answers = 0;
+        let mut trouble = None;
+        for shelf in taste.shelves() {
+            match self.look_for(None, &query, taste, *shelf).await {
+                Ok(some) => {
+                    answers += 1;
+                    for (chat, hit) in some {
+                        let all = found.hits.entry(chat).or_default();
+                        all.files += hit.files;
+                        all.more |= hit.more;
+                    }
+                }
+                Err(err) => trouble = Some(err),
+            }
+        }
+        self.emit(Event::Hunt(found.clone()));
+
+        // Y luego en cada chat, que es como se sabe cuántos hay.
+        let mut order: Vec<(i64, usize, f32)> = lock(&self.inner.chats)
+            .iter()
+            .filter(|r| !query.rejects(&r.info.title))
+            .map(|r| {
+                let files = found.hits.get(&r.info.id).map_or(0, |h| h.files);
+                (r.info.id, files, r.scores.of(taste))
+            })
+            .filter(|(_, files, score)| *files > 0 || *score >= recommend::RECOMMENDED)
+            .collect();
+        order.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.total_cmp(&a.2)));
+        for (chat, ..) in order.into_iter().take(HUNTED / taste.shelves().len()) {
+            let mut all = Hit::default();
+            let mut whole = true;
+            for shelf in taste.shelves() {
+                tokio::time::sleep(BREATH).await;
+                match self.look_for(Some(chat), &query, taste, *shelf).await {
+                    Ok(some) => {
+                        answers += 1;
+                        if let Some(hit) = some.get(&chat) {
+                            all.files += hit.files;
+                            all.more |= hit.more;
+                        }
+                    }
+                    Err(err) => {
+                        whole = false;
+                        trouble = Some(err);
+                    }
+                }
+            }
+            if all.files > 0 {
+                found.hits.insert(chat, all);
+            } else if whole {
+                found.hits.remove(&chat);
+            }
+            self.emit(Event::Hunt(found.clone()));
+        }
+        if let (0, Some(err)) = (answers, trouble) {
+            self.emit(Event::Error(format!(
+                "No se pudo buscar en tus chats: {err}"
+            )));
+        }
+        found.busy = false;
+        self.emit(Event::Hunt(found));
+    }
+
+    /// Lo que hay en cada chat, sin contar lo que no se quiere.
+    async fn look_for(
+        &self,
+        chat: Option<i64>,
+        query: &Query,
+        taste: Taste,
+        shelf: Shelf,
+    ) -> ApiResult<HashMap<i64, Hit>> {
+        let ask = || self.inner.client.find(chat, &query.text, shelf);
+        let found = patiently(ask, |_| {}).await?;
+        let mut hits: HashMap<i64, Hit> = HashMap::new();
+        for (chat, m) in &found.files {
+            let name = m.file.as_ref().map_or("", |f| f.name.as_str());
+            if taste.takes(shelf, name) && !query.rejects(name) && !query.rejects(&m.text) {
+                let hit = hits.entry(*chat).or_default();
+                hit.files += 1;
+                hit.more = found.more;
+            }
+        }
+        Ok(hits)
     }
 
     /// Añade un chat al corpus o lo quita con todo lo indexado.

@@ -224,6 +224,16 @@ export component App inherits Window {
     in property <bool> analysing;
     in property <int> selected-count;
     callback set-chats-all(bool);
+    // De qué se recomiendan, y si se están buscando unas palabras en ellos.
+    in property <int> taste;
+    in property <bool> hunting;
+    in property <string> chats-words;
+    in property <string> chats-what;
+    in property <string> chats-about;
+    in property <string> chats-none;
+    in property <string> chats-none-detail;
+    callback set-taste(int);
+    callback recommend(string);
     callback filter-chats(string);
     callback select-chat(string, bool);
     in property <string> all-action;
@@ -725,6 +735,15 @@ export component App inherits Window {
                             show-all: root.chats-all;
                             analysing: root.analysing;
                             selected-count: root.selected-count;
+                            taste: root.taste;
+                            hunting: root.hunting;
+                            words: root.chats-words;
+                            what: root.chats-what;
+                            about: root.chats-about;
+                            none: root.chats-none;
+                            none-detail: root.chats-none-detail;
+                            set-taste(i) => { root.set-taste(i); }
+                            recommend(t) => { root.recommend(t); }
                             set-show-all(b) => { root.set-chats-all(b); }
                             filter(t) => { root.filter-chats(t); }
                             select(k, b) => { root.select-chat(k, b); }

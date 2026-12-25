@@ -59,6 +59,39 @@ pub enum History {
     All,
 }
 
+/// Dónde pone Telegram cada archivo: los vídeos y la música que se reproducen van
+/// aparte, y en los documentos queda todo lo demás.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shelf {
+    Documents,
+    Videos,
+    Music,
+}
+
+/// Cuántos hay en un chat, aproximadamente.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub documents: u64,
+    pub videos: u64,
+    pub music: u64,
+    pub photos: u64,
+}
+
+impl Counts {
+    /// Sin las fotos.
+    pub fn all(&self) -> u64 {
+        self.documents + self.videos + self.music
+    }
+}
+
+/// Lo que se encuentra con unas palabras: cada mensaje con su chat.
+#[derive(Debug, Clone, Default)]
+pub struct Matches {
+    pub files: Vec<(i64, Message)>,
+    /// Hay más de los que se han pedido.
+    pub more: bool,
+}
+
 /// Mensajes de más nuevo a más antiguo.
 #[derive(Debug, Clone, Default)]
 pub struct Page {
@@ -122,6 +155,14 @@ pub trait Telegram: Send + Sync + 'static {
         before: Option<i64>,
         limit: usize,
     ) -> impl Future<Output = ApiResult<Page>> + Send;
+    fn counts(&self, chat: i64) -> impl Future<Output = ApiResult<Counts>> + Send;
+    /// Los últimos archivos con esas palabras en un chat, o en todos los de la cuenta.
+    fn find(
+        &self,
+        chat: Option<i64>,
+        words: &str,
+        shelf: Shelf,
+    ) -> impl Future<Output = ApiResult<Matches>> + Send;
     /// Esos mensajes, los que aún existan. Solo en canales y supergrupos, donde cada
     /// chat numera los suyos.
     fn messages(

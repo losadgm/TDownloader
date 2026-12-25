@@ -2,7 +2,9 @@
 
 use tdl_core::Message;
 
-use crate::api::{ApiResult, ChatInfo, Chunks, History, Page, SignIn, Telegram, Update};
+use crate::api::{
+    ApiResult, ChatInfo, Chunks, Counts, History, Matches, Page, Shelf, SignIn, Telegram, Update,
+};
 use crate::real::{Real, RealDownload};
 use crate::sim::{Sim, SimDownload};
 
@@ -73,6 +75,12 @@ impl Telegram for Client {
         limit: usize,
     ) -> ApiResult<Page> {
         either!(self, c => c.history(chat, kind, before, limit))
+    }
+    async fn counts(&self, chat: i64) -> ApiResult<Counts> {
+        either!(self, c => c.counts(chat))
+    }
+    async fn find(&self, chat: Option<i64>, words: &str, shelf: Shelf) -> ApiResult<Matches> {
+        either!(self, c => c.find(chat, words, shelf))
     }
     async fn messages(&self, chat: i64, ids: &[i64]) -> ApiResult<Vec<Message>> {
         either!(self, c => c.messages(chat, ids))

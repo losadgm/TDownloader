@@ -25,7 +25,8 @@ use tdl_metadata::leaf::Lock;
 use tdl_metadata::{Ask as Cards, Failure as Refused};
 use tdl_telegram::state::{MAX_PARALLEL, Settings};
 use tdl_telegram::{
-    ChatKind, ChatRow, Client, DownloadState, DownloadView, Engine, Event, Login, SyncStatus,
+    ChatKind, ChatRow, Client, DownloadState, DownloadView, Engine, Event, Hit, Hunt, Login, Query,
+    SyncStatus, Taste,
 };
 
 use crate::account;
@@ -134,6 +135,10 @@ pub(crate) struct Ui {
     chats: Vec<ChatRow>,
     chats_all: bool,
     chats_filter: String,
+    /// De qué se recomiendan chats, con qué palabras y lo que se ha encontrado.
+    taste: Taste,
+    wanted: Query,
+    hunt: Hunt,
     chat_rows: Rc<VecModel<Chat>>,
     /// Los que se acaban de elegir con «Seleccionar todos», por si fue sin querer.
     added: Vec<i64>,
@@ -442,6 +447,9 @@ impl Ui {
             chats: Vec::new(),
             chats_all: false,
             chats_filter: String::new(),
+            taste: prefs.taste,
+            wanted: Query::default(),
+            hunt: Hunt::default(),
             chat_rows: Rc::default(),
             added: Vec::new(),
             picks: Rc::default(),
@@ -677,6 +685,19 @@ impl Ui {
                 ui.show_chats();
             });
         });
+        app.on_set_taste(|i| {
+            with(|ui| {
+                ui.taste = Taste::ALL.get(i as usize).copied().unwrap_or_default();
+                ui.recommend();
+            });
+        });
+        app.on_recommend(|t| {
+            with(|ui| {
+                ui.wanted = Query::parse(&t);
+                ui.recommend();
+                ui.app(|a| a.set_chats_words(t));
+            });
+        });
         app.on_select_chat(|k, on| {
             with(|ui| {
                 if let Ok(id) = k.parse() {
@@ -735,6 +756,12 @@ impl Ui {
                 }
                 self.show_chats();
             }
+            Event::Hunt(h) => {
+                if h.turn == self.hunt.turn {
+                    self.hunt = h;
+                    self.show_chats();
+                }
+            }
             Event::Sync(s) => self.sync(&s),
             Event::Changed => {
                 let _ = self.finder.send(Ask::Changed);
@@ -792,7 +819,9 @@ impl Ui {
             self.mark_none();
             self.settled = false;
             self.chats.clear();
-            self.show_chats();
+            self.wanted = Query::default();
+            self.app(|a| a.set_chats_words("".into()));
+            self.recommend();
         }
         self.app(|a| {
             a.set_login_busy(false);
@@ -2773,6 +2802,9 @@ impl Ui {
     // ---- Chats.
 
     fn select(&mut self, ids: &[i64], on: bool) {
+        if on && !self.chats_all {
+            self.see_taste();
+        }
         if let Some(e) = self.engine.get() {
             e.select_chats(ids.to_vec(), on);
         }
@@ -2786,6 +2818,44 @@ impl Ui {
         }
         self.show_chats();
         self.ask();
+    }
+
+    /// Quien elige un canal de vídeos quiere verlos en el buscador.
+    fn see_taste(&mut self) {
+        let Some(kind) = self.taste.kind().filter(|k| !self.kinds.has(*k)) else {
+            return;
+        };
+        self.set_kinds(self.kinds.toggled(kind), self.without.clone());
+        let text = format!("El buscador enseña ahora también: {}.", kind_name(kind).0);
+        self.app(|a| a.invoke_show_toast(text.into()));
+    }
+
+    /// Han cambiado el gusto o las palabras.
+    fn recommend(&mut self) {
+        self.added.clear();
+        self.hunt = Hunt::default();
+        if let Some(e) = self.engine.get() {
+            if self.wanted.is_open() {
+                e.stop_hunt();
+            } else {
+                self.hunt.turn = e.hunt(self.wanted.clone(), self.taste);
+                self.hunt.busy = true;
+            }
+        }
+        self.show_chats();
+    }
+
+    /// Un chat de los recomendados. Con palabras, los que tienen archivos con ellas, o
+    /// los que se llaman así.
+    fn suits(&self, c: &ChatRow) -> bool {
+        let good = c.recommended(self.taste);
+        let title = &c.info.title;
+        !self.wanted.rejects(title)
+            && if self.wanted.is_open() {
+                good
+            } else {
+                self.hunt.hits.contains_key(&c.info.id) || good && self.wanted.matches(title)
+            }
     }
 
     /// Elige todos los que se están viendo o, recién hecho, lo deshace. Nunca
@@ -2812,7 +2882,7 @@ impl Ui {
                 if self.chats_all {
                     fold(&c.info.title).contains(&self.chats_filter)
                 } else {
-                    c.recommended() || c.selected
+                    self.suits(c)
                 }
             })
             .collect()
@@ -2828,21 +2898,38 @@ impl Ui {
             _ => format!("Seleccionar todos ({left})"),
         };
         let can_all = left > 0 || !self.added.is_empty();
+        let hunting = !self.chats_all && !self.wanted.is_open();
+        let files = |c: &ChatRow| match self.hunt.hits.get(&c.info.id) {
+            Some(h) if hunting => *h,
+            _ => Hit::default(),
+        };
         shown.sort_by(|a, b| {
-            b.recommended()
-                .cmp(&a.recommended())
+            let (x, y) = (a.recommended(self.taste), b.recommended(self.taste));
+            (files(b).files.cmp(&files(a).files))
+                .then(y.cmp(&x))
                 .then_with(|| fold(&a.info.title).cmp(&fold(&b.info.title)))
         });
         let rows = shown.into_iter().map(|c| Chat {
             key: c.info.id.to_string().into(),
             title: c.info.title.as_str().into(),
-            kind: match c.info.kind {
-                ChatKind::Channel => "Canal",
-                ChatKind::Group => "Grupo",
-                ChatKind::Private => "Chat privado",
+            kind: {
+                let kind = match c.info.kind {
+                    ChatKind::Channel => "Canal",
+                    ChatKind::Group => "Grupo",
+                    ChatKind::Private => "Chat privado",
+                };
+                match files(c) {
+                    Hit { files: 0, .. } => kind.into(),
+                    Hit { files, more } => {
+                        let least = if more { "al menos " } else { "" };
+                        let name = if files == 1 { "archivo" } else { "archivos" };
+                        let files = count(files as u64);
+                        format!("{kind} · {least}{files} {name} con «{}»", self.wanted.text)
+                    }
+                }
             }
             .into(),
-            recommended: c.recommended(),
+            recommended: c.recommended(self.taste),
             selected: c.selected,
         });
         sync_model(&self.chat_rows, rows.collect());
@@ -2855,7 +2942,30 @@ impl Ui {
             checked: self.picked.contains(&c.info.id),
         });
         sync_model(&self.picks, picks.collect());
+        let (what, about) = taste_text(self.taste);
+        let busy = !self.chats_all && self.hunt.busy;
+        let (title, detail) = match () {
+            () if self.chats_all => ("Ningún chat coincide".into(), String::new()),
+            () if hunting && busy => (
+                format!("Buscando «{}» en tus chats…", self.wanted.text),
+                String::new(),
+            ),
+            () if hunting => (
+                format!("Ningún chat {what} tiene «{}»", self.wanted.text),
+                "Prueba con otras palabras o con otro filtro.".into(),
+            ),
+            () => (
+                format!("No he encontrado chats {what}"),
+                "Prueba con otro filtro, o elígelos tú en «Todos».".into(),
+            ),
+        };
         self.app(|a| {
+            a.set_taste(self.taste as i32);
+            a.set_hunting(busy);
+            a.set_chats_what(what.into());
+            a.set_chats_about(about.into());
+            a.set_chats_none(title.into());
+            a.set_chats_none_detail(detail.into());
             a.set_chats_all(self.chats_all);
             a.set_all_action(all_action.into());
             a.set_can_all(can_all);
@@ -2994,6 +3104,7 @@ impl Ui {
             kinds: self.kinds,
             without: self.without.iter().cloned().collect(),
             look: self.look,
+            taste: self.taste,
         }
     }
 
@@ -3019,6 +3130,17 @@ impl Ui {
         };
         e.set_settings(s.clone());
         self.settings(&s);
+    }
+}
+
+/// Cómo se dice que un chat es de eso, y en qué se nota.
+fn taste_text(t: Taste) -> (&'static str, &'static str) {
+    match t {
+        Taste::Comics => ("de cómics", "Parecen dedicados a compartir cómics"),
+        Taste::Books => ("de libros", "Parecen dedicados a compartir libros"),
+        Taste::Videos => ("de vídeos", "Parecen dedicados a compartir vídeos"),
+        Taste::Music => ("de música", "Parecen dedicados a compartir música"),
+        Taste::Any => ("con archivos", "Comparten archivos de cualquier tipo"),
     }
 }
 

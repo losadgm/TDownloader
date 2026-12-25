@@ -23,7 +23,8 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::api::{
-    ApiError, ApiResult, CHUNK, ChatInfo, ChatKind, Chunks, History, Page, SignIn, Telegram, Update,
+    ApiError, ApiResult, CHUNK, ChatInfo, ChatKind, Chunks, Counts, History, Matches, Page, Shelf,
+    SignIn, Telegram, Update,
 };
 use crate::lock;
 use crate::session::{Session, Vault};
@@ -34,6 +35,8 @@ const PATIENCE: Duration = Duration::from_secs(45);
 /// Trozos de una descarga que se piden a la vez.
 const WINDOW: usize = 3;
 const DIALOGS: i32 = 100;
+/// Archivos que se piden al buscar unas palabras.
+const FOUND: i32 = 100;
 
 /// Las que da <https://my.telegram.org> a cada persona.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -453,6 +456,43 @@ fn chat_info(chat: &tl::enums::Chat) -> Option<ChatInfo> {
         title: title.clone(),
         kind,
     })
+}
+
+fn filter(shelf: Shelf) -> tl::enums::MessagesFilter {
+    use tl::enums::MessagesFilter::{
+        InputMessagesFilterDocument, InputMessagesFilterMusic, InputMessagesFilterVideo,
+    };
+    match shelf {
+        Shelf::Documents => InputMessagesFilterDocument,
+        Shelf::Videos => InputMessagesFilterVideo,
+        Shelf::Music => InputMessagesFilterMusic,
+    }
+}
+
+fn search(
+    peer: InputPeer,
+    words: &str,
+    filter: tl::enums::MessagesFilter,
+    offset_id: i32,
+    limit: i32,
+) -> tl::functions::messages::Search {
+    tl::functions::messages::Search {
+        peer,
+        q: words.to_owned(),
+        from_id: None,
+        saved_peer_id: None,
+        saved_reaction: None,
+        top_msg_id: None,
+        filter,
+        min_date: 0,
+        max_date: 0,
+        offset_id,
+        add_offset: 0,
+        limit,
+        max_id: 0,
+        min_id: 0,
+        hash: 0,
+    }
 }
 
 fn stamp(m: &tl::enums::Message) -> Option<((PeerId, i32), i32)> {
@@ -1004,6 +1044,76 @@ impl Telegram for Real {
         self.conn().await?.dialogs().await
     }
 
+    async fn counts(&self, chat: i64) -> ApiResult<Counts> {
+        use tl::enums::MessagesFilter::InputMessagesFilterPhotos as Photos;
+        let conn = self.conn().await?;
+        let shelves = [Shelf::Documents, Shelf::Videos, Shelf::Music];
+        let mut filters = shelves.map(filter).to_vec();
+        filters.push(Photos);
+        let answer = conn
+            .call(&tl::functions::messages::GetSearchCounters {
+                peer: conn.peer(chat).await?.into(),
+                saved_peer_id: None,
+                top_msg_id: None,
+                filters,
+            })
+            .await?;
+        let of = |f: &tl::enums::MessagesFilter| {
+            let mut all = answer.iter().map(|c| {
+                let tl::enums::messages::SearchCounter::Counter(c) = c;
+                c
+            });
+            let one = all.find(|c| c.filter == *f);
+            one.map_or(0, |c| u64::try_from(c.count).unwrap_or(0))
+        };
+        Ok(Counts {
+            documents: of(&filter(Shelf::Documents)),
+            videos: of(&filter(Shelf::Videos)),
+            music: of(&filter(Shelf::Music)),
+            photos: of(&Photos),
+        })
+    }
+
+    async fn find(&self, chat: Option<i64>, words: &str, shelf: Shelf) -> ApiResult<Matches> {
+        let conn = self.conn().await?;
+        let answer = match chat {
+            Some(chat) => {
+                let peer = conn.peer(chat).await?.into();
+                conn.call(&search(peer, words, filter(shelf), 0, FOUND))
+                    .await?
+            }
+            None => {
+                conn.call(&tl::functions::messages::SearchGlobal {
+                    broadcasts_only: false,
+                    groups_only: false,
+                    users_only: false,
+                    folder_id: None,
+                    community: None,
+                    q: words.to_owned(),
+                    filter: filter(shelf),
+                    min_date: 0,
+                    max_date: 0,
+                    offset_rate: 0,
+                    offset_peer: InputPeer::Empty,
+                    offset_id: 0,
+                    limit: FOUND,
+                })
+                .await?
+            }
+        };
+        let found = batch(answer);
+        let more = !found.whole && found.total > found.messages.len();
+        let place = |m: &tl::enums::Message| stamp(m).map(|((peer, _), _)| peer);
+        let files = found.messages.into_iter().filter_map(|m| {
+            let chat = place(&m)?.bot_api_dialog_id()?;
+            Some((chat, convert(m))).filter(|(_, m)| m.file.is_some())
+        });
+        Ok(Matches {
+            files: files.collect(),
+            more,
+        })
+    }
+
     async fn history(
         &self,
         chat: i64,
@@ -1034,23 +1144,13 @@ impl Telegram for Real {
                 .await?
             }
             History::Files => {
-                conn.call(&tl::functions::messages::Search {
+                conn.call(&search(
                     peer,
-                    q: String::new(),
-                    from_id: None,
-                    saved_peer_id: None,
-                    saved_reaction: None,
-                    top_msg_id: None,
-                    filter: tl::enums::MessagesFilter::InputMessagesFilterDocument,
-                    min_date: 0,
-                    max_date: 0,
+                    "",
+                    filter(Shelf::Documents),
                     offset_id,
-                    add_offset: 0,
                     limit,
-                    max_id: 0,
-                    min_id: 0,
-                    hash: 0,
-                })
+                ))
                 .await?
             }
         };

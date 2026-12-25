@@ -68,6 +68,19 @@ export component ChatsView inherits VerticalLayout {
     in property <bool> show-all;
     in property <bool> analysing;
     in property <int> selected-count;
+    // De qué se recomiendan: su puesto entre los filtros.
+    in property <int> taste;
+    // Se están buscando las palabras en los chats.
+    in property <bool> hunting;
+    // «de cómics», y en qué se les nota.
+    in property <string> what;
+    in property <string> about;
+    // Lo que se dice cuando no hay ninguno.
+    in property <string> none;
+    in property <string> none-detail;
+    in property <string> words;
+    callback set-taste(int);
+    callback recommend(string);
     // Lo que hace el botón de elegirlos todos; vacío si no hay ninguno.
     in property <string> all-action;
     in property <bool> can-all;
@@ -95,13 +108,13 @@ export component ChatsView inherits VerticalLayout {
             }
             Text {
                 text: root.show-all ? "Elige los que quieras añadir al buscador."
-                    : "Parecen dedicados a compartir cómics, por su nombre y sus últimos archivos. Los que elijas se indexan en este equipo.";
+                    : root.about + ", por su nombre y sus archivos. Los que elijas se indexan en este equipo.";
                 color: Theme.dim-fg;
                 font-size: Theme.small-size;
                 wrap: word-wrap;
             }
         }
-        if root.analysing: VerticalLayout {
+        if root.analysing || root.hunting: VerticalLayout {
             alignment: center;
             Spinner { }
         }
@@ -137,6 +150,33 @@ export component ChatsView inherits VerticalLayout {
             clicked => { root.select-all(); }
         }
     }
+    if !root.show-all: ToggleGroup {
+        items: [{ title: "Cómics" }, { title: "Libros" }, { title: "Vídeos" }, { title: "Música" }, { title: "Todo" }];
+        current: root.taste;
+        changed-tab(i) => { root.set-taste(i); }
+    }
+    if !root.show-all: HorizontalLayout {
+        spacing: 8px;
+        asked := Entry {
+            horizontal-stretch: 1;
+            placeholder: "Con estas palabras, por ejemplo: batman -anime";
+            show-icon: true;
+            icon: Icons.search;
+            clearable: true;
+            accepted(t) => { root.recommend(t); }
+            cleared => { root.recommend(""); }
+            edited(t) => {
+                if t == "" { root.recommend(""); }
+            }
+            // Al volver de otra vista siguen puestas.
+            init => { self.text = root.words; }
+        }
+        Button {
+            text: "Recomendar";
+            tooltip: "Busca en tus chats de Telegram archivos con esas palabras";
+            clicked => { root.recommend(asked.text); }
+        }
+    }
     if root.show-all: Entry {
         placeholder: "Filtrar por nombre";
         show-icon: true;
@@ -162,9 +202,9 @@ export component ChatsView inherits VerticalLayout {
     }
     if root.chats.length == 0: StatusPage {
         vertical-stretch: 1;
-        busy: root.analysing;
+        busy: root.analysing || root.hunting;
         icon: Icons.chat;
-        title: root.analysing ? "Buscando chats de cómics…" : root.show-all ? "Ningún chat coincide" : "No he encontrado chats de cómics";
-        text: root.analysing || root.show-all ? "" : "Ábrelos en «Todos» para elegirlos tú.";
+        title: root.analysing && !root.hunting && !root.show-all ? "Buscando chats " + root.what + "…" : root.none;
+        text: root.analysing ? "" : root.none-detail;
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -7,7 +8,9 @@ use tdl_core::{Filter, Kind, Kinds, Picture, Searcher};
 use tdl_telegram::api::{ApiError, CHUNK};
 use tdl_telegram::engine::index_path;
 use tdl_telegram::sim::{self, SimOptions};
-use tdl_telegram::{ChatInfo, ChatKind, ChatRow, Engine, Event, Login, Sim, SyncStatus};
+use tdl_telegram::{
+    ChatInfo, ChatKind, ChatRow, Engine, Event, Hit, Login, Query, Sim, SyncStatus, Taste,
+};
 use tokio::sync::mpsc;
 
 struct Rig {
@@ -44,6 +47,14 @@ impl Rig {
                 rows,
                 analysing: false,
             } => Some(rows),
+            _ => None,
+        })
+        .await
+    }
+    /// Lo que acaba encontrando esa búsqueda.
+    async fn hunted(&mut self, turn: u64) -> HashMap<i64, Hit> {
+        self.until("búsqueda en los chats", |e| match e {
+            Event::Hunt(h) if h.turn == turn && !h.busy => Some(h.hits),
             _ => None,
         })
         .await
@@ -91,16 +102,19 @@ fn small(options: SimOptions, files: i64) -> Sim {
 async fn recomienda_solo_los_de_comics() {
     let dir = tempfile::tempdir().unwrap();
     let mut r = start(Sim::demo(SimOptions::instant()), dir.path());
-    let mut good: Vec<String> = r
-        .chats()
-        .await
-        .into_iter()
-        .filter(|c| c.recommended())
-        .map(|c| c.info.title)
-        .collect();
-    good.sort();
+    let rows = r.chats().await;
+    let good = |t: Taste| {
+        let good = rows.iter().filter(|c| c.recommended(t));
+        let mut good: Vec<&str> = good.map(|c| c.info.title.as_str()).collect();
+        good.sort();
+        good
+    };
+    assert_eq!(good(Taste::Books), ["Libros técnicos"]);
+    assert_eq!(good(Taste::Videos), ["Cine clásico"]);
+    assert_eq!(good(Taste::Music), ["Música libre"]);
+    assert_eq!(good(Taste::Any).len(), 7);
     assert_eq!(
-        good,
+        good(Taste::Comics),
         [
             "Cómics DC en español",
             "La biblioteca de Obélix",
@@ -108,6 +122,37 @@ async fn recomienda_solo_los_de_comics() {
             "Marvel Scans"
         ]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn busca_en_que_chats_hay_algo() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = start(Sim::demo(SimOptions::instant()), dir.path());
+    let rows = r.chats().await;
+    let id = |t: &str| rows.iter().find(|c| c.info.title == t).unwrap().info.id;
+    let (dc, films) = (id("Cómics DC en español"), id("Cine clásico"));
+
+    r.engine.hunt(Query::parse("naruto"), Taste::Comics);
+    let turn = r.engine.hunt(Query::parse("batman"), Taste::Comics);
+    let hits = r.hunted(turn).await;
+    // La película se llama igual, pero no es un cómic.
+    assert!(hits.contains_key(&dc) && !hits.contains_key(&films));
+    let all = hits[&dc];
+    assert!(all.files > 20);
+
+    let turn = r.engine.hunt(Query::parse("batman"), Taste::Videos);
+    let hits = r.hunted(turn).await;
+    let one = Hit {
+        files: 1,
+        more: false,
+    };
+    assert_eq!(hits.into_iter().collect::<Vec<_>>(), [(films, one)]);
+
+    let turn = r
+        .engine
+        .hunt(Query::parse("batman -español"), Taste::Comics);
+    let hits = r.hunted(turn).await;
+    assert!(hits.get(&dc).is_none_or(|h| h.files < all.files));
 }
 
 #[tokio::test(start_paused = true)]

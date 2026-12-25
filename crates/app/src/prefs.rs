@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use tdl_core::Kinds;
+use tdl_telegram::Taste;
 
 use crate::hints::Hints;
 use crate::theme::Look;
@@ -28,6 +29,8 @@ pub struct Prefs {
     /// Extensiones que no se enseñan, aunque su tipo sí.
     pub without: Vec<String>,
     pub look: Look,
+    /// De qué se recomiendan chats.
+    pub taste: Taste,
 }
 
 impl Default for Prefs {
@@ -45,9 +48,12 @@ impl Default for Prefs {
             kinds: Kinds::default(),
             without: Vec::new(),
             look: Look::default(),
+            taste: Taste::default(),
         }
     }
 }
+
+const TASTES: [&str; Taste::ALL.len()] = ["comics", "libros", "videos", "musica", "todo"];
 
 impl Prefs {
     /// Lo que falte o no se entienda se queda con su valor inicial.
@@ -88,6 +94,10 @@ impl Prefs {
                         _ => Look::System,
                     }
                 }
+                "recomendar" => {
+                    let i = TASTES.iter().position(|t| *t == value);
+                    p.taste = i.map_or(p.taste, |i| Taste::ALL[i]);
+                }
                 "pistas" => p.hints.on = value != "no",
                 "pistas_vistas" => p.hints.set_learned(value),
                 _ => {}
@@ -105,7 +115,7 @@ impl Prefs {
     fn text(&self) -> String {
         let yes = |b| if b { "sí" } else { "no" };
         format!(
-            "ancho = {}\nalto = {}\nzoom = {}\nbarra_abierta = {}\nbarra_ancho = {}\npanel_abierto = {}\npanel_ancho = {}\nfichas = {}\ntipos = {}\nsin_extensiones = {}\napariencia = {}\npistas = {}\npistas_vistas = {}\n",
+            "ancho = {}\nalto = {}\nzoom = {}\nbarra_abierta = {}\nbarra_ancho = {}\npanel_abierto = {}\npanel_ancho = {}\nfichas = {}\ntipos = {}\nsin_extensiones = {}\napariencia = {}\nrecomendar = {}\npistas = {}\npistas_vistas = {}\n",
             self.width.round(),
             self.height.round(),
             self.zoom,
@@ -126,6 +136,7 @@ impl Prefs {
                 Look::Light => "clara",
                 Look::Dark => "oscura",
             },
+            TASTES[self.taste as usize],
             yes(self.hints.on),
             self.hints.learned(),
         )
@@ -147,6 +158,7 @@ mod tests {
             kinds: Kinds::all(),
             without: vec![String::new(), "pdf".into()],
             look: Look::Light,
+            taste: Taste::Music,
             width: 900.0,
             zoom: 1.25,
             sidebar_open: false,
