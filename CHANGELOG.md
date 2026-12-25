@@ -1,6 +1,6 @@
 # Novedades
 
-## Sin publicar
+## 0.4.0
 
 - Los cómics se identifican por lo que llevan dentro, y no solo por su nombre. Al abrir la
   ficha se leen sus primeras páginas, sin descargarlo, y se compara la portada con la del

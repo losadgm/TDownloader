@@ -5753,7 +5753,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rusqlite",
  "tempfile",
@@ -5762,7 +5762,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-metadata"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes",
  "hmac",
@@ -5782,7 +5782,7 @@ dependencies = [
 
 [[package]]
 name = "tdl-telegram"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "apple-native-keyring-store",
  "chacha20poly1305",
@@ -5802,7 +5802,7 @@ dependencies = [
 
 [[package]]
 name = "tdownloader"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64",
  "directories",
